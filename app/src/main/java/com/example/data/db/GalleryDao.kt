@@ -5,6 +5,7 @@ import androidx.room.Embedded
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -357,7 +358,11 @@ interface GalleryDao {
     @Query(
         """
         SELECT DISTINCT mc.media_id FROM media_copies mc
-        WHERE mc.volume_name = :volumeName AND mc.bucket_id = :bucketId AND mc.media_id IS NOT NULL
+        WHERE mc.volume_name = :volumeName
+          AND mc.bucket_id = :bucketId
+          AND mc.media_id IS NOT NULL
+          AND mc.accessible = 1
+          AND mc.copy_removal_state = 'active'
         """
     )
     suspend fun getMediaIdsInAlbum(volumeName: String, bucketId: String): List<Long>
@@ -381,15 +386,41 @@ interface GalleryDao {
     @Query("SELECT * FROM video_segments WHERE media_id = :mediaId ORDER BY start_sec ASC")
     suspend fun getSegmentsForMedia(mediaId: Long): List<VideoSegmentEntity>
 
+    @Query("SELECT * FROM video_segments WHERE media_id IN (:mediaIds) ORDER BY start_sec ASC")
+    suspend fun getSegmentsForMediaIds(mediaIds: List<Long>): List<VideoSegmentEntity>
+
     @Query("DELETE FROM video_segments WHERE media_id = :mediaId")
     suspend fun deleteSegmentsForMedia(mediaId: Long)
 
+    @Query("DELETE FROM video_segments WHERE media_id = :mediaId AND segment_type = :segmentType")
+    suspend fun deleteSegmentsByTypeForMedia(mediaId: Long, segmentType: String)
+
     // --- People & Faces ---
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertPerson(person: PersonEntity): Long
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPersonRaw(person: PersonEntity): Long
+
+    @Transaction
+    suspend fun insertPerson(person: PersonEntity): Long {
+        val existing = getPersonByUuid(person.personUuid)
+        if (existing != null) {
+            updatePerson(person.copy(id = existing.id))
+            return existing.id
+        }
+        val inserted = insertPersonRaw(person)
+        if (inserted != -1L) return inserted
+        val fallback = getPersonByUuid(person.personUuid)
+        if (fallback != null) {
+            updatePerson(person.copy(id = fallback.id))
+            return fallback.id
+        }
+        return inserted
+    }
 
     @Update
     suspend fun updatePerson(person: PersonEntity)
+
+    @Query("UPDATE people SET nudge_dismissed_until_utc = :untilUtc, updated_at = :updatedAt WHERE id = :personId")
+    suspend fun updatePersonNudgeDismissed(personId: Long, untilUtc: String, updatedAt: String)
 
     @Query("SELECT * FROM people WHERE id = :id")
     suspend fun getPersonById(id: Long): PersonEntity?
@@ -419,7 +450,19 @@ interface GalleryDao {
                 LIMIT 1) AS coverUri,
                (SELECT cf.bbox_norm_json FROM faces cf WHERE cf.id = p.cover_face_id LIMIT 1) AS coverBboxJson,
                (SELECT prc.crop_path FROM person_ref_crops prc
+                JOIN faces cf ON cf.face_uuid = prc.source_face_uuid
                 WHERE prc.person_id = p.id
+                  AND prc.crop_path != ''
+                  AND EXISTS (
+                      SELECT 1 FROM media_copies mc
+                      WHERE mc.media_id = cf.media_id
+                        AND mc.accessible = 1
+                        AND mc.copy_removal_state = 'active'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM excluded_albums ea
+                            WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+                        )
+                  )
                 ORDER BY prc.id DESC LIMIT 1) AS coverCropPath
         FROM people p
         LEFT JOIN faces f ON f.person_id = p.id
@@ -439,8 +482,28 @@ interface GalleryDao {
     )
     fun observePeopleWithCounts(): Flow<List<PersonWithCount>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertFace(face: FaceEntity): Long
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertFaceRaw(face: FaceEntity): Long
+
+    @Query("SELECT * FROM faces WHERE face_uuid = :faceUuid LIMIT 1")
+    suspend fun getFaceByUuid(faceUuid: String): FaceEntity?
+
+    @Transaction
+    suspend fun insertFace(face: FaceEntity): Long {
+        val existing = getFaceByUuid(face.faceUuid)
+        if (existing != null) {
+            updateFace(face.copy(id = existing.id))
+            return existing.id
+        }
+        val inserted = insertFaceRaw(face)
+        if (inserted != -1L) return inserted
+        val fallback = getFaceByUuid(face.faceUuid)
+        if (fallback != null) {
+            updateFace(face.copy(id = fallback.id))
+            return fallback.id
+        }
+        return inserted
+    }
 
     @Update
     suspend fun updateFace(face: FaceEntity)
@@ -454,6 +517,9 @@ interface GalleryDao {
     @Query("SELECT * FROM faces WHERE media_id = :mediaId")
     suspend fun getFacesForMedia(mediaId: Long): List<FaceEntity>
 
+    @Query("SELECT * FROM faces WHERE media_id IN (:mediaIds)")
+    suspend fun getFacesForMediaIds(mediaIds: List<Long>): List<FaceEntity>
+
     @Query("SELECT * FROM faces WHERE person_id = :personId ORDER BY quality_score DESC")
     suspend fun getFacesForPerson(personId: Long): List<FaceEntity>
 
@@ -465,6 +531,9 @@ interface GalleryDao {
 
     @Query("DELETE FROM faces WHERE media_id = :mediaId")
     suspend fun deleteFacesForMedia(mediaId: Long)
+
+    @Query("DELETE FROM faces WHERE media_id = :mediaId AND manual_lock = 0")
+    suspend fun deleteUnlockedFacesForMedia(mediaId: Long)
 
     @Query(
         """
@@ -489,8 +558,20 @@ interface GalleryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertFaceCorrection(correction: FaceCorrectionEntity)
 
-    @Query("SELECT * FROM face_corrections WHERE file_hash = :fileHash")
+    @Query("SELECT * FROM face_corrections WHERE correction_uuid = :correctionUuid LIMIT 1")
+    suspend fun getFaceCorrectionByUuid(correctionUuid: String): FaceCorrectionEntity?
+
+    @Query("DELETE FROM face_corrections WHERE correction_uuid = :correctionUuid")
+    suspend fun deleteFaceCorrectionByUuid(correctionUuid: String)
+
+    @Query("SELECT * FROM face_corrections WHERE file_hash = :fileHash ORDER BY updated_at DESC, correction_uuid DESC")
     suspend fun getCorrectionsForFileHash(fileHash: String): List<FaceCorrectionEntity>
+
+    @Query("SELECT * FROM face_corrections WHERE person_uuid = :personUuid")
+    suspend fun getCorrectionsByPersonUuid(personUuid: String): List<FaceCorrectionEntity>
+
+    @Query("UPDATE face_corrections SET person_uuid = :newPersonUuid, updated_at = :updatedAt WHERE person_uuid = :oldPersonUuid")
+    suspend fun migrateCorrectionsPersonUuid(oldPersonUuid: String, newPersonUuid: String, updatedAt: String)
 
     @Query("SELECT * FROM face_corrections")
     suspend fun getAllFaceCorrections(): List<FaceCorrectionEntity>
@@ -516,11 +597,26 @@ interface GalleryDao {
     @Query("SELECT * FROM person_rejections")
     suspend fun getAllPersonRejections(): List<PersonRejectionEntity>
 
+    @Query("SELECT * FROM person_rejections")
+    fun observeAllPersonRejections(): Flow<List<PersonRejectionEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRefCrop(crop: PersonRefCropEntity): Long
 
     @Query("SELECT * FROM person_ref_crops WHERE person_id = :personId")
     suspend fun getRefCropsForPerson(personId: Long): List<PersonRefCropEntity>
+
+    @Query(
+        """
+        SELECT prc.* FROM person_ref_crops prc
+        JOIN faces f ON f.face_uuid = prc.source_face_uuid
+        WHERE f.media_id = :mediaId
+        """
+    )
+    suspend fun getRefCropsForMedia(mediaId: Long): List<PersonRefCropEntity>
+
+    @Query("DELETE FROM person_ref_crops WHERE id = :id")
+    suspend fun deleteRefCropById(id: Long)
 
     @Query("DELETE FROM person_ref_crops WHERE person_id = :personId")
     suspend fun deleteRefCropsForPerson(personId: Long)
@@ -570,6 +666,9 @@ interface GalleryDao {
     @Query("SELECT * FROM paired_pcs ORDER BY last_sync_utc DESC")
     fun observePairedPcs(): Flow<List<PairedPcEntity>>
 
+    @Query("SELECT * FROM paired_pcs ORDER BY last_sync_utc DESC")
+    suspend fun getAllPairedPcs(): List<PairedPcEntity>
+
     @Query("SELECT * FROM paired_pcs WHERE pc_id = :pcId LIMIT 1")
     suspend fun getPairedPc(pcId: String): PairedPcEntity?
 
@@ -585,6 +684,17 @@ interface GalleryDao {
     @Query("SELECT * FROM sync_batches WHERE device_id = :deviceId AND batch_id = :batchId LIMIT 1")
     suspend fun getSyncBatch(deviceId: String, batchId: String): SyncBatchEntity?
 
+    @Query(
+        """
+        SELECT * FROM sync_batches
+        WHERE device_id = :deviceId
+          AND status IN ('receiving', 'processing', 'ready', 'committed')
+        ORDER BY created_at DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLatestOpenSyncBatch(deviceId: String): SyncBatchEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSyncUpload(upload: SyncUploadEntity)
 
@@ -593,7 +703,12 @@ interface GalleryDao {
 
     // --- EmbeddingGemma 2 Multimodal Vectors ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertEmbedding(embedding: MediaEmbeddingEntity): Long
+    suspend fun upsertEmbeddingRaw(embedding: MediaEmbeddingEntity): Long
+
+    suspend fun upsertEmbedding(embedding: MediaEmbeddingEntity): Long {
+        val normalized = embedding.copy(segmentKey = embedding.segmentId ?: -1L)
+        return upsertEmbeddingRaw(normalized)
+    }
 
     @Query("SELECT * FROM media_embeddings WHERE media_id = :mediaId")
     suspend fun getEmbeddingsForMedia(mediaId: Long): List<MediaEmbeddingEntity>

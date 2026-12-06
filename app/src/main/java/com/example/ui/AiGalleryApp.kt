@@ -120,6 +120,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
     val removedCopies by viewModel.removedCopies.collectAsStateWithLifecycle()
     val albums by viewModel.albums.collectAsStateWithLifecycle()
     val people by viewModel.people.collectAsStateWithLifecycle()
+    val personRejections by viewModel.personRejections.collectAsStateWithLifecycle()
     val distinctPlaces by viewModel.distinctPlaces.collectAsStateWithLifecycle()
     val pairedPcs by viewModel.pairedPcs.collectAsStateWithLifecycle()
     val pickerGrantCount by viewModel.pickerGrantCount.collectAsStateWithLifecycle()
@@ -393,6 +394,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             personWithCount = target,
                             personPhotos = photos,
                             otherPeople = people,
+                            personRejections = personRejections,
                             onBack = { navController.popBackStack() },
                             onSavePerson = { id, name, rel, isSelf, aliases ->
                                 viewModel.namePerson(id, name, rel, isSelf, aliases)

@@ -3,13 +3,13 @@ package com.example.ai
 import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
-import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.EmbeddingEngine
 import com.google.ai.edge.litertlm.EmbeddingEngineConfig
 import com.google.ai.edge.litertlm.InputData
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,11 +20,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.min
 import kotlin.math.sqrt
@@ -52,10 +55,21 @@ data class EmbeddingModelStatus(
  */
 class EmbeddingGemmaEngine(private val context: Context) {
 
+    // Single lifecycle + inference mutex guarantees closeEngine()/removeModelPack() can NEVER
+    // destroy native JNI resources while an embedding call is in flight (F27).
     private val engineMutex = Mutex()
-    private val inferenceMutex = Mutex()
+    private val downloadMutex = Mutex()
     private var activeEngine: EmbeddingEngine? = null
     private var activeBackendName: String = "Not loaded"
+
+    private val downloadHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
 
     private val _status = MutableStateFlow(buildInitialStatus())
     val status: StateFlow<EmbeddingModelStatus> = _status.asStateFlow()
@@ -66,7 +80,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
     val modelFile: File
         get() = File(modelDirectory, DEFAULT_MODEL_FILE)
 
-    fun isModelReady(): Boolean = modelFile.exists() && modelFile.length() > MIN_VALID_MODEL_BYTES
+    fun isModelReady(): Boolean = modelFile.exists() && modelFile.length() >= MIN_VALID_MODEL_BYTES
 
     fun refreshStatus() {
         val current = _status.value
@@ -87,57 +101,49 @@ class EmbeddingGemmaEngine(private val context: Context) {
 
     /**
      * Downloads `embeddinggemma-2-740m.litertlm` once strictly from Google's official AI Edge
-     * repository into app-private storage (`filesDir/models/`) using an atomic `.part` swap.
+     * repository into app-private storage (`filesDir/models/`) using a unique `.part` file,
+     * validated HTTPS redirects, streaming size caps, and atomic swap (F26).
      */
     suspend fun downloadModelOnce(
         downloadUrl: String = DEFAULT_OFFICIAL_GOOGLE_URL
     ): Result<File> = withContext(Dispatchers.IO) {
-        if (_status.value.isDownloading) {
+        if (!downloadMutex.tryLock()) {
             return@withContext Result.failure(IllegalStateException("Model download already in progress."))
         }
-        if (!isOfficialGoogleModelUrl(downloadUrl)) {
-            val msg = "Blocked: Enhanced Search Pack can only be downloaded from official Google sources."
-            _status.value = _status.value.copy(
-                isDownloading = false,
-                downloadProgress = 0f,
-                statusMessage = msg
-            )
-            return@withContext Result.failure(SecurityException(msg))
-        }
-        val net = com.example.domain.SettingsConflictGuard.checkNetwork(context)
-        if (!net.isOnline) {
-            val msg = "Device is offline. Connect to Wi-Fi to download the official Google pack."
-            _status.value = _status.value.copy(
-                isDownloading = false,
-                downloadProgress = 0f,
-                statusMessage = msg
-            )
-            return@withContext Result.failure(IllegalStateException(msg))
-        }
-        _status.value = _status.value.copy(
-            isDownloading = true,
-            downloadProgress = 0f,
-            statusMessage = "Connecting to official Google AI Edge source..."
-        )
-        val partFile = File(modelDirectory, "$DEFAULT_MODEL_FILE.part")
+        val partFile = File(modelDirectory, "$DEFAULT_MODEL_FILE.${UUID.randomUUID().toString().take(8)}.part")
         try {
-            val client = OkHttpClient.Builder()
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(120, TimeUnit.SECONDS)
-                .followRedirects(true)
-                .build()
+            if (!isOfficialGoogleModelUrl(downloadUrl)) {
+                val msg = "Blocked: Enhanced Search Pack can only be downloaded from official Google sources."
+                _status.value = _status.value.copy(
+                    isDownloading = false,
+                    downloadProgress = 0f,
+                    statusMessage = msg
+                )
+                return@withContext Result.failure(SecurityException(msg))
+            }
+            val net = com.example.domain.SettingsConflictGuard.checkNetwork(context)
+            if (!net.isOnline) {
+                val msg = "Device is offline. Connect to Wi-Fi to download the official Google pack."
+                _status.value = _status.value.copy(
+                    isDownloading = false,
+                    downloadProgress = 0f,
+                    statusMessage = msg
+                )
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+            _status.value = _status.value.copy(
+                isDownloading = true,
+                downloadProgress = 0f,
+                statusMessage = "Connecting to official Google AI Edge source..."
+            )
 
-            val request = Request.Builder()
-                .url(downloadUrl)
-                .header("User-Agent", "AI-Gallery-Android/2.0")
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IllegalStateException("Official download failed (HTTP ${response.code}). Check Wi-Fi and try again.")
-                }
+            executeValidatedDownload(downloadUrl) { response ->
                 val body = response.body ?: throw IllegalStateException("Empty download stream.")
-                val totalBytes = body.contentLength().coerceAtLeast(1L)
+                val declaredLength = body.contentLength()
+                if (declaredLength > MAX_MODEL_BYTES) {
+                    throw SecurityException("Model download exceeds safety size limit.")
+                }
+                val progressDenominator = declaredLength.coerceAtLeast(1L)
                 var downloaded = 0L
                 val buffer = ByteArray(64 * 1024)
 
@@ -145,15 +151,20 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     FileOutputStream(partFile).use { output ->
                         var read = input.read(buffer)
                         while (read != -1) {
-                            output.write(buffer, 0, read)
                             downloaded += read
-                            val fraction = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                            if (downloaded > MAX_MODEL_BYTES) {
+                                throw SecurityException("Downloaded pack exceeded maximum allowed size.")
+                            }
+                            output.write(buffer, 0, read)
+                            val fraction = if (declaredLength > 0L) {
+                                (downloaded.toFloat() / progressDenominator.toFloat()).coerceIn(0f, 1f)
+                            } else 0f
                             val mbDone = downloaded / (1024L * 1024L)
-                            val mbTotal = totalBytes / (1024L * 1024L)
+                            val mbTotal = if (declaredLength > 0L) declaredLength / (1024L * 1024L) else 0L
                             _status.value = _status.value.copy(
                                 isDownloading = true,
                                 downloadProgress = fraction,
-                                statusMessage = if (mbTotal > 0) {
+                                statusMessage = if (mbTotal > 0L) {
                                     "Downloading official Google pack: $mbDone / $mbTotal MB"
                                 } else {
                                     "Downloading official Google pack: $mbDone MB"
@@ -161,14 +172,45 @@ class EmbeddingGemmaEngine(private val context: Context) {
                             )
                             read = input.read(buffer)
                         }
+                        output.fd.sync()
                     }
+                }
+
+                if (declaredLength > 0L && downloaded != declaredLength) {
+                    throw IllegalStateException("Incomplete download ($downloaded / $declaredLength bytes). Please retry.")
+                }
+                if (downloaded < MIN_VALID_MODEL_BYTES) {
+                    throw IllegalStateException("Downloaded file is too small to be a valid model pack ($downloaded bytes).")
                 }
             }
 
-            if (modelFile.exists()) modelFile.delete()
-            if (!partFile.renameTo(modelFile)) {
-                partFile.copyTo(modelFile, overwrite = true)
-                partFile.delete()
+            // Close any previously loaded engine cleanly before swapping the model file on disk
+            engineMutex.withLock {
+                closeActiveEngineLocked()
+                val backupFile = File(modelDirectory, "$DEFAULT_MODEL_FILE.prev")
+                val hadExisting = modelFile.exists()
+                if (hadExisting) {
+                    if (backupFile.exists()) backupFile.delete()
+                    modelFile.renameTo(backupFile)
+                }
+                val swapped = if (partFile.renameTo(modelFile)) {
+                    true
+                } else {
+                    try {
+                        partFile.copyTo(modelFile, overwrite = true)
+                        partFile.delete()
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                if (!swapped) {
+                    if (hadExisting && backupFile.exists() && !modelFile.exists()) {
+                        backupFile.renameTo(modelFile)
+                    }
+                    throw IllegalStateException("Could not save downloaded model file to storage.")
+                }
+                if (backupFile.exists()) backupFile.delete()
             }
 
             val sizeMb = (modelFile.length() / (1024L * 1024L)).toInt()
@@ -180,6 +222,14 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 statusMessage = "Installed ($sizeMb MB) · Ready offline"
             )
             Result.success(modelFile)
+        } catch (ce: CancellationException) {
+            partFile.delete()
+            _status.value = _status.value.copy(
+                isDownloading = false,
+                downloadProgress = 0f,
+                statusMessage = "Download paused — retry on Wi-Fi"
+            )
+            throw ce
         } catch (e: Exception) {
             partFile.delete()
             _status.value = _status.value.copy(
@@ -188,18 +238,60 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 statusMessage = e.localizedMessage ?: "Download interrupted — retry on Wi-Fi"
             )
             Result.failure(e)
+        } finally {
+            downloadMutex.unlock()
+        }
+    }
+
+    private fun executeValidatedDownload(initialUrl: String, consume: (Response) -> Unit) {
+        var currentUrl = initialUrl
+        for (hop in 0..MAX_REDIRECT_HOPS) {
+            val allowed = if (hop == 0) {
+                isOfficialGoogleModelUrl(currentUrl)
+            } else {
+                isAllowedModelRedirectUrl(currentUrl)
+            }
+            if (!allowed) {
+                throw SecurityException("Blocked redirect to untrusted host.")
+            }
+            val request = Request.Builder()
+                .url(currentUrl)
+                .header("User-Agent", "AI-Gallery-Android/2.0")
+                .build()
+            downloadHttpClient.newCall(request).execute().use { response ->
+                if (response.code in 300..399) {
+                    val location = response.header("Location")?.trim()
+                        ?: throw IllegalStateException("Redirect missing Location header.")
+                    currentUrl = try {
+                        URI(currentUrl).resolve(location).toString()
+                    } catch (_: Exception) {
+                        throw SecurityException("Invalid redirect target.")
+                    }
+                    if (hop == MAX_REDIRECT_HOPS) {
+                        throw IllegalStateException("Too many redirects while downloading model pack.")
+                    }
+                } else if (!response.isSuccessful) {
+                    throw IllegalStateException("Official download failed (HTTP ${response.code}). Check Wi-Fi and try again.")
+                } else {
+                    consume(response)
+                    return
+                }
+            }
         }
     }
 
     suspend fun removeModelPack() = withContext(Dispatchers.IO) {
-        closeEngine()
-        if (modelFile.exists()) modelFile.delete()
+        engineMutex.withLock {
+            closeActiveEngineLocked()
+            if (modelFile.exists()) modelFile.delete()
+        }
         refreshStatus()
     }
 
-    private suspend fun getOrInitEngine(): EmbeddingEngine? = engineMutex.withLock {
-        if (!isModelReady()) return@withLock null
-        activeEngine?.let { return@withLock it }
+    /** Must be called while holding [engineMutex]. */
+    private fun getOrInitEngineLocked(): EmbeddingEngine? {
+        if (!isModelReady()) return null
+        activeEngine?.let { return it }
 
         // Prefer GPU acceleration on 8GB+ devices, with automatic clean CPU fallback
         val candidates = listOf(
@@ -218,8 +310,9 @@ class EmbeddingGemmaEngine(private val context: Context) {
         )
 
         for ((label, config) in candidates) {
+            var engine: EmbeddingEngine? = null
             try {
-                val engine = EmbeddingEngine(config)
+                engine = EmbeddingEngine(config)
                 engine.initialize()
                 activeEngine = engine
                 activeBackendName = "$label (LiteRT-LM)"
@@ -228,15 +321,17 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     activeBackend = activeBackendName,
                     statusMessage = "EmbeddingGemma 2 740M active on $label"
                 )
-                return@withLock engine
+                return engine
             } catch (e: Throwable) {
+                try { engine?.close() } catch (_: Throwable) {}
                 Log.w(TAG, "EmbeddingGemma 2 init failed on $label backend, trying fallback", e)
             }
         }
-        null
+        return null
     }
 
-    suspend fun closeEngine() = engineMutex.withLock {
+    /** Must be called while holding [engineMutex]. */
+    private fun closeActiveEngineLocked() {
         try {
             activeEngine?.close()
         } catch (_: Throwable) {
@@ -246,17 +341,21 @@ class EmbeddingGemmaEngine(private val context: Context) {
         }
     }
 
+    suspend fun closeEngine() = engineMutex.withLock {
+        closeActiveEngineLocked()
+    }
+
     /**
      * Embeds a user search query using EmbeddingGemma 2's asymmetric query task prefix.
-     * Protected by inferenceMutex + a 2.5s timeout so search NEVER stalls even if background indexing is active.
+     * Protected by engineMutex + a 2.5s timeout so search NEVER stalls or races with closeEngine().
      */
     suspend fun embedSearchQuery(rawQuery: String, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
         withContext(Dispatchers.IO) {
             val cleaned = rawQuery.trim()
             if (cleaned.isEmpty()) return@withContext null
             withTimeoutOrNull(2_500L) {
-                val engine = getOrInitEngine() ?: return@withTimeoutOrNull null
-                inferenceMutex.withLock {
+                engineMutex.withLock {
+                    val engine = getOrInitEngineLocked() ?: return@withLock null
                     try {
                         val prefixed = formatSearchQueryPrompt(cleaned)
                         val raw = engine.computeEmbedding(listOf(InputData.Text(prefixed))).embedding
@@ -280,8 +379,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
     ): FloatArray? = withContext(Dispatchers.IO) {
         val cleaned = content.trim()
         if (cleaned.isEmpty()) return@withContext null
-        val engine = getOrInitEngine() ?: return@withContext null
-        inferenceMutex.withLock {
+        engineMutex.withLock {
+            val engine = getOrInitEngineLocked() ?: return@withLock null
             try {
                 val formatted = formatDocumentPrompt(title, cleaned)
                 val raw = engine.computeEmbedding(listOf(InputData.Text(formatted))).embedding
@@ -299,9 +398,10 @@ class EmbeddingGemmaEngine(private val context: Context) {
      */
     suspend fun embedImage(bitmap: Bitmap, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
         withContext(Dispatchers.IO) {
-            val engine = getOrInitEngine() ?: return@withContext null
+            if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return@withContext null
             val jpegBytes = encodeBitmapForVision(bitmap, maxDim = 512)
-            inferenceMutex.withLock {
+            engineMutex.withLock {
+                val engine = getOrInitEngineLocked() ?: return@withLock null
                 try {
                     val raw = engine.computeEmbedding(listOf(InputData.Image(jpegBytes))).embedding
                     truncateAndNormalize(raw, mrlDims)
@@ -319,8 +419,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
     suspend fun embedAudio(wavBytes: ByteArray, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
         withContext(Dispatchers.IO) {
             if (wavBytes.isEmpty()) return@withContext null
-            val engine = getOrInitEngine() ?: return@withContext null
-            inferenceMutex.withLock {
+            engineMutex.withLock {
+                val engine = getOrInitEngineLocked() ?: return@withLock null
                 try {
                     val raw = engine.computeEmbedding(listOf(InputData.Audio(wavBytes))).embedding
                     truncateAndNormalize(raw, mrlDims)
@@ -373,13 +473,22 @@ class EmbeddingGemmaEngine(private val context: Context) {
             "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm"
         const val FULL_DIMS = 768
         const val DEFAULT_MRL_DIMS = 256
-        private const val MIN_VALID_MODEL_BYTES = 1024L * 1024L // >= 1 MB sanity guard
+        private const val MIN_VALID_MODEL_BYTES = 10L * 1024L * 1024L // >= 10 MB sanity guard
+        private const val MAX_MODEL_BYTES = 850L * 1024L * 1024L // 850 MB safety cap
+        private const val MAX_REDIRECT_HOPS = 5
 
         private val OFFICIAL_GOOGLE_URL_PREFIXES = listOf(
             "https://huggingface.co/litert-community/embeddinggemma-2-",
             "https://huggingface.co/google/embeddinggemma-2",
             "https://storage.googleapis.com/",
             "https://dl.google.com/"
+        )
+
+        private val ALLOWED_REDIRECT_HOST_SUFFIXES = listOf(
+            "huggingface.co",
+            "hf.co",
+            "storage.googleapis.com",
+            "dl.google.com"
         )
 
         /**
@@ -389,9 +498,24 @@ class EmbeddingGemmaEngine(private val context: Context) {
         fun isOfficialGoogleModelUrl(url: String): Boolean {
             val normalized = url.trim()
             if (!normalized.startsWith("https://")) return false
-            if (normalized.contains("..")) return false
+            if (normalized.contains("..") || normalized.contains("@")) return false
             return OFFICIAL_GOOGLE_URL_PREFIXES.any { prefix ->
                 normalized.startsWith(prefix, ignoreCase = false)
+            }
+        }
+
+        internal fun isAllowedModelRedirectUrl(url: String): Boolean {
+            val normalized = url.trim()
+            if (!normalized.startsWith("https://")) return false
+            if (normalized.contains("..") || normalized.contains("@")) return false
+            val host = try {
+                URI(normalized).host?.lowercase().orEmpty()
+            } catch (_: Exception) {
+                return false
+            }
+            if (host.isBlank()) return false
+            return ALLOWED_REDIRECT_HOST_SUFFIXES.any { suffix ->
+                host == suffix || host.endsWith(".$suffix")
             }
         }
 

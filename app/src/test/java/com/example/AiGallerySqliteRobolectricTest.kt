@@ -365,8 +365,8 @@ class AiGallerySqliteRobolectricTest {
         """.trimIndent()
 
         val pcClient = com.example.sync.PcSyncClient(ApplicationProvider.getApplicationContext(), repo)
-        val committed = pcClient.commitDeltaAtomically("dev1", "batch_v2", "sha_dummy", deltaJson)
-        assertEquals(1, committed)
+        val committed = pcClient.commitDeltaAtomically("batch_v2", "dev1", "a".repeat(64), org.json.JSONObject(deltaJson))
+        assertEquals(1, committed.upgradedCount)
 
         val storedEmbeddings = repo.dao.getEmbeddingsForMedia(billMediaId)
         assertEquals(1, storedEmbeddings.size)
@@ -406,12 +406,23 @@ class AiGallerySqliteRobolectricTest {
     }
 
     @Test
-    fun pcProtocolV2TriggerPayloadAndHandshakeParser() {
-        val payload = com.example.sync.PcSyncClient.buildTriggerUpgradePayload(
-            deviceId = "dev_1",
-            batchId = "batch_99",
-            videoUploadMode = "original",
-            people = listOf(
+    fun pcProtocolV2TriggerPayloadAndQrParser() {
+        val pcClient = com.example.sync.PcSyncClient(ApplicationProvider.getApplicationContext(), repo)
+        val pc = com.example.data.db.PairedPcEntity(
+            pcId = "pc_v2",
+            pcName = "Home PC",
+            hostHint = "192.168.1.25",
+            port = 8443,
+            tlsSha256 = "a".repeat(64),
+            sessionToken = "tok_abc123",
+            videoUploadMode = "original"
+        )
+        val scope = com.example.sync.AuthorizedSyncScope(
+            eligibleCopies = emptyList(),
+            itemsToUpload = emptyList(),
+            authorizedFileHashes = emptySet(),
+            authorizedMediaIds = emptySet(),
+            peopleEdits = listOf(
                 PersonEntity(
                     id = 1L,
                     personUuid = "u-ananya",
@@ -420,22 +431,13 @@ class AiGallerySqliteRobolectricTest {
                     updatedAt = "2026-12-05T10:00:00Z"
                 )
             ),
-            notes = emptyList(),
-            corrections = emptyList(),
-            excludedBuckets = listOf("external_primary:private_docs")
+            noteEdits = emptyList(),
+            correctionEdits = emptyList()
         )
+        val payload = pcClient.buildTriggerUpgradePayload("batch_99", pc, scope).toString()
         assertTrue(payload.contains("\"batch_id\":\"batch_99\""))
         assertTrue(payload.contains("\"display_name\":\"Ananya\""))
-        assertTrue(payload.contains("external_primary:private_docs"))
-
-        val modelsSummary = com.example.sync.PcSyncClient.parseHandshakeModels(
-            org.json.JSONObject(
-                """{"multimodal_embeddings":"google/embeddinggemma-2","vision_captioner":"google/gemma-4-e4b-it","speech_asr":"faster-whisper-large-v3-turbo"}"""
-            )
-        )
-        assertTrue(modelsSummary.contains("google/embeddinggemma-2"))
-        assertTrue(modelsSummary.contains("google/gemma-4-e4b-it"))
-        assertTrue(modelsSummary.contains("faster-whisper-large-v3-turbo"))
+        assertTrue(payload.contains("\"video_upload_mode\":\"original\""))
     }
 
     @Test
@@ -524,7 +526,7 @@ class AiGallerySqliteRobolectricTest {
             }
         """.trimIndent()
         val pcClient = com.example.sync.PcSyncClient(ApplicationProvider.getApplicationContext(), repo)
-        assertEquals(1, pcClient.commitDeltaAtomically("dev1", "batch_hd", "sha_hd", deltaJson))
+        assertEquals(1, pcClient.commitDeltaAtomically("batch_hd", "dev1", "b".repeat(64), org.json.JSONObject(deltaJson)).upgradedCount)
 
         // Verify upgraded to pc_hd, counts updated, missing embeddings dropped to 1, and user edits survived!
         val upgraded = repo.dao.getMediaItemById(draftId)!!

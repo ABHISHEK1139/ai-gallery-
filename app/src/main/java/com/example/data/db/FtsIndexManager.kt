@@ -88,6 +88,7 @@ class FtsIndexManager(private val database: GalleryDatabase) {
      * Never adds raw negative bm25() values to positive similarity scores; callers convert ordered hits to RRF ranks.
      */
     fun search(rawTerms: List<String>, limit: Int = 100): List<FtsHit> {
+        val safeLimit = limit.coerceIn(1, 500)
         val sanitizedTokens = rawTerms
             .map { sanitizeFtsToken(it) }
             .filter { it.isNotBlank() }
@@ -109,6 +110,8 @@ class FtsIndexManager(private val database: GalleryDatabase) {
             LIMIT ?
         """.trimIndent()
 
+        // FTS4 has no bm25() ordering in SQL, so fetch a larger candidate pool before relevance sorting
+        val fts4CandidateLimit = maxOf(safeLimit * 6, 600).coerceAtMost(2000)
         val fts4Sql = """
             SELECT media_id, segment_id, -1.0 AS rank_score,
                    transcript_text, caption_text, visual_labels_text,
@@ -118,9 +121,9 @@ class FtsIndexManager(private val database: GalleryDatabase) {
             LIMIT ?
         """.trimIndent()
 
-        fun executeQuery(sql: String, computeFallbackScore: Boolean): List<FtsHit> {
+        fun executeQuery(sql: String, sqlLimit: Int, computeFallbackScore: Boolean): List<FtsHit> {
             val hits = mutableListOf<FtsHit>()
-            db.query(sql, arrayOf<Any>(matchExpression, limit)).use { cursor ->
+            db.query(sql, arrayOf<Any>(matchExpression, sqlLimit)).use { cursor ->
                 val lowerTokens = sanitizedTokens.map { it.lowercase() }
                 while (cursor.moveToNext()) {
                     val mediaId = cursor.getLong(0)
@@ -166,20 +169,25 @@ class FtsIndexManager(private val database: GalleryDatabase) {
                     )
                 }
             }
-            return if (computeFallbackScore) hits.sortedBy { it.bm25Score } else hits
+            return if (computeFallbackScore) hits.sortedBy { it.bm25Score }.take(safeLimit) else hits
         }
 
         return try {
             if (database.isFts5Supported) {
-                executeQuery(fts5Sql, computeFallbackScore = false)
+                executeQuery(fts5Sql, safeLimit, computeFallbackScore = false)
             } else {
-                executeQuery(fts4Sql, computeFallbackScore = true)
+                executeQuery(fts4Sql, fts4CandidateLimit, computeFallbackScore = true)
             }
         } catch (e: Exception) {
-            if (database.isFts5Supported) {
+            val msg = e.message.orEmpty().lowercase()
+            val isMissingFts5 = msg.contains("no such function") ||
+                msg.contains("no such module") ||
+                msg.contains("bm25") ||
+                msg.contains("fts5")
+            if (database.isFts5Supported && isMissingFts5) {
                 database.isFts5Supported = false
                 try {
-                    return executeQuery(fts4Sql, computeFallbackScore = true)
+                    return executeQuery(fts4Sql, fts4CandidateLimit, computeFallbackScore = true)
                 } catch (fallbackErr: Exception) {
                     Log.w("FtsIndexManager", "FTS fallback query failed for expression=$matchExpression", fallbackErr)
                 }

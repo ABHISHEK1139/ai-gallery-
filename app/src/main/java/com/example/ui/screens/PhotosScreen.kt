@@ -105,12 +105,18 @@ fun PhotosScreen(
     val hasIndexedItems = remember(timeline) {
         timeline.any { it.item?.indexTier in setOf("mobile_draft", "pc_hd") }
     }
-    // Single gentle Lazy Face Nudge per session for an unnamed recurring person
-    val nudgeCandidate = remember(people) {
+    // Single gentle Lazy Face Nudge per session for an unnamed recurring person (14-day dismissal expires cleanly)
+    val nowUtcIso = remember {
+        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }.format(java.util.Date())
+    }
+    val nudgeCandidate = remember(people, nowUtcIso) {
         people.firstOrNull {
+            val dismissedUntil = it.person.nudgeDismissedUntilUtc
             !it.person.isIgnored &&
                 it.person.displayName.isNullOrBlank() &&
-                it.person.nudgeDismissedUntilUtc == null &&
+                (dismissedUntil.isNullOrBlank() || dismissedUntil <= nowUtcIso) &&
                 it.photoCount >= 2
         }
     }

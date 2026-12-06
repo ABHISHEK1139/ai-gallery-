@@ -16,6 +16,7 @@ import com.example.data.db.GalleryDatabase
 import com.example.data.db.MediaItemEntity
 import com.example.data.db.MemoryNoteEntity
 import com.example.data.db.PairedPcEntity
+import com.example.data.db.PersonRejectionEntity
 import com.example.data.db.PersonWithCount
 import com.example.data.db.ProcessingStatusEntity
 import com.example.data.db.SyncBatchEntity
@@ -34,6 +35,7 @@ import com.example.search.HybridRanker
 import com.example.search.SearchResponse
 import com.example.sync.DiscoveredPcHost
 import com.example.sync.LocalIndexWorker
+import com.example.sync.PcAutoSyncWorker
 import com.example.sync.PcSyncClient
 import com.example.sync.PinCertificateProbe
 import com.example.sync.SyncProgressUpdate
@@ -148,6 +150,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         emptyList()
     )
 
+    val personRejections: StateFlow<List<PersonRejectionEntity>> = repository.personRejections.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        emptyList()
+    )
+
     val distinctPlaces: StateFlow<List<String>> = repository.distinctPlaces.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
@@ -198,6 +206,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     init {
         viewModelScope.launch {
             preferencesRepository.ensureDeviceId()
+            syncAutoSyncSchedule()
         }
         // Automatically refresh active search results whenever timeline finishes indexing new items
         viewModelScope.launch {
@@ -207,6 +216,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+    }
+
+    private suspend fun syncAutoSyncSchedule(modeOverride: OperatingMode? = null) {
+        val mode = modeOverride ?: preferencesRepository.preferences.first().operatingMode
+        val pcs = withContext(Dispatchers.IO) { repository.dao.getAllPairedPcs() }
+        val hasAutoSyncPc = pcs.any { it.autoSyncWhileCharging && !it.certMismatchBlocked }
+        PcAutoSyncWorker.scheduleOrCancel(getApplication(), mode, hasAutoSyncPc)
     }
 
     private fun isLocalPaused(): Boolean = preferences.value.localIndexingPaused
@@ -317,23 +333,41 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (folders.isEmpty()) return 0
 
         val discovered = mutableListOf<com.example.media.SafMediaEntry>()
+        var reconciledRemoved = 0
         for (uriStr in folders) {
             if (isLocalPaused()) return 0
             try {
-                val scan = com.example.media.SafFolderScanner.scanFolderTree(app, Uri.parse(uriStr))
+                val treeUri = Uri.parse(uriStr)
+                val scan = com.example.media.SafFolderScanner.scanFolderTree(app, treeUri)
                 discovered.addAll(scan.entries)
+                if (scan.scanSucceeded) {
+                    reconciledRemoved += reconcileDeletedSafCopies(treeUri, scan.entries)
+                }
             } catch (_: Exception) {
             }
         }
 
-        val newEntries = withContext(Dispatchers.IO) {
+        val entriesToImportOrRefresh = withContext(Dispatchers.IO) {
             discovered.filter { entry ->
-                repository.dao.getMediaCopyByUri(entry.uri.toString()) == null
+                val existing = repository.dao.getMediaCopyByUri(entry.uri.toString())
+                if (existing == null) {
+                    true
+                } else {
+                    val entryModSec = entry.lastModifiedMs / 1000L
+                    val modifiedChanged = entryModSec > 0L && existing.modifiedEpoch > 0L && entryModSec != existing.modifiedEpoch
+                    val sizeChanged = entry.sizeBytes > 0L && existing.sizeBytes > 0L && entry.sizeBytes != existing.sizeBytes
+                    !existing.accessible || modifiedChanged || sizeChanged
+                }
             }
         }
 
-        if (newEntries.isEmpty()) {
-            if (!silentIfEmpty) emitSnackbar("All connected folders are up to date")
+        if (entriesToImportOrRefresh.isEmpty()) {
+            if (!silentIfEmpty) {
+                emitSnackbar(
+                    if (reconciledRemoved > 0) "Folders synced ($reconciledRemoved deleted items cleaned up)"
+                    else "All connected folders are up to date"
+                )
+            }
             return 0
         }
 
@@ -341,11 +375,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _ingestProgress.value = IngestProgressState(
             isRunning = true,
             done = 0,
-            total = newEntries.size,
-            statusText = "Adding ${newEntries.size} new photos & videos..."
+            total = entriesToImportOrRefresh.size,
+            statusText = "Adding ${entriesToImportOrRefresh.size} new or updated items..."
         )
         val summary = analyzer.ingestSafFolderEntries(
-            entries = newEntries,
+            entries = entriesToImportOrRefresh,
             operatingMode = prefs.operatingMode,
             enableVisual = prefs.onDeviceVisualEnabled,
             enableFaces = prefs.onDeviceFacesEnabled,
@@ -358,6 +392,42 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = isLocalPaused())
         return summary.importedCount
+    }
+
+    /**
+     * Reconciles SAF copies belonging to [treeUri] that were deleted or moved externally on disk
+     * so they disappear from the active timeline, FTS search, and People counts.
+     */
+    private suspend fun reconcileDeletedSafCopies(
+        treeUri: Uri,
+        scannedEntries: List<com.example.media.SafMediaEntry>
+    ): Int = withContext(Dispatchers.IO) {
+        val treePrefix = treeUri.toString()
+        val liveUris = scannedEntries.map { it.uri.toString() }.toSet()
+        val activeCopies = repository.dao.getAllActiveCopies()
+        val affectedMediaIds = mutableSetOf<Long>()
+        var removedCount = 0
+
+        for (copy in activeCopies) {
+            if (copy.sourceKind != "saf_tree") continue
+            if (!copy.mobileUri.startsWith(treePrefix)) continue
+            if (copy.mobileUri !in liveUris) {
+                repository.dao.upsertMediaCopy(copy.copy(accessible = false))
+                copy.mediaId?.let { affectedMediaIds.add(it) }
+                removedCount++
+            }
+        }
+
+        val now = repository.nowUtcIso()
+        val affectedPeople = mutableSetOf<Long>()
+        for (mid in affectedMediaIds) {
+            repository.rebuildFtsForMedia(mid)
+            repository.dao.getFacesForMedia(mid).mapNotNullTo(affectedPeople) { it.personId }
+        }
+        for (pid in affectedPeople) {
+            repository.replenishPersonCoverAndCrops(pid, now)
+        }
+        removedCount
     }
 
     // --- Media Import & On-Device Analysis ---
@@ -686,7 +756,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     ) {
         viewModelScope.launch {
             val editUuid = repository.nameOrUpdatePerson(personId, displayName, relationship, isSelf, aliases)
-            _snackbarEvents.emit(SnackbarEvent("Saved ${displayName.ifBlank { "person" }}", undoEditUuid = editUuid))
+            _snackbarEvents.emit(
+                SnackbarEvent("Saved ${displayName.ifBlank { "person" }}", undoEditUuid = editUuid.takeIf { it.isNotBlank() })
+            )
         }
     }
 
@@ -707,23 +779,29 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun mergePeople(targetPersonId: Long, sourcePersonIds: List<Long>) {
         viewModelScope.launch {
             val editUuid = repository.mergePeople(targetPersonId, sourcePersonIds)
-            _snackbarEvents.emit(SnackbarEvent("Merged people", undoEditUuid = editUuid))
+            if (editUuid.isNotBlank()) {
+                _snackbarEvents.emit(SnackbarEvent("Merged people", undoEditUuid = editUuid))
+            }
         }
     }
 
     fun reassignFace(faceId: Long, newPersonId: Long?) {
         viewModelScope.launch {
             val editUuid = repository.reassignFace(faceId, newPersonId)
-            _snackbarEvents.emit(SnackbarEvent("Face assignment updated", undoEditUuid = editUuid))
+            if (editUuid.isNotBlank()) {
+                _snackbarEvents.emit(SnackbarEvent("Face assignment updated", undoEditUuid = editUuid))
+            }
         }
     }
 
     fun hidePerson(personId: Long, hide: Boolean = true) {
         viewModelScope.launch {
             val editUuid = repository.hidePerson(personId, hide)
-            _snackbarEvents.emit(
-                SnackbarEvent(if (hide) "Person hidden" else "Person restored", undoEditUuid = editUuid)
-            )
+            if (editUuid.isNotBlank()) {
+                _snackbarEvents.emit(
+                    SnackbarEvent(if (hide) "Person hidden" else "Person restored", undoEditUuid = editUuid)
+                )
+            }
         }
     }
 
@@ -791,6 +869,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
             preferencesRepository.setOperatingMode(mode)
             LocalIndexWorker.scheduleOrCancel(getApplication(), mode, isPaused = isLocalPaused())
+            syncAutoSyncSchedule(modeOverride = mode)
             if (previous != mode) {
                 _modeTransitionNotice.value = plan.bannerMessage
                 emitSnackbar("Switched to ${mode.title}")
@@ -872,18 +951,31 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun confirmPinPairing(probe: PinCertificateProbe, pcName: String) {
-        val pc = PairedPcEntity(
-            pcId = "pc_${probe.certSha256Hex.take(8)}",
-            pcName = pcName.ifBlank { "Home PC" },
-            hostHint = probe.host,
-            port = probe.port,
-            tlsSha256 = probe.certSha256Hex,
-            sessionToken = "pin_${probe.sessionNonce}",
-            autoSyncWhileCharging = false
-        )
         viewModelScope.launch {
-            repository.savePairedPc(pc)
-            _syncState.update { it.copy(pendingPinProbe = null, postPairingConsentPc = pc) }
+            val deviceId = preferencesRepository.ensureDeviceId()
+            val exchanged = syncClient.exchangePinForToken(
+                probe = probe,
+                deviceId = deviceId,
+                fallbackPcName = pcName
+            )
+            exchanged.onSuccess { res ->
+                val pc = PairedPcEntity(
+                    pcId = res.pcId,
+                    pcName = res.pcName,
+                    hostHint = probe.host,
+                    port = probe.port,
+                    tlsSha256 = probe.certSha256Hex,
+                    sessionToken = res.sessionToken,
+                    autoSyncWhileCharging = false
+                )
+                repository.savePairedPc(pc)
+                syncAutoSyncSchedule()
+                _syncState.update { it.copy(pendingPinProbe = null, pinProbeError = null, postPairingConsentPc = pc) }
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: "PIN pairing failed. Generate a new PIN on your PC."
+                _syncState.update { it.copy(pinProbeError = msg) }
+                emitSnackbar(msg)
+            }
         }
     }
 
@@ -894,6 +986,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun setPostPairingAutoSyncConsent(pc: PairedPcEntity, autoWhileCharging: Boolean) {
         viewModelScope.launch {
             repository.savePairedPc(pc.copy(autoSyncWhileCharging = autoWhileCharging))
+            syncAutoSyncSchedule()
             _syncState.update { it.copy(postPairingConsentPc = null) }
             emitSnackbar(
                 if (autoWhileCharging) "Paired with ${pc.pcName} · Auto-sync while charging ON"
@@ -903,7 +996,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updatePcAutoSync(pc: PairedPcEntity, enabled: Boolean) {
-        viewModelScope.launch { repository.savePairedPc(pc.copy(autoSyncWhileCharging = enabled)) }
+        viewModelScope.launch {
+            repository.savePairedPc(pc.copy(autoSyncWhileCharging = enabled))
+            syncAutoSyncSchedule()
+        }
     }
 
     fun updatePcVideoMode(pc: PairedPcEntity, mode: String) {
@@ -914,6 +1010,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         syncJob?.cancel()
         viewModelScope.launch {
             repository.forgetPairedPc(pcId)
+            syncAutoSyncSchedule()
             _syncState.update { it.copy(isSyncing = false, progress = null) }
             emitSnackbar("PC forgotten and local pairing removed")
         }
@@ -921,8 +1018,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun triggerPcSync(pc: PairedPcEntity) {
         if (_syncState.value.isSyncing) return
-        val matchedHost = _syncState.value.discoveredHosts.firstOrNull {
-            it.serviceName.contains(pc.pcName, ignoreCase = true)
+        val basePcName = pc.pcName.substringBefore(" (").trim()
+        val matchedHost = _syncState.value.discoveredHosts.firstOrNull { discovered ->
+            (!discovered.pcId.isNullOrBlank() && discovered.pcId == pc.pcId) ||
+                (!discovered.tlsSha256.isNullOrBlank() && discovered.tlsSha256.equals(pc.tlsSha256, ignoreCase = true)) ||
+                discovered.serviceName.equals(basePcName, ignoreCase = true) ||
+                pc.pcName.startsWith(discovered.serviceName, ignoreCase = true)
         }?.host
 
         syncJob = viewModelScope.launch {
@@ -1035,6 +1136,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        analyzer.close()
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             embeddingEngine.closeEngine()
         }

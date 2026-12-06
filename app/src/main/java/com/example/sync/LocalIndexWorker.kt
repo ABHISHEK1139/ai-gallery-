@@ -7,15 +7,18 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.example.ai.EmbeddingGemmaEngine
 import com.example.ai.OnDeviceAnalyzer
 import com.example.data.GalleryRepository
 import com.example.data.db.GalleryDatabase
 import com.example.data.prefs.OperatingMode
 import com.example.data.prefs.PreferencesRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 
 /**
- * Charging-constrained WorkManager job that ensures Core Phone AI (OCR, scenes, faces & smiles)
+ * Background WorkManager job that ensures Core Phone AI (OCR, scenes, faces & smiles)
  * finishes indexing any pending photos across ALL operating modes, and also computes optional
  * EmbeddingGemma 2 740M vectors whenever that optional pack is installed.
  */
@@ -31,21 +34,33 @@ class LocalIndexWorker(
             return Result.success()
         }
         val db = GalleryDatabase.create(applicationContext)
-        val embeddingEngine = com.example.ai.EmbeddingGemmaEngine(applicationContext)
+        val embeddingEngine = EmbeddingGemmaEngine(applicationContext)
+        var analyzer: OnDeviceAnalyzer? = null
+        val isPausedCheck: () -> Boolean = {
+            isStopped || try {
+                runBlocking { prefsRepo.preferences.first().localIndexingPaused }
+            } catch (_: Exception) {
+                false
+            }
+        }
         return try {
             val repo = GalleryRepository(db)
-            val analyzer = OnDeviceAnalyzer(applicationContext, repo, embeddingEngine)
+            analyzer = OnDeviceAnalyzer(applicationContext, repo, embeddingEngine)
             analyzer.analyzePendingOnDevice(
                 enableVisual = prefs.onDeviceVisualEnabled,
-                enableFaces = prefs.onDeviceFacesEnabled
+                enableFaces = prefs.onDeviceFacesEnabled,
+                isPaused = isPausedCheck
             )
-            if (embeddingEngine.isModelReady()) {
-                analyzer.backfillMissingEmbeddingsOnDevice()
+            if (!isPausedCheck() && embeddingEngine.isModelReady()) {
+                analyzer.backfillMissingEmbeddingsOnDevice(isPaused = isPausedCheck)
             }
             Result.success()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
-            Result.retry()
+            if (runAttemptCount < 3) Result.retry() else Result.failure()
         } finally {
+            analyzer?.close()
             embeddingEngine.closeEngine()
         }
     }
@@ -66,7 +81,7 @@ class LocalIndexWorker(
             val req = OneTimeWorkRequestBuilder<LocalIndexWorker>()
                 .setConstraints(constraints)
                 .build()
-            wm.enqueueUniqueWork(IMMEDIATE_WORK_NAME, ExistingWorkPolicy.KEEP, req)
+            wm.enqueueUniqueWork(IMMEDIATE_WORK_NAME, ExistingWorkPolicy.REPLACE, req)
         }
 
         fun scheduleOrCancel(

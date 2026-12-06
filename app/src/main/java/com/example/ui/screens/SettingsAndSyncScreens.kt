@@ -210,7 +210,7 @@ fun SettingsScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val script = PcCompanionScriptGenerator.generateRunnablePythonServer()
+                val script = PcCompanionScriptGenerator.generateRunnablePythonServer(context)
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(script.toByteArray(Charsets.UTF_8))
                 }

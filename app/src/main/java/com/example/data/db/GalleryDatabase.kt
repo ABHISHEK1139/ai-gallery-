@@ -26,7 +26,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncUploadEntity::class,
         MediaEmbeddingEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -62,6 +62,45 @@ abstract class GalleryDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_embeddings_media_id` ON `media_embeddings` (`media_id`)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_embeddings_segment_id` ON `media_embeddings` (`segment_id`)")
                 db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_media_embeddings_media_id_modality_segment_id` ON `media_embeddings` (`media_id`, `modality`, `segment_id`)")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_items_index_tier` ON `media_items` (`index_tier`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `media_embeddings_new` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `media_id` INTEGER NOT NULL,
+                        `segment_id` INTEGER,
+                        `segment_key` INTEGER NOT NULL DEFAULT -1,
+                        `modality` TEXT NOT NULL,
+                        `model_id` TEXT NOT NULL,
+                        `dims` INTEGER NOT NULL,
+                        `vector_blob` BLOB NOT NULL,
+                        `updated_at` TEXT NOT NULL,
+                        FOREIGN KEY(`media_id`) REFERENCES `media_items`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`segment_id`) REFERENCES `video_segments`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `media_embeddings_new` (`id`, `media_id`, `segment_id`, `segment_key`, `modality`, `model_id`, `dims`, `vector_blob`, `updated_at`)
+                    SELECT `id`, `media_id`, `segment_id`, COALESCE(`segment_id`, -1), `modality`, `model_id`, `dims`, `vector_blob`, `updated_at`
+                    FROM `media_embeddings`
+                    WHERE `id` IN (
+                        SELECT MAX(`id`) FROM `media_embeddings`
+                        GROUP BY `media_id`, `modality`, COALESCE(`segment_id`, -1)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `media_embeddings`")
+                db.execSQL("ALTER TABLE `media_embeddings_new` RENAME TO `media_embeddings`")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_embeddings_media_id` ON `media_embeddings` (`media_id`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_embeddings_segment_id` ON `media_embeddings` (`segment_id`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_media_embeddings_media_id_modality_segment_key` ON `media_embeddings` (`media_id`, `modality`, `segment_key`)")
             }
         }
 
@@ -101,7 +140,7 @@ abstract class GalleryDatabase : RoomDatabase() {
                 Room.databaseBuilder(appContext, GalleryDatabase::class.java, DB_NAME)
             }
             dbInstance = builder
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .addCallback(callback)
                 .build()
             return dbInstance
@@ -170,23 +209,27 @@ abstract class GalleryDatabase : RoomDatabase() {
                 if (!created) {
                     val afterAttempt = queryExistingFtsSql(db)
                     if (afterAttempt.isNullOrBlank()) {
-                        db.execSQL(
-                            """
-                            CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts4(
-                                media_id,
-                                segment_id,
-                                place_text,
-                                visual_labels_text,
-                                caption_text,
-                                transcript_text,
-                                people_text,
-                                memory_note_text,
-                                notindexed=media_id,
-                                notindexed=segment_id,
-                                tokenize=unicode61
+                        try {
+                            db.execSQL(
+                                """
+                                CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts4(
+                                    media_id,
+                                    segment_id,
+                                    place_text,
+                                    visual_labels_text,
+                                    caption_text,
+                                    transcript_text,
+                                    people_text,
+                                    memory_note_text,
+                                    notindexed=media_id,
+                                    notindexed=segment_id,
+                                    tokenize=unicode61
+                                )
+                                """.trimIndent()
                             )
-                            """.trimIndent()
-                        )
+                        } catch (_: Exception) {
+                            // Keep DB openable even if SQLite build lacks both FTS5 and FTS4
+                        }
                     }
                 }
 

@@ -13,7 +13,8 @@ import androidx.room.PrimaryKey
         Index(value = ["captured_at_utc"]),
         Index(value = ["place_name"]),
         Index(value = ["solar_phase"]),
-        Index(value = ["burst_group_id"])
+        Index(value = ["burst_group_id"]),
+        Index(value = ["index_tier"])
     ]
 )
 data class MediaItemEntity(
@@ -373,13 +374,18 @@ data class SyncUploadEntity(
     indices = [
         Index(value = ["media_id"]),
         Index(value = ["segment_id"]),
-        Index(value = ["media_id", "modality", "segment_id"], unique = true)
+        Index(value = ["media_id", "modality", "segment_key"], unique = true)
     ]
 )
 data class MediaEmbeddingEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
     @ColumnInfo(name = "media_id") val mediaId: Long,
     @ColumnInfo(name = "segment_id") val segmentId: Long? = null,
+    /**
+     * Non-null uniqueness sentinel mirroring `segment_id ?: -1L` so SQLite enforces
+     * uniqueness on whole-item embeddings where `segment_id` is NULL.
+     */
+    @ColumnInfo(name = "segment_key", defaultValue = "-1") val segmentKey: Long = segmentId ?: -1L,
     val modality: String, // "image" | "video_frame" | "audio" | "text"
     @ColumnInfo(name = "model_id") val modelId: String = "google/embeddinggemma-2",
     val dims: Int,
@@ -392,6 +398,7 @@ data class MediaEmbeddingEntity(
         return id == other.id &&
             mediaId == other.mediaId &&
             segmentId == other.segmentId &&
+            segmentKey == other.segmentKey &&
             modality == other.modality &&
             modelId == other.modelId &&
             dims == other.dims &&
@@ -403,6 +410,7 @@ data class MediaEmbeddingEntity(
         var result = id.hashCode()
         result = 31 * result + mediaId.hashCode()
         result = 31 * result + (segmentId?.hashCode() ?: 0)
+        result = 31 * result + segmentKey.hashCode()
         result = 31 * result + modality.hashCode()
         result = 31 * result + modelId.hashCode()
         result = 31 * result + dims

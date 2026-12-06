@@ -78,6 +78,26 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  val pcCompanionGeneratedDir = layout.buildDirectory.dir("generated/pcCompanionAssets").get().asFile
+  sourceSets {
+    getByName("main") {
+      assets.directories.add(pcCompanionGeneratedDir.absolutePath)
+    }
+    getByName("test") {
+      resources.directories.add(pcCompanionGeneratedDir.absolutePath)
+    }
+  }
+}
+
+val syncPcCompanionAssets by tasks.registering(Copy::class) {
+  from(rootProject.file("pc-companion")) {
+    include("app.py", "dashboard.html")
+  }
+  into(layout.buildDirectory.dir("generated/pcCompanionAssets/pc_companion"))
+}
+
+tasks.named("preBuild") {
+  dependsOn(syncPcCompanionAssets)
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files

@@ -40,10 +40,13 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
     }
 
     suspend fun exportBackupJson(deviceId: String): String = withContext(Dispatchers.IO) {
-        val people = repository.dao.getAllPeople()
-        val notes = repository.dao.getAllMemoryNotes()
-        val corrections = repository.dao.getAllFaceCorrections()
-        val rejections = repository.dao.getAllPersonRejections()
+        val (people, notes, corrections, rejections) = repository.database.withTransaction {
+            val p = repository.dao.getAllPeople()
+            val n = repository.dao.getAllMemoryNotes()
+            val c = repository.dao.getAllFaceCorrections()
+            val r = repository.dao.getAllPersonRejections()
+            BackupSnapshot(p, n, c, r)
+        }
 
         val root = JSONObject().apply {
             put("format_version", FORMAT_VERSION)
@@ -61,6 +64,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         put("is_self", p.isSelf)
                         put("aliases_json", p.aliasesJson)
                         put("is_ignored", p.isIgnored)
+                        put("nudge_dismissed_until_utc", p.nudgeDismissedUntilUtc ?: JSONObject.NULL)
                         put("updated_at", p.updatedAt)
                     })
                 }
@@ -86,6 +90,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         put("bbox_norm_json", c.bboxNormJson)
                         put("person_uuid", c.personUuid ?: JSONObject.NULL)
                         put("action", c.action)
+                        put("status", c.status)
                         put("updated_at", c.updatedAt)
                     })
                 }
@@ -104,6 +109,50 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         root.toString(2)
     }
 
+    private data class BackupSnapshot(
+        val people: List<PersonEntity>,
+        val notes: List<MemoryNoteEntity>,
+        val corrections: List<FaceCorrectionEntity>,
+        val rejections: List<PersonRejectionEntity>
+    )
+
+    private fun validateBackupRoot(root: JSONObject): Int {
+        val version = root.optInt("format_version", -1)
+        require(version == FORMAT_VERSION) {
+            "Unsupported backup version ($version). Expected version $FORMAT_VERSION."
+        }
+        val peopleArr = root.getJSONArray("people")
+        val seenPeople = mutableSetOf<String>()
+        for (i in 0 until peopleArr.length()) {
+            val obj = peopleArr.getJSONObject(i)
+            val uuid = obj.getString("person_uuid").trim()
+            require(uuid.isNotEmpty() && seenPeople.add(uuid)) { "Invalid or duplicate person_uuid at index $i." }
+            require(obj.getInt("edit_revision") >= 0) { "Invalid edit_revision at index $i." }
+            val aliasesRaw = obj.optString("aliases_json", "[]")
+            JSONArray(aliasesRaw) // validates JSON array syntax
+        }
+        val notesArr = root.getJSONArray("memory_notes")
+        for (i in 0 until notesArr.length()) {
+            val obj = notesArr.getJSONObject(i)
+            require(obj.getString("file_hash").isNotBlank()) { "Blank note file_hash at index $i." }
+            require(obj.getInt("revision") >= 0) { "Invalid note revision at index $i." }
+            obj.getString("body")
+        }
+        val corrArr = root.getJSONArray("face_corrections")
+        val allowedActions = setOf("assign", "unassign", "ignore")
+        for (i in 0 until corrArr.length()) {
+            val obj = corrArr.getJSONObject(i)
+            require(obj.getString("correction_uuid").isNotBlank()) { "Blank correction_uuid at index $i." }
+            require(obj.getString("file_hash").isNotBlank()) { "Blank correction file_hash at index $i." }
+            val action = obj.getString("action")
+            require(action in allowedActions) { "Unsupported correction action '$action' at index $i." }
+            require(GalleryRepository.parseBbox(obj.getString("bbox_norm_json")) != null) {
+                "Invalid bbox_norm_json at index $i."
+            }
+        }
+        return version
+    }
+
     /**
      * Validates the complete backup file BEFORE opening any write transaction, returning
      * linked vs waiting-for-originals preview counts.
@@ -111,12 +160,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
     suspend fun previewRestore(rawJson: String): Result<RestorePreview> = withContext(Dispatchers.IO) {
         try {
             val root = JSONObject(rawJson)
-            val version = root.optInt("format_version", -1)
-            if (version != FORMAT_VERSION) {
-                return@withContext Result.failure(
-                    IllegalArgumentException("Unsupported backup version ($version). Expected version $FORMAT_VERSION.")
-                )
-            }
+            val version = validateBackupRoot(root)
             val sourceDeviceId = root.optString("source_device_id", "unknown")
             val peopleArr = root.getJSONArray("people")
             val notesArr = root.getJSONArray("memory_notes")
@@ -154,12 +198,14 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
     }
 
     /**
-     * Idempotently applies a validated backup inside a single transaction.
-     * Newer local revisions (including explicitly cleared notes with empty body) are NEVER overwritten.
+     * Idempotently applies a validated backup inside a single atomic transaction (including
+     * face-correction reconciliation and FTS rebuild). Newer local revisions (including explicitly
+     * cleared notes and newer applied face corrections) are NEVER overwritten.
      */
     suspend fun applyRestore(preview: RestorePreview): Result<RestoreOutcome> = withContext(Dispatchers.IO) {
         try {
             val root = JSONObject(preview.rawJson)
+            validateBackupRoot(root)
             val peopleArr = root.getJSONArray("people")
             val notesArr = root.getJSONArray("memory_notes")
             val corrArr = root.getJSONArray("face_corrections")
@@ -168,15 +214,17 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             var peopleApplied = 0
             var notesApplied = 0
             var correctionsApplied = 0
-            var waiting = 0
+            val waitingHashes = mutableSetOf<String>()
             val touchedMediaIds = mutableSetOf<Long>()
             val hashesToReconcile = mutableSetOf<String>()
+            val now = repository.nowUtcIso()
 
             repository.database.withTransaction {
                 for (i in 0 until peopleArr.length()) {
                     val obj = peopleArr.getJSONObject(i)
                     val uuid = obj.getString("person_uuid")
                     val rev = obj.getInt("edit_revision")
+                    val nudgeUntil = if (obj.isNull("nudge_dismissed_until_utc")) null else obj.optString("nudge_dismissed_until_utc").takeIf { it.isNotBlank() }
                     val existing = repository.dao.getPersonByUuid(uuid)
                     if (existing == null) {
                         repository.dao.insertPerson(
@@ -188,7 +236,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 isSelf = obj.optBoolean("is_self", false),
                                 aliasesJson = obj.optString("aliases_json", "[]"),
                                 isIgnored = obj.optBoolean("is_ignored", false),
-                                updatedAt = obj.optString("updated_at", repository.nowUtcIso())
+                                nudgeDismissedUntilUtc = nudgeUntil,
+                                updatedAt = obj.optString("updated_at", now)
                             )
                         )
                         peopleApplied++
@@ -201,7 +250,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 isSelf = obj.optBoolean("is_self", false),
                                 aliasesJson = obj.optString("aliases_json", "[]"),
                                 isIgnored = obj.optBoolean("is_ignored", false),
-                                updatedAt = obj.optString("updated_at", repository.nowUtcIso())
+                                nudgeDismissedUntilUtc = nudgeUntil ?: existing.nudgeDismissedUntilUtc,
+                                updatedAt = obj.optString("updated_at", now)
                             )
                         )
                         touchedMediaIds.addAll(repository.dao.getMediaIdsForPerson(existing.id))
@@ -220,35 +270,45 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 fileHash = hash,
                                 body = obj.getString("body"),
                                 revision = rev,
-                                updatedAt = obj.optString("updated_at", repository.nowUtcIso())
+                                updatedAt = obj.optString("updated_at", now)
                             )
                         )
                         notesApplied++
                     }
                     val item = repository.dao.getMediaItemByHash(hash)
-                    if (item != null) touchedMediaIds.add(item.id) else waiting++
+                    if (item != null) touchedMediaIds.add(item.id) else waitingHashes.add(hash)
                 }
 
                 for (i in 0 until corrArr.length()) {
                     val obj = corrArr.getJSONObject(i)
+                    val corrUuid = obj.getString("correction_uuid")
                     val hash = obj.getString("file_hash")
-                    repository.dao.upsertFaceCorrection(
-                        FaceCorrectionEntity(
-                            correctionUuid = obj.getString("correction_uuid"),
-                            fileHash = hash,
-                            segmentTimeSec = obj.optDouble("segment_time_sec", 0.0),
-                            bboxNormJson = obj.getString("bbox_norm_json"),
-                            personUuid = if (obj.isNull("person_uuid")) null else obj.getString("person_uuid"),
-                            action = obj.getString("action"),
-                            status = "needs_review",
-                            updatedAt = obj.optString("updated_at", repository.nowUtcIso())
+                    val incomingUpdatedAt = obj.optString("updated_at", now)
+                    val existingCorr = repository.dao.getFaceCorrectionByUuid(corrUuid)
+                    // Never overwrite or downgrade a newer or already-applied local correction with a stale backup
+                    val shouldApply = existingCorr == null ||
+                        (incomingUpdatedAt > existingCorr.updatedAt)
+                    if (shouldApply) {
+                        repository.dao.upsertFaceCorrection(
+                            FaceCorrectionEntity(
+                                correctionUuid = corrUuid,
+                                fileHash = hash,
+                                segmentTimeSec = obj.optDouble("segment_time_sec", 0.0),
+                                bboxNormJson = obj.getString("bbox_norm_json"),
+                                personUuid = if (obj.isNull("person_uuid")) null else obj.getString("person_uuid"),
+                                action = obj.getString("action"),
+                                status = "needs_review",
+                                updatedAt = incomingUpdatedAt
+                            )
                         )
-                    )
-                    correctionsApplied++
-                    if (repository.dao.getMediaItemByHash(hash) != null) {
-                        hashesToReconcile.add(hash)
-                    } else {
-                        waiting++
+                        correctionsApplied++
+                        if (repository.dao.getMediaItemByHash(hash) != null) {
+                            hashesToReconcile.add(hash)
+                        } else {
+                            waitingHashes.add(hash)
+                        }
+                    } else if (repository.dao.getMediaItemByHash(hash) == null) {
+                        waitingHashes.add(hash)
                     }
                 }
 
@@ -258,16 +318,17 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     val b = obj.getString("person_b_uuid")
                     if (a != b) {
                         repository.dao.insertPersonRejection(
-                            PersonRejectionEntity.canonical(a, b, obj.optString("created_at", repository.nowUtcIso()))
+                            PersonRejectionEntity.canonical(a, b, obj.optString("created_at", now))
                         )
                     }
                 }
+
+                // Run reconciliation & FTS rebuild inside the same transaction so DB and FTS stay strictly atomic
+                hashesToReconcile.forEach { repository.reconcileFaceCorrectionsInTransaction(it, now) }
+                touchedMediaIds.forEach { repository.rebuildFtsInTransaction(it) }
             }
 
-            hashesToReconcile.forEach { repository.reconcileFaceCorrections(it) }
-            touchedMediaIds.forEach { repository.rebuildFtsForMedia(it) }
-
-            Result.success(RestoreOutcome(peopleApplied, notesApplied, correctionsApplied, waiting))
+            Result.success(RestoreOutcome(peopleApplied, notesApplied, correctionsApplied, waitingHashes.size))
         } catch (e: Exception) {
             Result.failure(e)
         }

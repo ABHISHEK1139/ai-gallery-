@@ -174,6 +174,8 @@ fun MediaViewerScreen(
     var showMoreMenu by remember { mutableStateOf(false) }
     var showShareMomentSheet by remember { mutableStateOf(false) }
     var showAddCaptionDialog by remember { mutableStateOf(false) }
+    var showConfirmRemoveDialog by remember { mutableStateOf(false) }
+    var trashErrorMessage by remember { mutableStateOf<String?>(null) }
     var editingFace by remember { mutableStateOf<FaceEntity?>(null) }
     var creatingNewPersonForFace by remember { mutableStateOf<FaceEntity?>(null) }
     var showCreateTagWithoutFace by remember { mutableStateOf(false) }
@@ -208,7 +210,7 @@ fun MediaViewerScreen(
         }
     }
 
-    // Media3 ExoPlayer for videos with exact millisecond seek
+    // Media3 ExoPlayer for videos with exact millisecond seek (no surprise autoplay unless jumping to a search moment)
     val exoPlayer = remember(copy.mobileUri, isVideo) {
         if (!isVideo) null else ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(Uri.parse(copy.mobileUri)))
@@ -216,7 +218,7 @@ fun MediaViewerScreen(
             if (initialTimestampSec != null && initialTimestampSec > 0.0) {
                 seekTo((initialTimestampSec * 1000.0).toLong())
             }
-            playWhenReady = true
+            playWhenReady = initialTimestampSec != null && initialTimestampSec > 0.0
         }
     }
 
@@ -224,12 +226,18 @@ fun MediaViewerScreen(
         onDispose { exoPlayer?.release() }
     }
 
-    // Sync live subtitle overlay position while playing
+    // Sync live subtitle overlay position without spinning tightly when paused
     LaunchedEffect(exoPlayer) {
         if (exoPlayer == null) return@LaunchedEffect
         while (true) {
-            currentVideoPosMs = exoPlayer.currentPosition
-            delay(200)
+            if (exoPlayer.isPlaying) {
+                currentVideoPosMs = exoPlayer.currentPosition
+                delay(200)
+            } else {
+                val pos = exoPlayer.currentPosition
+                if (pos != currentVideoPosMs) currentVideoPosMs = pos
+                delay(650)
+            }
         }
     }
 
@@ -347,8 +355,7 @@ fun MediaViewerScreen(
                         leadingIcon = { Icon(Icons.Filled.DeleteOutline, null) },
                         onClick = {
                             showMoreMenu = false
-                            onRemoveFromGallery(copy.mobileUri)
-                            onBack()
+                            showConfirmRemoveDialog = true
                         }
                     )
                     // System Trash ONLY shown for MediaStore-backed copies on API 30+ where OS honors retention
@@ -365,9 +372,9 @@ fun MediaViewerScreen(
                                         true
                                     )
                                     trashLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
-                                } catch (_: Exception) {
-                                    onRemoveFromGallery(copy.mobileUri)
-                                    onBack()
+                                } catch (e: Exception) {
+                                    trashErrorMessage = e.localizedMessage
+                                        ?: "Android could not open the system Trash prompt for this file. Your file was not modified."
                                 }
                             }
                         )
@@ -961,6 +968,43 @@ fun MediaViewerScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
+    }
+
+    if (showConfirmRemoveDialog) {
+        AlertDialog(
+            onDismissRequest = { showConfirmRemoveDialog = false },
+            title = { Text("Remove from AI Gallery?") },
+            text = {
+                Text("This hides the item from AI Gallery without deleting your original file. You can restore it anytime from Removed & Trash.")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showConfirmRemoveDialog = false
+                    onRemoveFromGallery(copy.mobileUri)
+                    onBack()
+                }) {
+                    Text("Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmRemoveDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    trashErrorMessage?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { trashErrorMessage = null },
+            title = { Text("System Trash Unavailable") },
+            text = { Text(msg) },
+            confirmButton = {
+                Button(onClick = { trashErrorMessage = null }) {
+                    Text("OK")
+                }
+            }
+        )
     }
 
     // --- Add Spoken Caption Dialog (for offline video quote annotation) ---

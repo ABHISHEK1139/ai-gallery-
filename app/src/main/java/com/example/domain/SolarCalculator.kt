@@ -48,8 +48,20 @@ object SolarCalculator {
                 )
             }
         }
+        val pxlMatch = PXL_OR_GENERIC_DATETIME_REGEX.find(displayName)
+        if (pxlMatch != null) {
+            val (y, m, d) = pxlMatch.destructured
+            if (isValidCalendarDate(y.toInt(), m.toInt(), d.toInt())) {
+                return DateParseResult(
+                    captureTimeRaw = "$y-$m-$d",
+                    capturedAtUtc = null,
+                    captureDateOnly = "$y-$m-$d",
+                    source = "filename_date_only"
+                )
+            }
+        }
         val isoDateMatch = ISO_DATE_ONLY_REGEX.find(displayName)
-        if (isoDateMatch != null && !PXL_OR_GENERIC_DATETIME_REGEX.containsMatchIn(displayName)) {
+        if (isoDateMatch != null) {
             val (y, m, d) = isoDateMatch.destructured
             if (isValidCalendarDate(y.toInt(), m.toInt(), d.toInt())) {
                 return DateParseResult(
@@ -136,6 +148,9 @@ object SolarCalculator {
         latDeg: Double,
         lonDeg: Double
     ): Double {
+        require(isValidCalendarDate(year, month, day)) { "Invalid date: $year-$month-$day" }
+        require(utcHourDecimal in 0.0..24.0) { "Invalid utcHourDecimal: $utcHourDecimal" }
+        require(latDeg in -90.0..90.0 && lonDeg in -180.0..180.0) { "Invalid coordinates: ($latDeg, $lonDeg)" }
         val jd = julianDay(year, month, day, utcHourDecimal)
         val t = (jd - 2451545.0) / 36525.0
 
@@ -171,11 +186,7 @@ object SolarCalculator {
 
         val trueSolarTimeMin = ((utcHourDecimal * 60.0) + eqOfTimeMin + 4.0 * lonDeg) % 1440.0
         val normalizedSolarMin = if (trueSolarTimeMin < 0) trueSolarTimeMin + 1440.0 else trueSolarTimeMin
-        val hourAngleDeg = if (normalizedSolarMin / 4.0 < 0) {
-            normalizedSolarMin / 4.0 + 180.0
-        } else {
-            normalizedSolarMin / 4.0 - 180.0
-        }
+        val hourAngleDeg = normalizedSolarMin / 4.0 - 180.0
 
         val latRad = Math.toRadians(latDeg)
         val haRad = Math.toRadians(hourAngleDeg)
@@ -212,6 +223,11 @@ object SolarCalculator {
         val hh = match.groupValues[4].toInt()
         val mm = match.groupValues[5].toInt()
         val ss = match.groupValues[6].toIntOrNull() ?: 0
+        if (!isValidCalendarDate(y, m, d) || hh !in 0..23 || mm !in 0..59 || ss !in 0..59 ||
+            lat !in -90.0..90.0 || lon !in -180.0..180.0
+        ) {
+            return SolarClassification("unknown", null, "unknown")
+        }
         val utcHours = hh + mm / 60.0 + ss / 3600.0
         val elevation = computeSolarElevationDeg(y, m, d, utcHours, lat, lon)
         return classifyFromElevation(elevation)
@@ -223,6 +239,9 @@ object SolarCalculator {
      * from true measured GPS + timestamp lighting.
      */
     fun classifyFromBitmapLuminance(bitmap: Bitmap): SolarClassification {
+        if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) {
+            return SolarClassification("unknown", null, "unknown")
+        }
         val sampleW = 32
         val sampleH = 32
         val scaled = Bitmap.createScaledBitmap(bitmap, sampleW, sampleH, true)
@@ -272,6 +291,13 @@ object SolarCalculator {
     }
 
     private fun isValidCalendarDate(year: Int, month: Int, day: Int): Boolean {
-        return year in 1990..2100 && month in 1..12 && day in 1..31
+        if (year !in 1990..2100 || month !in 1..12 || day < 1) return false
+        val maxDay = when (month) {
+            1, 3, 5, 7, 8, 10, 12 -> 31
+            4, 6, 9, 11 -> 30
+            2 -> if ((year % 4 == 0 && year % 100 != 0) || year % 400 == 0) 29 else 28
+            else -> return false
+        }
+        return day <= maxDay
     }
 }

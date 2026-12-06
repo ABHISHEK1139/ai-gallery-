@@ -4,7 +4,6 @@ import com.example.ai.EmbeddingGemmaEngine
 import com.example.data.db.FaceEntity
 import com.example.data.db.FtsIndexManager
 import com.example.data.db.GalleryDao
-import com.example.data.db.MediaItemEntity
 import com.example.data.db.PersonEntity
 import com.example.data.db.TimelineMediaItem
 import com.example.data.db.VideoSegmentEntity
@@ -45,7 +44,8 @@ data class SearchResponse(
 /**
  * Multi-signal hybrid search ranker fusing SQLite FTS5 BM25 (sorted ASC, converted to RRF ranks)
  * with exact people/relationship matching, GPS locality, NOAA solar lighting, media type,
- * screenshot down-ranking, burst-shot collapsing, and strict separate seen-vs-heard video evidence.
+ * year/month constraints, screenshot filtering, burst-shot collapsing, and strict separate
+ * seen-vs-heard video evidence — using batched SQLite queries to avoid N+1 stalls.
  */
 class HybridRanker(
     private val dao: GalleryDao,
@@ -81,7 +81,7 @@ class HybridRanker(
 
         val peopleById = people.associateBy { it.id }
 
-        // 1. FTS5 search (exact semantic terms first, plus weaker expanded action hints)
+        // 1. FTS search (exact semantic terms first, plus weaker expanded action hints)
         val primaryFtsHits = ftsManager.search(parsed.semanticTerms, limit = 150)
         val expandedFtsHits = if (parsed.expandedActionHints.isNotEmpty()) {
             ftsManager.search(parsed.expandedActionHints, limit = 80)
@@ -89,7 +89,6 @@ class HybridRanker(
             emptyList()
         }
 
-        // Convert ASC-sorted BM25 hits to positive RRF scores (never adding raw negative bm25!)
         val ftsRankByMedia = mutableMapOf<Long, Double>()
         val bestTranscriptSegmentByMedia = mutableMapOf<Long, Long>()
         val ftsMatchedNote = mutableSetOf<Long>()
@@ -110,13 +109,13 @@ class HybridRanker(
 
         expandedFtsHits.forEachIndexed { index, hit ->
             if (hit.mediaId !in activeByMediaId) return@forEachIndexed
-            val rrf = 0.55 / (rrfK + index + 1) // weaker visual evidence for synonym expansions like "gifting"
+            val rrf = 0.55 / (rrfK + index + 1)
             val existing = ftsRankByMedia[hit.mediaId] ?: 0.0
             ftsRankByMedia[hit.mediaId] = maxOf(existing, rrf)
             if (hit.matchedCaptionOrLabels) ftsMatchedVisual.add(hit.mediaId)
         }
 
-        // 2. Multimodal Vector Search (EmbeddingGemma 2 740M on-device or PC-synced MRL vectors)
+        // 2. Multimodal Vector Search (aggregate best vector per mediaId BEFORE RRF rank!)
         val vectorRrfByMedia = mutableMapOf<Long, Double>()
         val vectorBestCosineByMedia = mutableMapOf<Long, Float>()
         val vectorBestSegmentByMedia = mutableMapOf<Long, Long>()
@@ -131,22 +130,38 @@ class HybridRanker(
 
         if (queryVec != null && queryVec.isNotEmpty()) {
             val allEmbeddings = dao.getAllEligibleEmbeddings()
-            val scoredEmbeddings = allEmbeddings.mapNotNull { emb ->
-                if (emb.mediaId !in activeByMediaId) return@mapNotNull null
+            val bestPerMedia = mutableMapOf<Long, Pair<Long?, Float>>()
+            for (emb in allEmbeddings) {
+                if (emb.mediaId !in activeByMediaId) continue
                 val vec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
                 val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, vec)
-                if (sim >= minVectorCosine) Triple(emb.mediaId, emb.segmentId, sim) else null
-            }.sortedByDescending { it.third }
-
-            scoredEmbeddings.forEachIndexed { index, (mediaId, segId, sim) ->
-                val rrf = 1.0 / (rrfK + index + 1)
-                val existingRrf = vectorRrfByMedia[mediaId] ?: 0.0
-                vectorRrfByMedia[mediaId] = maxOf(existingRrf, rrf)
-                val prevSim = vectorBestCosineByMedia[mediaId] ?: 0f
-                if (sim > prevSim) {
+                if (sim >= minVectorCosine) {
+                    val prev = bestPerMedia[emb.mediaId]
+                    if (prev == null || sim > prev.second) {
+                        bestPerMedia[emb.mediaId] = emb.segmentId to sim
+                    }
+                }
+            }
+            bestPerMedia.entries
+                .sortedByDescending { it.value.second }
+                .forEachIndexed { index, (mediaId, pair) ->
+                    val (segId, sim) = pair
+                    vectorRrfByMedia[mediaId] = 1.0 / (rrfK + index + 1)
                     vectorBestCosineByMedia[mediaId] = sim
                     if (segId != null) vectorBestSegmentByMedia[mediaId] = segId
                 }
+        }
+
+        // 3. Batch-load faces & video segments in chunks of 900 to eliminate N+1 DB round trips (Audit1 #17)
+        val allMediaIds = activeByMediaId.keys.toList()
+        val facesByMedia = mutableMapOf<Long, MutableList<FaceEntity>>()
+        val segmentsByMedia = mutableMapOf<Long, MutableList<VideoSegmentEntity>>()
+        for (chunk in allMediaIds.chunked(900)) {
+            dao.getFacesForMediaIds(chunk).forEach { face ->
+                facesByMedia.getOrPut(face.mediaId) { mutableListOf() }.add(face)
+            }
+            dao.getSegmentsForMediaIds(chunk).forEach { seg ->
+                segmentsByMedia.getOrPut(seg.mediaId) { mutableListOf() }.add(seg)
             }
         }
 
@@ -156,12 +171,13 @@ class HybridRanker(
         for ((mediaId, copies) in activeByMediaId) {
             val representative = copies.first()
             val item = representative.item ?: continue
-            if (item.isScreenshot && !effectiveIncludeScreenshots && parsed.semanticTerms.isNotEmpty()) {
+            // Honor screenshot exclusion consistently across ALL query shapes (including person-only queries)
+            if (item.isScreenshot && !effectiveIncludeScreenshots) {
                 continue
             }
 
-            val faces = dao.getFacesForMedia(mediaId)
-            val segments = dao.getSegmentsForMedia(mediaId)
+            val faces = facesByMedia[mediaId].orEmpty()
+            val segments = segmentsByMedia[mediaId].orEmpty()
             val mediaPersonIds = faces.mapNotNull { it.personId }.toSet()
 
             // Evaluate each signal
@@ -174,12 +190,11 @@ class HybridRanker(
             val allPeopleMatched = parsed.personSlots.isEmpty() || matchedSlots == parsed.personSlots.size
 
             val placeMatches = parsed.placeFilter == null ||
-                item.placeName.equals(parsed.placeFilter, ignoreCase = true) ||
-                item.placeAdmin.equals(parsed.placeFilter, ignoreCase = true) ||
-                item.placeCountry.equals(parsed.placeFilter, ignoreCase = true)
+                matchesPlaceField(item.placeName, parsed.placeFilter) ||
+                matchesPlaceField(item.placeAdmin, parsed.placeFilter) ||
+                matchesPlaceField(item.placeCountry, parsed.placeFilter)
 
             val solarMatches = parsed.solarPhases.isEmpty() || item.solarPhase in parsed.solarPhases
-
             val mediaTypeMatches = parsed.mediaTypeHint == null || item.mediaType == parsed.mediaTypeHint
 
             val dateRef = item.capturedAtUtc ?: item.captureDateOnly ?: ""
@@ -237,7 +252,7 @@ class HybridRanker(
             if (parsed.monthFilter != null && monthMatches) totalScore += 0.20
             if (item.isScreenshot && !parsed.explicitlyRequestsScreenshots) totalScore -= 0.40
 
-            // Determine exact vs partial match
+            // Enforce ALL explicit user constraints so mismatches are NEVER labeled exact matches (F28)
             val missingConstraints = mutableListOf<String>()
             if (!allPeopleMatched) missingConstraints.add("some people")
             if (parsed.placeFilter != null && !placeMatches) {
@@ -245,6 +260,18 @@ class HybridRanker(
             }
             if (parsed.solarPhases.isNotEmpty() && !solarMatches) {
                 missingConstraints.add(if (item.solarPhase == "unknown") "lighting unknown" else "different lighting")
+            }
+            if (parsed.mediaTypeHint != null && !mediaTypeMatches) {
+                missingConstraints.add(if (parsed.mediaTypeHint == "video") "photo, not video" else "video, not photo")
+                totalScore -= 0.35
+            }
+            if (parsed.yearFilter != null && !yearMatches) {
+                missingConstraints.add(if (dateRef.isBlank()) "year unknown" else "different year")
+                totalScore -= 0.30
+            }
+            if (parsed.monthFilter != null && !monthMatches) {
+                missingConstraints.add(if (dateRef.length < 7) "month unknown" else "different month")
+                totalScore -= 0.25
             }
             if (parsed.semanticTerms.isNotEmpty() && !hasSemanticMatch) {
                 missingConstraints.add("scene wording")
@@ -341,6 +368,7 @@ class HybridRanker(
                 parsed.placeFilter?.let { add("place:${it.lowercase()}" to "Try removing \"$it\"") }
                 parsed.solarLabel?.let { add("solar" to "Try removing \"$it\"") }
                 parsed.yearFilter?.let { add("year" to "Try removing \"$it\"") }
+                parsed.monthFilter?.let { add("month" to "Try removing month filter") }
                 parsed.mediaTypeHint?.let { add("media_type" to "Include photos & videos") }
             }
         } else emptyList()
@@ -352,6 +380,20 @@ class HybridRanker(
             weakRemovalSuggestions = weakRemovals,
             pendingIndexCount = pendingCount
         )
+    }
+
+    private fun matchesPlaceField(field: String?, filter: String): Boolean {
+        if (field.isNullOrBlank()) return false
+        if (field.equals(filter, ignoreCase = true)) return true
+        val fieldTokens = QueryParser.tokenize(field).map { it.lowercase() }
+        val filterTokens = QueryParser.tokenize(filter).map { it.lowercase() }
+        if (filterTokens.isEmpty() || filterTokens.size > fieldTokens.size) return false
+        for (start in 0..(fieldTokens.size - filterTokens.size)) {
+            if ((filterTokens.indices).all { k -> fieldTokens[start + k] == filterTokens[k] }) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun selectBestTranscriptSegment(
@@ -399,7 +441,7 @@ class HybridRanker(
     private fun collapseBursts(cards: List<SearchResultCard>): List<SearchResultCard> {
         val result = mutableListOf<SearchResultCard>()
         val burstBuckets = mutableMapOf<String, MutableList<SearchResultCard>>()
-        val burstOrder = mutableListOf<Any>() // Either SearchResultCard or burstGroupId String
+        val burstOrder = mutableListOf<Any>()
 
         for (card in cards) {
             val burstId = card.timelineItem.item?.burstGroupId

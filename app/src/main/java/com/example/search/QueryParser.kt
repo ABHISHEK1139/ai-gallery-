@@ -59,11 +59,12 @@ class QueryParser {
         }
 
         val tokens = tokenize(trimmed)
+        val lowerTokens = tokens.map { it.lowercase() }
         val consumedIndices = mutableSetOf<Int>()
         val activePeople = people.filter { !it.isIgnored }
 
-        // Build alias -> list of matching PersonEntity (supports multiple sisters sharing "sister"/"didi")
-        val aliasToPeople = mutableMapOf<String, MutableList<PersonEntity>>()
+        // Build normalized token-sequence alias -> list of matching PersonEntity (supports multi-word names like "Abhishek Kumar")
+        val aliasTokensToPeople = mutableMapOf<List<String>, MutableList<PersonEntity>>()
         val candidateNamesForFuzzy = mutableListOf<Pair<String, String>>() // (displayLabel, normalized)
 
         for (person in activePeople) {
@@ -83,60 +84,86 @@ class QueryParser {
             if (person.isSelf) {
                 names.addAll(RelationshipRules.defaultAliasesFor("me"))
             }
-            for (n in names.map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()) {
-                aliasToPeople.getOrPut(n) { mutableListOf() }.add(person)
+            for (n in names.map { it.trim() }.filter { it.isNotBlank() }.distinct()) {
+                val seq = tokenize(n).map { it.lowercase() }
+                if (seq.isNotEmpty()) {
+                    val list = aliasTokensToPeople.getOrPut(seq) { mutableListOf() }
+                    if (list.none { it.id == person.id }) list.add(person)
+                }
             }
         }
 
         val personSlots = mutableListOf<PersonSlot>()
         val matchedSlotKeys = mutableSetOf<String>()
 
-        // 1. Match people & relationship aliases (exact match first; special care for Hinglish "me" vs "mein")
-        for (i in tokens.indices) {
-            val tok = tokens[i].lowercase()
-            // Avoid matching "me" when preceded by place preposition? Actually "me with my sister" has "me" at start!
-            // In Hinglish "ayodhya me" ("in ayodhya") means "in", whereas leading "me" or "with me" means Self.
-            if (tok == "me") {
-                val prev = tokens.getOrNull(i - 1)?.lowercase()
-                val looksLikeHindiIn = prev != null && knownPlaces.any { it.equals(prev, ignoreCase = true) }
-                if (looksLikeHindiIn) continue
+        // 1. Match people & relationship aliases using longest-first 3 -> 2 -> 1 token spans (F29)
+        var i = 0
+        while (i < tokens.size) {
+            if (i in consumedIndices) {
+                i++
+                continue
             }
-            val matched = aliasToPeople[tok]
-            if (!matched.isNullOrEmpty()) {
-                val slotKey = "person:${matched.map { it.id }.sorted().joinToString(",")}"
-                if (slotKey !in droppedFilterKeys && slotKey !in matchedSlotKeys) {
-                    val label = if (matched.size == 1) {
-                        matched.first().displayName ?: tok.replaceFirstChar { it.uppercase() }
-                    } else {
-                        tok.replaceFirstChar { it.uppercase() }
+            var matchedSpanLen = 0
+            for (spanLen in 3 downTo 1) {
+                if (i + spanLen > tokens.size) continue
+                if ((i until i + spanLen).any { it in consumedIndices }) continue
+                val spanLower = lowerTokens.subList(i, i + spanLen)
+                // Special care for single-token Hinglish "me" ("ayodhya me" = "in ayodhya")
+                if (spanLen == 1 && spanLower[0] == "me") {
+                    val prev = lowerTokens.getOrNull(i - 1)
+                    val looksLikeHindiIn = prev != null && knownPlaces.any { place ->
+                        tokenize(place).map { it.lowercase() }.lastOrNull() == prev
                     }
-                    personSlots.add(
-                        PersonSlot(
-                            label = label,
-                            matchedPersonIds = matched.map { it.id }.toSet(),
-                            isAmbiguousGroup = matched.size > 1
-                        )
-                    )
-                    matchedSlotKeys.add(slotKey)
+                    if (looksLikeHindiIn) continue
                 }
-                consumedIndices.add(i)
+                val matched = aliasTokensToPeople[spanLower]
+                if (!matched.isNullOrEmpty()) {
+                    val slotKey = "person:${matched.map { it.id }.sorted().joinToString(",")}"
+                    if (slotKey !in droppedFilterKeys) {
+                        if (slotKey !in matchedSlotKeys) {
+                            val rawSpan = tokens.subList(i, i + spanLen).joinToString(" ")
+                            val label = if (matched.size == 1) {
+                                matched.first().displayName ?: rawSpan.replaceFirstChar { it.uppercase() }
+                            } else {
+                                rawSpan.replaceFirstChar { it.uppercase() }
+                            }
+                            personSlots.add(
+                                PersonSlot(
+                                    label = label,
+                                    matchedPersonIds = matched.map { it.id }.toSet(),
+                                    isAmbiguousGroup = matched.size > 1
+                                )
+                            )
+                            matchedSlotKeys.add(slotKey)
+                        }
+                        for (idx in i until i + spanLen) consumedIndices.add(idx)
+                    }
+                    matchedSpanLen = spanLen
+                    break
+                }
             }
+            i += if (matchedSpanLen > 0) matchedSpanLen else 1
         }
 
-        // 2. Match known places (exact or multi-word prefix)
+        // 2. Match known places strictly on complete word-boundary token spans (F30: "Goa" NEVER matches "goal")
         var placeFilter: String? = null
-        val sortedPlaces = knownPlaces.filter { it.isNotBlank() }.distinct().sortedByDescending { it.length }
-        val lowerQuery = trimmed.lowercase()
+        val sortedPlaces = knownPlaces
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase() }
+            .sortedByDescending { tokenize(it).size * 100 + it.length }
+
         for (place in sortedPlaces) {
-            val lowerPlace = place.lowercase()
-            if (lowerQuery.contains(lowerPlace)) {
-                val key = "place:$lowerPlace"
+            val placeTokens = tokenize(place).map { it.lowercase() }
+            if (placeTokens.isEmpty() || placeTokens.size > lowerTokens.size) continue
+            val matchStart = findTokenSpan(lowerTokens, placeTokens, consumedIndices)
+            if (matchStart >= 0) {
+                val key = "place:${place.lowercase()}"
                 if (key !in droppedFilterKeys) {
                     placeFilter = place
-                }
-                val placeTokens = tokenize(lowerPlace).toSet()
-                tokens.forEachIndexed { idx, t ->
-                    if (t.lowercase() in placeTokens) consumedIndices.add(idx)
+                    for (idx in matchStart until matchStart + placeTokens.size) {
+                        consumedIndices.add(idx)
+                    }
                 }
                 break
             }
@@ -145,17 +172,17 @@ class QueryParser {
         // 3. Match solar phase / time-of-day
         val solarPhases = mutableSetOf<String>()
         var solarLabel: String? = null
-        for (i in tokens.indices) {
-            if (i in consumedIndices) continue
-            val tok = tokens[i].lowercase()
+        for (idx in tokens.indices) {
+            if (idx in consumedIndices) continue
+            val tok = lowerTokens[idx]
             val phases = RelationshipRules.SOLAR_KEYWORDS[tok]
             if (phases != null) {
                 val key = "solar:$tok"
                 if (key !in droppedFilterKeys && "solar" !in droppedFilterKeys) {
                     solarPhases.addAll(phases)
                     if (solarLabel == null) solarLabel = tok.replaceFirstChar { it.uppercase() }
+                    consumedIndices.add(idx)
                 }
-                consumedIndices.add(i)
             }
         }
 
@@ -165,28 +192,36 @@ class QueryParser {
         var yearFilter: Int? = null
         var monthFilter: Int? = null
 
-        for (i in tokens.indices) {
-            if (i in consumedIndices) continue
-            val tok = tokens[i].lowercase()
+        for (idx in tokens.indices) {
+            if (idx in consumedIndices) continue
+            val tok = lowerTokens[idx]
             when {
                 tok in RelationshipRules.VIDEO_KEYWORDS -> {
-                    if ("media_type" !in droppedFilterKeys) mediaTypeHint = "video"
-                    consumedIndices.add(i)
+                    if ("media_type" !in droppedFilterKeys) {
+                        mediaTypeHint = "video"
+                        consumedIndices.add(idx)
+                    }
                 }
                 tok in RelationshipRules.PHOTO_KEYWORDS -> {
-                    if ("media_type" !in droppedFilterKeys) mediaTypeHint = "image"
-                    consumedIndices.add(i)
+                    if ("media_type" !in droppedFilterKeys) {
+                        mediaTypeHint = "image"
+                        consumedIndices.add(idx)
+                    }
                 }
                 tok in RelationshipRules.SCREENSHOT_KEYWORDS -> {
                     explicitlyRequestsScreenshots = true
                 }
                 tok.matches(Regex("""(19|20)\d{2}""")) -> {
-                    if ("year" !in droppedFilterKeys) yearFilter = tok.toInt()
-                    consumedIndices.add(i)
+                    if ("year" !in droppedFilterKeys) {
+                        yearFilter = tok.toInt()
+                        consumedIndices.add(idx)
+                    }
                 }
                 RelationshipRules.MONTHS.containsKey(tok) -> {
-                    if ("month" !in droppedFilterKeys) monthFilter = RelationshipRules.MONTHS[tok]
-                    consumedIndices.add(i)
+                    if ("month" !in droppedFilterKeys) {
+                        monthFilter = RelationshipRules.MONTHS[tok]
+                        consumedIndices.add(idx)
+                    }
                 }
             }
         }
@@ -197,22 +232,22 @@ class QueryParser {
         val suggestions = mutableListOf<QuerySuggestion>()
         val seenSuggestions = mutableSetOf<String>()
 
-        for (i in tokens.indices) {
-            if (i in consumedIndices) continue
-            val rawTok = tokens[i]
-            val lowerTok = rawTok.lowercase()
+        val placeCandidates = sortedPlaces.map { it to it.lowercase() }
+
+        for (idx in tokens.indices) {
+            if (idx in consumedIndices) continue
+            val rawTok = tokens[idx]
+            val lowerTok = lowerTokens[idx]
             if (lowerTok in RelationshipRules.STOP_WORDS || lowerTok.length < 2) continue
 
             semanticTerms.add(rawTok)
             RelationshipRules.ACTION_SYNONYMS[lowerTok]?.let { expandedHints.addAll(it) }
 
-            // Check single-token fuzzy suggestions against people & places
             suggestFuzzyMatch(rawTok, candidateNamesForFuzzy, "person")?.let { sug ->
                 if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
                     suggestions.add(sug)
                 }
             }
-            val placeCandidates = sortedPlaces.map { it to it.lowercase() }
             suggestFuzzyMatch(rawTok, placeCandidates, "place")?.let { sug ->
                 if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
                     suggestions.add(sug)
@@ -221,17 +256,16 @@ class QueryParser {
         }
 
         // Also check 2-word phonetic splits (e.g. voice mishearing "Cab here" -> "Kabir", "I owe diya" -> "Ayodhya")
-        for (i in 0 until tokens.size - 1) {
-            if (i in consumedIndices && (i + 1) in consumedIndices) continue
-            val combinedRaw = "${tokens[i]} ${tokens[i + 1]}"
-            val combinedCompact = "${tokens[i]}${tokens[i + 1]}".lowercase()
+        for (idx in 0 until tokens.size - 1) {
+            if (idx in consumedIndices && (idx + 1) in consumedIndices) continue
+            val combinedRaw = "${tokens[idx]} ${tokens[idx + 1]}"
+            val combinedCompact = "${lowerTokens[idx]}${lowerTokens[idx + 1]}"
             if (combinedCompact.length >= 4) {
                 suggestFuzzyMatch(combinedRaw, candidateNamesForFuzzy, "person", compactOverride = combinedCompact)?.let { sug ->
                     if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
                         suggestions.add(sug)
                     }
                 }
-                val placeCandidates = sortedPlaces.map { it to it.lowercase() }
                 suggestFuzzyMatch(combinedRaw, placeCandidates, "place", compactOverride = combinedCompact)?.let { sug ->
                     if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
                         suggestions.add(sug)
@@ -254,6 +288,26 @@ class QueryParser {
             expandedActionHints = expandedHints.distinct(),
             suggestions = suggestions.take(3)
         )
+    }
+
+    private fun findTokenSpan(
+        haystack: List<String>,
+        needle: List<String>,
+        consumedIndices: Set<Int>
+    ): Int {
+        if (needle.isEmpty() || needle.size > haystack.size) return -1
+        for (start in 0..(haystack.size - needle.size)) {
+            if ((start until start + needle.size).any { it in consumedIndices }) continue
+            var matches = true
+            for (k in needle.indices) {
+                if (haystack[start + k] != needle[k]) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches) return start
+        }
+        return -1
     }
 
     private fun suggestFuzzyMatch(

@@ -3,6 +3,8 @@ package com.example.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.location.Geocoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -17,32 +19,45 @@ import com.example.data.db.MediaEmbeddingEntity
 import com.example.data.db.MediaItemEntity
 import com.example.data.db.PersonEntity
 import com.example.data.db.PersonRefCropEntity
+import com.example.data.db.PersonRejectionEntity
 import com.example.data.db.ProcessingStatusEntity
 import com.example.data.db.VideoSegmentEntity
 import com.example.data.prefs.OperatingMode
 import com.example.domain.SolarCalculator
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.Face
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.face.FaceLandmark
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import org.json.JSONArray
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
+import java.util.Calendar
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 data class IngestionSummary(
@@ -54,22 +69,20 @@ data class IngestionSummary(
 
 /**
  * Performs 100% offline media ingestion and on-device AI analysis:
- * - Streaming SHA-256 content hashing + 64-bit dHash (burst grouping & edit-copy detection)
- * - EXIF timestamp/GPS + strict WhatsApp date-only filename fallback + NOAA solar classification
- * - ML Kit Image Labeling (offline visual scene/object tags like "boat", "water", "book")
- * - ML Kit Face Detection + local normalized face appearance descriptors + recurring face clustering
- *
- * Honors the selected OperatingMode:
- * - PC_ASSISTED: stores accessible copy immediately with index_tier='pending_pc_sync'
- * - HYBRID / PHONE_ONLY: runs on-device visual + face analysis immediately so uncaptioned photos
- *   (e.g. "didi on a boat") become searchable completely offline.
+ * - Streaming SHA-256 content hashing + 64-bit dHash (temporally bounded burst grouping & edit-copy detection)
+ * - EXIF orientation-aware bitmap decoding, true EXIF offset-to-UTC conversion, offline GPS locality lookup,
+ *   strict WhatsApp date-only filename fallback, and NOAA solar classification
+ * - ML Kit Image Labeling + Latin/Devanagari OCR + Face Detection with geometric/gradient descriptors
+ *   and rejection-aware conservative clustering
  */
 class OnDeviceAnalyzer(
     private val context: Context,
     private val repository: GalleryRepository,
     private val embeddingEngine: EmbeddingGemmaEngine? = null
 ) {
+    private var labelerInit = false
     private val imageLabeler by lazy {
+        labelerInit = true
         ImageLabeling.getClient(
             ImageLabelerOptions.Builder()
                 .setConfidenceThreshold(0.58f)
@@ -77,15 +90,21 @@ class OnDeviceAnalyzer(
         )
     }
 
+    private var latinInit = false
     private val latinTextRecognizer by lazy {
+        latinInit = true
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
+    private var devInit = false
     private val devanagariTextRecognizer by lazy {
+        devInit = true
         TextRecognition.getClient(DevanagariTextRecognizerOptions.Builder().build())
     }
 
+    private var faceInit = false
     private val faceDetector by lazy {
+        faceInit = true
         FaceDetection.getClient(
             FaceDetectorOptions.Builder()
                 .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
@@ -94,6 +113,13 @@ class OnDeviceAnalyzer(
                 .setMinFaceSize(0.08f)
                 .build()
         )
+    }
+
+    fun close() {
+        try { if (labelerInit) imageLabeler.close() } catch (_: Throwable) {}
+        try { if (latinInit) latinTextRecognizer.close() } catch (_: Throwable) {}
+        try { if (devInit) devanagariTextRecognizer.close() } catch (_: Throwable) {}
+        try { if (faceInit) faceDetector.close() } catch (_: Throwable) {}
     }
 
     suspend fun ingestSelectedUris(
@@ -107,7 +133,6 @@ class OnDeviceAnalyzer(
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): IngestionSummary = withContext(Dispatchers.IO) {
         var imported = 0
-        // Phase 1: Durable fast registration of all picked URIs into Room so closing the phone never loses items
         uris.forEach { uri ->
             yield()
             try {
@@ -117,7 +142,6 @@ class OnDeviceAnalyzer(
                         android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
                     )
                 } catch (_: SecurityException) {
-                    // Picker URIs on some Android builds remain readable for session even if persistable flag isn't set
                 }
                 val res = ingestSingleUri(
                     uri = uri,
@@ -130,31 +154,26 @@ class OnDeviceAnalyzer(
                     deferAiAnalysis = true
                 )
                 if (res.imported) imported++
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
-                // Skip unreadable URI cleanly without aborting batch
             }
         }
 
-        // Phase 2: Analyze registered items smoothly offline unless paused
+        var facesTotal = 0
         val analyzed = if (!isPaused()) {
-            analyzePendingOnDevice(
+            analyzePendingOnDeviceInternal(
                 enableVisual = enableVisual,
                 enableFaces = enableFaces,
                 isPaused = isPaused,
                 onProgress = onProgress
-            )
+            ).also { facesTotal = it.second }.first
         } else 0
 
         val remainingPending = (imported - analyzed).coerceAtLeast(0)
-        IngestionSummary(imported, analyzed, remainingPending, 0)
+        IngestionSummary(imported, analyzed, remainingPending, facesTotal)
     }
 
-    /**
-     * Ingests photos & videos discovered inside a user-selected Android SAF gallery folder
-     * (e.g. Camera, Pictures, WhatsApp Images, or DCIM), preserving each subfolder's real
-     * album name and skipping already-imported URIs for fast incremental rescans.
-     * Uses two-phase durable registration so closing the phone mid-analysis automatically resumes!
-     */
     suspend fun ingestSafFolderEntries(
         entries: List<com.example.media.SafMediaEntry>,
         operatingMode: OperatingMode,
@@ -165,82 +184,88 @@ class OnDeviceAnalyzer(
     ): IngestionSummary = withContext(Dispatchers.IO) {
         var imported = 0
 
-        // Phase 1: Fast durable registration into SQLite so gallery populates immediately & survives lock/kill
         entries.forEach { entry ->
             yield()
             try {
-                val existingCopy = repository.dao.getMediaCopyByUri(entry.uri.toString())
-                if (existingCopy == null) {
-                    val res = ingestSingleUri(
-                        uri = entry.uri,
-                        albumName = entry.albumName,
-                        bucketId = entry.bucketId,
-                        sourceKind = "saf_tree",
-                        operatingMode = operatingMode,
-                        enableVisual = enableVisual,
-                        enableFaces = enableFaces,
-                        deferAiAnalysis = true
-                    )
-                    if (res.imported) imported++
-                }
+                val res = ingestSingleUri(
+                    uri = entry.uri,
+                    albumName = entry.albumName,
+                    bucketId = entry.bucketId,
+                    sourceKind = "saf_tree",
+                    operatingMode = operatingMode,
+                    enableVisual = enableVisual,
+                    enableFaces = enableFaces,
+                    deferAiAnalysis = true,
+                    modifiedEpochOverride = (entry.lastModifiedMs / 1000L).takeIf { it > 0L },
+                    sizeBytesOverride = entry.sizeBytes.takeIf { it > 0L }
+                )
+                if (res.imported) imported++
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
-                // Skip unreadable file cleanly without aborting folder import
             }
         }
 
-        // Phase 2: Smooth resumable on-device AI analysis
+        var facesTotal = 0
         val analyzed = if (!isPaused()) {
-            analyzePendingOnDevice(
+            analyzePendingOnDeviceInternal(
                 enableVisual = enableVisual,
                 enableFaces = enableFaces,
                 isPaused = isPaused,
                 onProgress = onProgress
-            )
+            ).also { facesTotal = it.second }.first
         } else 0
 
         val remainingPending = (imported - analyzed).coerceAtLeast(0)
-        IngestionSummary(imported, analyzed, remainingPending, 0)
+        IngestionSummary(imported, analyzed, remainingPending, facesTotal)
     }
 
-    /**
-     * Runs on-device visual + OCR + face + vector analysis on any pending or interrupted items
-     * (including items left half-analyzed when the phone was locked/closed).
-     * Checks pause state and thermal headroom before each item.
-     */
     suspend fun analyzePendingOnDevice(
         enableVisual: Boolean = true,
         enableFaces: Boolean = true,
         isPaused: () -> Boolean = { false },
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
-    ): Int = withContext(Dispatchers.IO) {
+    ): Int = analyzePendingOnDeviceInternal(enableVisual, enableFaces, isPaused, onProgress).first
+
+    private suspend fun analyzePendingOnDeviceInternal(
+        enableVisual: Boolean,
+        enableFaces: Boolean,
+        isPaused: () -> Boolean,
+        onProgress: (done: Int, total: Int) -> Unit
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
         val pending = repository.dao.getItemsNeedingLocalAnalysis()
-        if (pending.isEmpty()) return@withContext 0
+        if (pending.isEmpty()) return@withContext 0 to 0
         var count = 0
+        var facesTotal = 0
         pending.forEachIndexed { idx, item ->
             yield()
-            if (isPaused() || isThermallyThrottled()) return@withContext count
+            if (isPaused() || isThermallyThrottled()) return@withContext count to facesTotal
             try {
-                val eligibleCopy = repository.dao.getCopiesForMedia(item.id)
-                    .firstOrNull { it.accessible && it.copyRemovalState == "active" }
-                if (eligibleCopy != null && !repository.dao.isAlbumExcluded(eligibleCopy.volumeName, eligibleCopy.bucketId)) {
+                // F20: find ANY eligible non-excluded active copy (never stop at an excluded first copy!)
+                val copies = repository.dao.getCopiesForMedia(item.id)
+                    .filter { it.accessible && it.copyRemovalState == "active" }
+                var eligibleCopy: MediaCopyEntity? = null
+                for (c in copies) {
+                    if (!repository.dao.isAlbumExcluded(c.volumeName, c.bucketId)) {
+                        eligibleCopy = c
+                        break
+                    }
+                }
+                if (eligibleCopy != null) {
                     val uri = Uri.parse(eligibleCopy.mobileUri)
-                    runOnDeviceAnalysisForItem(item, uri, enableVisual, enableFaces)
+                    facesTotal += runOnDeviceAnalysisForItem(item, uri, enableVisual, enableFaces)
                     count++
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
-                // Never let one corrupt/unreadable media file stall the rest of the gallery queue
             }
             onProgress(idx + 1, pending.size)
             delay(35L)
         }
-        count
+        count to facesTotal
     }
 
-    /**
-     * Backfills EmbeddingGemma 2 740M vectors for existing photos (e.g., when a user installs or
-     * imports the optional 740M pack AFTER initial setup). Strictly NEVER overwrites or downgrades
-     * existing captions, OCR, faces, or PC HD fields.
-     */
     suspend fun backfillMissingEmbeddingsOnDevice(
         isPaused: () -> Boolean = { false },
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
@@ -254,12 +279,17 @@ class OnDeviceAnalyzer(
         candidates.forEachIndexed { idx, item ->
             yield()
             if (isPaused() || isThermallyThrottled()) return@withContext updated
-            val eligibleCopy = repository.dao.getCopiesForMedia(item.id)
-                .firstOrNull { it.accessible && it.copyRemovalState == "active" }
-                ?: return@forEachIndexed
-            if (repository.dao.isAlbumExcluded(eligibleCopy.volumeName, eligibleCopy.bucketId)) {
-                return@forEachIndexed
+            val copies = repository.dao.getCopiesForMedia(item.id)
+                .filter { it.accessible && it.copyRemovalState == "active" }
+            var eligibleCopy: MediaCopyEntity? = null
+            for (c in copies) {
+                if (!repository.dao.isAlbumExcluded(c.volumeName, c.bucketId)) {
+                    eligibleCopy = c
+                    break
+                }
             }
+            if (eligibleCopy == null) return@forEachIndexed
+
             val uri = Uri.parse(eligibleCopy.mobileUri)
             val isVideo = item.mediaType == "video"
             val bmp = if (!isVideo) decodeScaledBitmap(uri, 720) else extractVideoFrame(uri, 500_000L)
@@ -281,6 +311,8 @@ class OnDeviceAnalyzer(
                         updated++
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Exception) {
             } finally {
                 bmp?.recycle()
@@ -305,13 +337,17 @@ class OnDeviceAnalyzer(
         operatingMode: OperatingMode,
         enableVisual: Boolean,
         enableFaces: Boolean,
-        deferAiAnalysis: Boolean = false
+        deferAiAnalysis: Boolean = false,
+        modifiedEpochOverride: Long? = null,
+        sizeBytesOverride: Long? = null
     ): SingleIngestResult {
         val resolver = context.contentResolver
         val mime = resolver.getType(uri).orEmpty()
         val isVideo = mime.startsWith("video/")
-        val (displayName, sizeBytes) = queryDisplayNameAndSize(uri)
-        val fileHash = computeSha256(uri) ?: UUID.randomUUID().toString().replace("-", "")
+        val (displayName, queriedSize) = queryDisplayNameAndSize(uri)
+        val sizeBytes = sizeBytesOverride ?: queriedSize
+        // Never fabricate a random UUID hash if the URI cannot be opened
+        val fileHash = computeSha256(uri) ?: return SingleIngestResult(false, false, 0)
         val now = repository.nowUtcIso()
 
         val isExcluded = repository.dao.isAlbumExcluded("external_primary", bucketId)
@@ -330,18 +366,38 @@ class OnDeviceAnalyzer(
         var photoPhash: Long? = null
 
         if (!isVideo) {
-            // Read EXIF metadata cleanly
             resolver.openInputStream(uri)?.use { stream ->
                 val exif = ExifInterface(stream)
-                width = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
-                height = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                val rawW = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                val rawH = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                val orientation = exif.getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+                val swapped = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                    orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                    orientation == ExifInterface.ORIENTATION_TRANSVERSE
+                width = if (swapped) rawH else rawW
+                height = if (swapped) rawW else rawH
+
                 val dt = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
                     ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
                 val offset = exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL)
+                    ?: exif.getAttribute(ExifInterface.TAG_OFFSET_TIME)
                 if (!dt.isNullOrBlank()) {
                     captureRaw = dt
-                    captureUtc = convertExifToUtcIso(dt, offset)
-                    captureSource = if (offset != null) "exif_with_offset" else "exif_local"
+                    // F23: Convert real EXIF offset to UTC; if offset missing, keep captureDateOnly + captureRaw without fabricating Z!
+                    val utcConverted = convertExifToUtcIso(dt, offset)
+                    if (utcConverted != null) {
+                        captureUtc = utcConverted
+                        captureDateOnly = utcConverted.take(10)
+                        captureSource = "exif_with_offset"
+                    } else {
+                        captureDateOnly = extractExifDateOnly(dt)
+                        captureUtc = null
+                        captureSource = "exif_local"
+                    }
                 }
                 val latLon = exif.latLong
                 if (latLon != null && latLon.size == 2) {
@@ -361,7 +417,13 @@ class OnDeviceAnalyzer(
                 if (!rawDate.isNullOrBlank()) {
                     captureRaw = rawDate
                     captureUtc = parseQuickTimeDate(rawDate)
+                    captureDateOnly = captureUtc?.take(10)
                     captureSource = "container_date"
+                }
+                val locStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION)
+                parseIso6709Location(locStr)?.let { (la, lo) ->
+                    lat = la
+                    lon = lo
                 }
             } catch (_: Exception) {
             } finally {
@@ -369,7 +431,6 @@ class OnDeviceAnalyzer(
             }
         }
 
-        // Strict WhatsApp / filename date-only fallback (NEVER invents midnight UTC!)
         if (captureUtc == null && captureDateOnly == null) {
             SolarCalculator.parseFilenameDateFallback(displayName)?.let { fallback ->
                 captureRaw = fallback.captureTimeRaw
@@ -379,7 +440,6 @@ class OnDeviceAnalyzer(
             }
         }
 
-        // Approximate album-year fallback for old cameras/scans if no EXIF or filename date exists
         if (captureUtc == null && captureDateOnly == null) {
             SolarCalculator.parseAlbumYearFallback(albumName)?.let { albumHint ->
                 captureRaw = albumHint.captureTimeRaw
@@ -388,19 +448,21 @@ class OnDeviceAnalyzer(
             }
         }
 
-        // Solar classification: NOAA solar angle first, then local EXIF clock hour if GPS is missing
+        // Solar classification: NOAA solar angle when true UTC+GPS exist, else local EXIF clock hour (works even without offset!)
         val solar = SolarCalculator.classifyFromUtcAndCoords(captureUtc, lat, lon).let { exact ->
             if (exact.phase != "unknown") exact
-            else if (captureUtc != null) SolarCalculator.classifyFromLocalClockHour(captureRaw)
-            else exact
+            else if (captureSource == "exif_with_offset" || captureSource == "exif_local") {
+                SolarCalculator.classifyFromLocalClockHour(captureRaw)
+            } else exact
         }
 
-        // Time-window co-location fallback (±2h) or non-generic album place hint when GPS is missing
-        val inferredPlaceName = if (lat == null && lon == null) {
+        // Audit1 #19: Reverse-geocode GPS coordinates offline first, else infer from nearby/album place
+        val resolvedPlaceName = if (lat != null && lon != null) {
+            resolvePlaceFromCoordsOffline(lat!!, lon!!) ?: inferNearbyOrAlbumPlace(captureUtc, albumName)
+        } else {
             inferNearbyOrAlbumPlace(captureUtc, albumName)
-        } else null
+        }
 
-        // Skip heavy bitmap decoding during Phase 1 fast registration; Phase 2 decodes & hashes cleanly
         val decodedBitmap = if (!deferAiAnalysis) {
             if (!isVideo) decodeScaledBitmap(uri, 720) else extractVideoFrame(uri, 0L)
         } else null
@@ -412,13 +474,11 @@ class OnDeviceAnalyzer(
             }
         }
 
-        // Check burst grouping against recent items (<= 6 Hamming distance)
+        // F33: Temporally bounded burst grouping
         val burstGroupId = if (!isVideo && photoPhash != null) {
-            findMatchingBurstGroup(photoPhash)
+            findMatchingBurstGroup(photoPhash, captureUtc, captureDateOnly)
         } else null
 
-        // Always persist initial index_tier='pending_pc_sync' until ML Kit + FTS actually commit,
-        // so locking/closing the phone mid-import NEVER leaves an unsearchable half-analyzed item.
         val shouldAnalyzeLocally = !isExcluded && !deferAiAnalysis
         val initialIndexTier = if (isExcluded) "excluded" else "pending_pc_sync"
 
@@ -426,6 +486,18 @@ class OnDeviceAnalyzer(
         repository.database.withTransaction {
             val existing = repository.dao.getMediaItemByHash(fileHash)
             mediaId = if (existing != null) {
+                // F21: Revive a previously excluded item if a new eligible non-excluded copy appears!
+                if (existing.indexTier == "excluded" && !isExcluded) {
+                    repository.dao.updateMediaItem(
+                        existing.copy(
+                            indexTier = "pending_pc_sync",
+                            placeName = existing.placeName ?: resolvedPlaceName,
+                            updatedAt = now
+                        )
+                    )
+                } else if (existing.placeName.isNullOrBlank() && !resolvedPlaceName.isNullOrBlank()) {
+                    repository.dao.updateMediaItem(existing.copy(placeName = resolvedPlaceName, updatedAt = now))
+                }
                 existing.id
             } else {
                 repository.dao.insertMediaItem(
@@ -442,7 +514,7 @@ class OnDeviceAnalyzer(
                         capturedAtUtc = captureUtc,
                         lat = lat,
                         lon = lon,
-                        placeName = inferredPlaceName,
+                        placeName = resolvedPlaceName,
                         solarPhase = solar.phase,
                         solarElevation = solar.elevationDeg,
                         solarSource = solar.source.takeIf { it != "unknown" },
@@ -465,7 +537,7 @@ class OnDeviceAnalyzer(
                     volumeName = "external_primary",
                     bucketId = bucketId,
                     sizeBytes = sizeBytes,
-                    modifiedEpoch = System.currentTimeMillis() / 1000L,
+                    modifiedEpoch = modifiedEpochOverride ?: (System.currentTimeMillis() / 1000L),
                     album = albumName,
                     displayName = displayName,
                     accessible = true,
@@ -477,8 +549,8 @@ class OnDeviceAnalyzer(
                     mediaId = mediaId,
                     stage = "metadata",
                     state = "done",
-                    producerVersion = "android_meta_v1",
-                    settingsDigest = "exif+noaa+wa_date_only",
+                    producerVersion = "android_meta_v2",
+                    settingsDigest = "exif+noaa+wa_date_only+geo",
                     reason = if (lat == null) "GPS missing" else null,
                     updatedAt = now
                 )
@@ -510,8 +582,10 @@ class OnDeviceAnalyzer(
     }
 
     /**
-     * Runs on-device ML Kit visual labeling + ML Kit face detection/clustering on a photo or sampled video keyframes.
-     * Re-checks album eligibility right before committing searchable analysis.
+     * Runs on-device ML Kit visual labeling + OCR + face detection/clustering on a photo or
+     * sampled video keyframes (processing one frame at a time to avoid peak memory spikes).
+     * Serialized via [analysisMutex] and clears prior unlocked faces before inserting new ones
+     * so concurrent foreground/WorkManager runs NEVER create duplicate faces (F19).
      */
     suspend fun runOnDeviceAnalysisForItem(
         item: MediaItemEntity,
@@ -522,367 +596,379 @@ class OnDeviceAnalyzer(
     ): Int = withContext(Dispatchers.IO) {
         val now = repository.nowUtcIso()
         val isVideo = item.mediaType == "video"
-        val framesToAnalyze = mutableListOf<Pair<Double, Bitmap>>() // (timestampSec, bitmap)
-        val ownedBitmaps = mutableListOf<Bitmap>()
+        val discoveredLabels = linkedSetOf<String>()
+        val discoveredMoods = linkedSetOf<String>()
+        val discoveredOcrLines = linkedSetOf<String>()
+        val detectedFaceSpecs = mutableListOf<DetectedFaceSpec>()
+        val frameEmbeddings = mutableListOf<Pair<Double, FloatArray>>()
+        var visualSolarFallback: String? = null
+        var computedPhash = item.photoPhash
+        var decodedAnyFrame = false
 
         try {
-            if (!isVideo) {
-                val bmp = preDecodedBitmap ?: decodeScaledBitmap(uri, 720)
-                if (bmp != null) {
-                    framesToAnalyze.add(0.0 to bmp)
-                    if (preDecodedBitmap == null) ownedBitmaps.add(bmp)
-                }
+            val sampleTimes = if (!isVideo) {
+                listOf(0.0)
             } else {
-                // Sample up to 3 keyframes across the video (start, middle, end) for visual + face discovery
                 val dur = item.durationSec.coerceAtLeast(1.0)
-                val sampleSecs = listOf(0.5, dur * 0.5, (dur - 0.5).coerceAtLeast(0.5)).distinct()
-                for (sec in sampleSecs) {
-                    extractVideoFrame(uri, (sec * 1_000_000L).toLong())?.let { bmp ->
-                        framesToAnalyze.add(sec to bmp)
-                        ownedBitmaps.add(bmp)
+                listOf(0.5, dur * 0.5, (dur - 0.5).coerceAtLeast(0.5)).distinct()
+            }
+
+            for ((frameIdx, timestampSec) in sampleTimes.withIndex()) {
+                val isPreDecoded = !isVideo && frameIdx == 0 && preDecodedBitmap != null
+                val bmp = when {
+                    isPreDecoded -> preDecodedBitmap
+                    !isVideo -> decodeScaledBitmap(uri, 720)
+                    else -> extractVideoFrame(uri, (timestampSec * 1_000_000L).toLong())
+                } ?: continue
+
+                decodedAnyFrame = true
+                try {
+                    if (!isVideo && computedPhash == null) {
+                        computedPhash = computeDHash64(bmp)
                     }
+                    val inputImage = InputImage.fromBitmap(bmp, 0)
+
+                    if (enableVisual) {
+                        try {
+                            val labels = imageLabeler.process(inputImage).awaitResult()
+                            labels.filter { it.confidence >= 0.58f }.forEach { lbl ->
+                                discoveredLabels.add(lbl.text.lowercase())
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                        }
+
+                        try {
+                            val latinRes = latinTextRecognizer.process(inputImage).awaitResult()
+                            latinRes.textBlocks.forEach { block ->
+                                val clean = block.text.trim().replace(Regex("\\s+"), " ")
+                                if (clean.length >= 2) discoveredOcrLines.add(clean)
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                        }
+
+                        try {
+                            val devRes = devanagariTextRecognizer.process(inputImage).awaitResult()
+                            devRes.textBlocks.forEach { block ->
+                                val clean = block.text.trim().replace(Regex("\\s+"), " ")
+                                if (clean.length >= 2) discoveredOcrLines.add(clean)
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                        }
+
+                        if (embeddingEngine?.isModelReady() == true) {
+                            embeddingEngine.embedImage(bmp)?.let { vec ->
+                                frameEmbeddings.add(timestampSec to vec)
+                            }
+                        }
+
+                        if (item.solarPhase == "unknown" && visualSolarFallback == null) {
+                            val lum = SolarCalculator.classifyFromBitmapLuminance(bmp)
+                            if (lum.phase != "unknown") visualSolarFallback = lum.phase
+                        }
+                    }
+
+                    if (enableFaces) {
+                        try {
+                            val faces = faceDetector.process(inputImage).awaitResult()
+                            for (face in faces) {
+                                val smileProb = face.smilingProbability ?: -1f
+                                if (smileProb >= 0.72f) {
+                                    discoveredMoods.add("smiling")
+                                    discoveredMoods.add("happy")
+                                }
+                                if (smileProb >= 0.90f) {
+                                    discoveredMoods.add("laughing")
+                                    discoveredMoods.add("joyful")
+                                }
+                                val leftEye = face.leftEyeOpenProbability ?: -1f
+                                val rightEye = face.rightEyeOpenProbability ?: -1f
+                                if (leftEye in 0f..0.25f && rightEye in 0f..0.25f) {
+                                    discoveredMoods.add("eyes closed")
+                                }
+
+                                val box = face.boundingBox
+                                if (box.width() < 36 || box.height() < 36) continue
+                                val x1 = (box.left.toFloat() / bmp.width).coerceIn(0f, 1f)
+                                val y1 = (box.top.toFloat() / bmp.height).coerceIn(0f, 1f)
+                                val x2 = (box.right.toFloat() / bmp.width).coerceIn(0f, 1f)
+                                val y2 = (box.bottom.toFloat() / bmp.height).coerceIn(0f, 1f)
+                                val frontality = (1f - (abs(face.headEulerAngleY) + abs(face.headEulerAngleZ)) / 90f)
+                                    .coerceIn(0.1f, 1f)
+                                val areaRatio = ((x2 - x1) * (y2 - y1)).coerceIn(0.01f, 1f)
+                                val quality = frontality * 0.65f + sqrt(areaRatio) * 0.35f
+                                val descriptor = computeCompactFaceDescriptor(bmp, x1, y1, x2, y2, face)
+                                detectedFaceSpecs.add(
+                                    DetectedFaceSpec(
+                                        timestampSec = timestampSec,
+                                        bboxNorm = floatArrayOf(x1, y1, x2, y2),
+                                        qualityScore = quality,
+                                        descriptor = descriptor,
+                                        cropBitmap = cropSafeFace(bmp, x1, y1, x2, y2)
+                                    )
+                                )
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                        }
+                    }
+                } finally {
+                    if (!isPreDecoded) bmp.recycle()
                 }
             }
 
-            if (framesToAnalyze.isEmpty()) {
-                // Mark unreadable/unsupported media done so it does not stall the pending queue forever
-                repository.database.withTransaction {
-                    val cur = repository.dao.getMediaItemById(item.id)
-                    if (cur != null && cur.indexTier == "pending_pc_sync") {
-                        repository.dao.updateMediaItem(cur.copy(indexTier = "mobile_draft", updatedAt = now))
-                    }
-                    repository.dao.upsertProcessingStatus(
-                        ProcessingStatusEntity(
-                            mediaId = item.id,
-                            stage = "visual",
-                            state = "done",
-                            producerVersion = "mlkit_labeler_v1",
-                            settingsDigest = "unreadable_skip",
-                            reason = "Could not decode preview frame",
-                            updatedAt = now
+            if (!decodedAnyFrame) {
+                analysisMutex.withLock {
+                    repository.database.withTransaction {
+                        val cur = repository.dao.getMediaItemById(item.id)
+                        if (cur != null && cur.indexTier == "pending_pc_sync") {
+                            repository.dao.updateMediaItem(cur.copy(indexTier = "mobile_draft", updatedAt = now))
+                        }
+                        repository.dao.upsertProcessingStatus(
+                            ProcessingStatusEntity(
+                                mediaId = item.id,
+                                stage = "visual",
+                                state = "done",
+                                producerVersion = "mlkit_labeler_v1",
+                                settingsDigest = "unreadable_skip",
+                                reason = "Could not decode preview frame",
+                                updatedAt = now
+                            )
                         )
-                    )
+                    }
                 }
                 repository.rebuildFtsForMedia(item.id)
                 return@withContext 0
             }
 
-            val computedPhash = if (!isVideo && item.photoPhash == null) {
-                computeDHash64(framesToAnalyze.first().second)
-            } else item.photoPhash
             val computedBurstId = if (!isVideo && item.burstGroupId == null && computedPhash != null) {
-                findMatchingBurstGroup(computedPhash)
+                findMatchingBurstGroup(computedPhash, item.capturedAtUtc, item.captureDateOnly)
             } else item.burstGroupId
 
-            val discoveredLabels = linkedSetOf<String>()
-            val discoveredMoods = linkedSetOf<String>()
-            val discoveredOcrLines = linkedSetOf<String>()
-            val detectedFaceSpecs = mutableListOf<DetectedFaceSpec>()
-            val frameEmbeddings = mutableListOf<Pair<Double, FloatArray>>() // (timestampSec, MRL vector)
-            var visualSolarFallback: String? = null
-
-            for ((timestampSec, bmp) in framesToAnalyze) {
-                val inputImage = InputImage.fromBitmap(bmp, 0)
-
-                if (enableVisual) {
-                    try {
-                        val labels = imageLabeler.process(inputImage).awaitResult()
-                        labels.filter { it.confidence >= 0.58f }.forEach { lbl ->
-                            discoveredLabels.add(lbl.text.lowercase())
-                        }
-                    } catch (_: Exception) {
-                    }
-
-                    // On-device OCR (Latin + Devanagari) for bills, restaurant signboards, tickets & old date-stamps
-                    try {
-                        val latinRes = latinTextRecognizer.process(inputImage).awaitResult()
-                        latinRes.textBlocks.forEach { block ->
-                            val clean = block.text.trim().replace(Regex("\\s+"), " ")
-                            if (clean.length >= 2) discoveredOcrLines.add(clean)
-                        }
-                    } catch (_: Exception) {
-                    }
-                    try {
-                        val devRes = devanagariTextRecognizer.process(inputImage).awaitResult()
-                        devRes.textBlocks.forEach { block ->
-                            val clean = block.text.trim().replace(Regex("\\s+"), " ")
-                            if (clean.length >= 2) discoveredOcrLines.add(clean)
-                        }
-                    } catch (_: Exception) {
-                    }
-
-                    // EmbeddingGemma 2 740M Omnimodal direct vision embedding (shared 768d/MRL-256d vector space)
-                    if (embeddingEngine?.isModelReady() == true) {
-                        embeddingEngine.embedImage(bmp)?.let { vec ->
-                            frameEmbeddings.add(timestampSec to vec)
-                        }
-                    }
-
-                    // Visual luminance fallback ONLY when true solar phase is unknown
-                    if (item.solarPhase == "unknown" && visualSolarFallback == null) {
-                        val lum = SolarCalculator.classifyFromBitmapLuminance(bmp)
-                        if (lum.phase != "unknown") visualSolarFallback = lum.phase
-                    }
-                }
-
-                if (enableFaces) {
-                    try {
-                        val faces = faceDetector.process(inputImage).awaitResult()
-                        for (face in faces) {
-                            // Conservative mood/expression tagging (never guessing "sad" from neutral resting face)
-                            val smileProb = face.smilingProbability ?: -1f
-                            if (smileProb >= 0.72f) {
-                                discoveredMoods.add("smiling")
-                                discoveredMoods.add("happy")
-                            }
-                            if (smileProb >= 0.90f) {
-                                discoveredMoods.add("laughing")
-                                discoveredMoods.add("joyful")
-                            }
-                            val leftEye = face.leftEyeOpenProbability ?: -1f
-                            val rightEye = face.rightEyeOpenProbability ?: -1f
-                            if (leftEye in 0f..0.25f && rightEye in 0f..0.25f) {
-                                discoveredMoods.add("eyes closed")
-                            }
-
-                            val box = face.boundingBox
-                            if (box.width() < 36 || box.height() < 36) continue // reject tiny crowd/background faces
-                            val x1 = (box.left.toFloat() / bmp.width).coerceIn(0f, 1f)
-                            val y1 = (box.top.toFloat() / bmp.height).coerceIn(0f, 1f)
-                            val x2 = (box.right.toFloat() / bmp.width).coerceIn(0f, 1f)
-                            val y2 = (box.bottom.toFloat() / bmp.height).coerceIn(0f, 1f)
-                            val frontality = (1f - (abs(face.headEulerAngleY) + abs(face.headEulerAngleZ)) / 90f)
-                                .coerceIn(0.1f, 1f)
-                            val areaRatio = ((x2 - x1) * (y2 - y1)).coerceIn(0.01f, 1f)
-                            val quality = frontality * 0.65f + sqrt(areaRatio) * 0.35f
-                            val descriptor = computeCompactFaceDescriptor(bmp, x1, y1, x2, y2)
-                            detectedFaceSpecs.add(
-                                DetectedFaceSpec(
-                                    timestampSec = timestampSec,
-                                    bboxNorm = floatArrayOf(x1, y1, x2, y2),
-                                    qualityScore = quality,
-                                    descriptor = descriptor,
-                                    cropBitmap = cropSafeFace(bmp, x1, y1, x2, y2)
-                                )
-                            )
-                        }
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-
-            // Enrich document/bill/restaurant semantic labels from extracted OCR text
             val ocrCombined = discoveredOcrLines.joinToString(" | ").take(1200)
             detectOcrCategoryTags(ocrCombined).forEach { discoveredLabels.add(it) }
             val ocrDateFallback = if (item.capturedAtUtc == null && item.captureDateOnly == null) {
                 SolarCalculator.parseOcrPrintedDateStamp(ocrCombined)
             } else null
 
-            // Optional text embedding for rich OCR / note / caption text in EmbeddingGemma 2 space
             val textEmbedding = if (embeddingEngine?.isModelReady() == true && ocrCombined.length >= 12) {
                 embeddingEngine.embedTextDocument(item.placeName, ocrCombined)
             } else null
 
-            // Privacy order-of-operations guard: recheck eligibility IMMEDIATELY before committing
             if (repository.dao.countEligibleCopiesForMedia(item.id) == 0) {
-                detectedFaceSpecs.forEach { it.cropBitmap?.recycle() }
                 return@withContext 0
             }
 
-            repository.database.withTransaction {
-                val existingItem = repository.dao.getMediaItemById(item.id) ?: return@withTransaction
-                if (existingItem.indexTier == "excluded") return@withTransaction
+            // F19: Serialize DB commit across foreground/WorkManager to avoid duplicate faces/keyframes
+            analysisMutex.withLock {
+                repository.database.withTransaction {
+                    val existingItem = repository.dao.getMediaItemById(item.id) ?: return@withTransaction
+                    if (existingItem.indexTier == "excluded") return@withTransaction
 
-                val isAlreadyPcHd = existingItem.indexTier == "pc_hd"
-                val labelCsv = discoveredLabels.joinToString(", ")
-                val moodCsv = discoveredMoods.joinToString(", ")
-                val fallbackSolar = visualSolarFallback
-                val updatedSolarPhase = if (existingItem.solarPhase == "unknown" && fallbackSolar != null) {
-                    fallbackSolar
-                } else existingItem.solarPhase
-                val updatedSolarSource = if (existingItem.solarPhase == "unknown" && fallbackSolar != null) {
-                    "visual_fallback"
-                } else existingItem.solarSource
+                    val isAlreadyPcHd = existingItem.indexTier == "pc_hd"
+                    val labelCsv = discoveredLabels.joinToString(", ")
+                    val moodCsv = discoveredMoods.joinToString(", ")
+                    val fallbackSolar = visualSolarFallback
+                    val updatedSolarPhase = if (existingItem.solarPhase == "unknown" && fallbackSolar != null) {
+                        fallbackSolar
+                    } else existingItem.solarPhase
+                    val updatedSolarSource = if (existingItem.solarPhase == "unknown" && fallbackSolar != null) {
+                        "visual_fallback"
+                    } else existingItem.solarSource
 
-                // Monotonic Never-Downgrade Guard: if this item was already upgraded to PC HD
-                // (Gemma 4 Vision / PaddleOCR / Whisper / Buffalo_L), phone Core AI NEVER overwrites
-                // PC-authored labels, OCR, moods, captions, faces, or higher-dim vectors.
-                repository.dao.updateMediaItem(
-                    existingItem.copy(
-                        photoPhash = existingItem.photoPhash ?: computedPhash,
-                        burstGroupId = existingItem.burstGroupId ?: computedBurstId,
-                        visualLabels = if (isAlreadyPcHd && existingItem.visualLabels.isNotBlank()) {
-                            existingItem.visualLabels
-                        } else if (labelCsv.isNotBlank()) labelCsv else existingItem.visualLabels,
-                        ocrText = if (isAlreadyPcHd && existingItem.ocrText.isNotBlank()) {
-                            existingItem.ocrText
-                        } else if (ocrCombined.isNotBlank()) ocrCombined else existingItem.ocrText,
-                        moodTags = if (isAlreadyPcHd && existingItem.moodTags.isNotBlank()) {
-                            existingItem.moodTags
-                        } else if (moodCsv.isNotBlank()) moodCsv else existingItem.moodTags,
-                        captureDateOnly = existingItem.captureDateOnly ?: ocrDateFallback?.captureDateOnly,
-                        captureTimeRaw = existingItem.captureTimeRaw ?: ocrDateFallback?.captureTimeRaw,
-                        captureTimeSource = if (existingItem.captureDateOnly == null && ocrDateFallback != null) {
-                            ocrDateFallback.source
-                        } else existingItem.captureTimeSource,
-                        solarPhase = updatedSolarPhase,
-                        solarSource = updatedSolarSource,
-                        indexTier = if (isAlreadyPcHd) "pc_hd" else "mobile_draft",
-                        updatedAt = now
+                    repository.dao.updateMediaItem(
+                        existingItem.copy(
+                            photoPhash = existingItem.photoPhash ?: computedPhash,
+                            burstGroupId = existingItem.burstGroupId ?: computedBurstId,
+                            visualLabels = if (isAlreadyPcHd && existingItem.visualLabels.isNotBlank()) {
+                                existingItem.visualLabels
+                            } else if (labelCsv.isNotBlank()) labelCsv else existingItem.visualLabels,
+                            ocrText = if (isAlreadyPcHd && existingItem.ocrText.isNotBlank()) {
+                                existingItem.ocrText
+                            } else if (ocrCombined.isNotBlank()) ocrCombined else existingItem.ocrText,
+                            moodTags = if (isAlreadyPcHd && existingItem.moodTags.isNotBlank()) {
+                                existingItem.moodTags
+                            } else if (moodCsv.isNotBlank()) moodCsv else existingItem.moodTags,
+                            captureDateOnly = existingItem.captureDateOnly ?: ocrDateFallback?.captureDateOnly,
+                            captureTimeRaw = existingItem.captureTimeRaw ?: ocrDateFallback?.captureTimeRaw,
+                            captureTimeSource = if (existingItem.captureDateOnly == null && ocrDateFallback != null) {
+                                ocrDateFallback.source
+                            } else existingItem.captureTimeSource,
+                            solarPhase = updatedSolarPhase,
+                            solarSource = updatedSolarSource,
+                            indexTier = if (isAlreadyPcHd) "pc_hd" else "mobile_draft",
+                            updatedAt = now
+                        )
                     )
-                )
 
-                // Persist EmbeddingGemma 2 740M vectors only if we won't downgrade an existing higher-dim PC vector
-                val existingEmbeddings = repository.dao.getEmbeddingsForMedia(item.id)
-                val maxExistingDims = existingEmbeddings.maxOfOrNull { it.dims } ?: 0
-                if (frameEmbeddings.isNotEmpty() && !(isAlreadyPcHd && maxExistingDims >= frameEmbeddings.first().second.size)) {
-                    for ((sec, vec) in frameEmbeddings) {
-                        val segId = if (isVideo) {
-                            repository.dao.insertVideoSegment(
-                                VideoSegmentEntity(
+                    val existingEmbeddings = repository.dao.getEmbeddingsForMedia(item.id)
+                    val maxExistingDims = existingEmbeddings.maxOfOrNull { it.dims } ?: 0
+                    if (frameEmbeddings.isNotEmpty() && !(isAlreadyPcHd && maxExistingDims >= frameEmbeddings.first().second.size)) {
+                        for ((sec, vec) in frameEmbeddings) {
+                            val segId = if (isVideo) {
+                                repository.dao.insertVideoSegment(
+                                    VideoSegmentEntity(
+                                        mediaId = item.id,
+                                        segmentType = "keyframe",
+                                        startSec = sec,
+                                        endSec = sec + 1.0,
+                                        visualLabels = labelCsv.ifBlank { null }
+                                    )
+                                )
+                            } else null
+                            repository.dao.upsertEmbedding(
+                                MediaEmbeddingEntity(
                                     mediaId = item.id,
-                                    segmentType = "keyframe",
-                                    startSec = sec,
-                                    endSec = sec + 1.0,
-                                    visualLabels = labelCsv.ifBlank { null }
+                                    segmentId = segId,
+                                    modality = if (isVideo) "video_frame" else "image",
+                                    modelId = EmbeddingGemmaEngine.MODEL_ID,
+                                    dims = vec.size,
+                                    vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(vec),
+                                    updatedAt = now
                                 )
                             )
-                        } else null
+                        }
+                    }
+                    if (textEmbedding != null && existingEmbeddings.none { it.modality == "text" && it.dims >= textEmbedding.size }) {
                         repository.dao.upsertEmbedding(
                             MediaEmbeddingEntity(
                                 mediaId = item.id,
-                                segmentId = segId,
-                                modality = if (isVideo) "video_frame" else "image",
+                                segmentId = null,
+                                modality = "text",
                                 modelId = EmbeddingGemmaEngine.MODEL_ID,
-                                dims = vec.size,
-                                vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(vec),
+                                dims = textEmbedding.size,
+                                vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(textEmbedding),
+                                updatedAt = now
+                            )
+                        )
+                    }
+
+                    if (enableVisual && !isAlreadyPcHd) {
+                        repository.dao.upsertProcessingStatus(
+                            ProcessingStatusEntity(
+                                mediaId = item.id,
+                                stage = "visual",
+                                state = "done",
+                                producerVersion = "mlkit_labeler_v1",
+                                settingsDigest = "conf_0.58",
+                                reason = if (labelCsv.isBlank()) "No high-confidence scene labels" else null,
+                                updatedAt = now
+                            )
+                        )
+                    }
+
+                    if (enableFaces && !isAlreadyPcHd) {
+                        // F19: Replace only unlocked faces so re-runs never duplicate rows while locked faces stay intact!
+                        repository.dao.deleteUnlockedFacesForMedia(item.id)
+                        val remainingFaces = repository.dao.getFacesForMedia(item.id)
+                        val lockedBoxes = remainingFaces.filter { it.manualLock }.mapNotNull {
+                            GalleryRepository.parseBbox(it.bboxNormJson)
+                        }
+                        val allPeople = repository.dao.getAllPeople().toMutableList()
+                        val rejections = repository.dao.getAllPersonRejections()
+                        val assignedInThisMedia = remainingFaces.mapNotNull { f ->
+                            allPeople.firstOrNull { it.id == f.personId }?.personUuid
+                        }.toMutableSet()
+
+                        for (spec in detectedFaceSpecs) {
+                            val overlapsLocked = lockedBoxes.any { GalleryRepository.computeIoU(it, spec.bboxNorm) >= 0.45f }
+                            if (overlapsLocked) continue
+
+                            val segmentId = if (isVideo) {
+                                repository.dao.insertVideoSegment(
+                                    VideoSegmentEntity(
+                                        mediaId = item.id,
+                                        segmentType = "keyframe",
+                                        startSec = spec.timestampSec,
+                                        endSec = spec.timestampSec + 1.0,
+                                        visualLabels = labelCsv.ifBlank { null }
+                                    )
+                                )
+                            } else null
+
+                            val matchedPerson = findBestMatchingPerson(
+                                descriptor = spec.descriptor,
+                                people = allPeople,
+                                rejections = rejections,
+                                coOccurringUuids = assignedInThisMedia
+                            )
+                            val assignedPersonId = if (matchedPerson != null) {
+                                assignedInThisMedia.add(matchedPerson.personUuid)
+                                matchedPerson.id
+                            } else {
+                                val newUuid = UUID.randomUUID().toString()
+                                val newId = repository.dao.insertPerson(
+                                    PersonEntity(
+                                        personUuid = newUuid,
+                                        editRevision = 0,
+                                        displayName = null,
+                                        mobileCentroidJson = floatArrayToJson(spec.descriptor),
+                                        updatedAt = now
+                                    )
+                                )
+                                repository.dao.getPersonById(newId)?.let {
+                                    allPeople.add(it)
+                                    assignedInThisMedia.add(it.personUuid)
+                                }
+                                newId
+                            }
+
+                            val faceUuid = UUID.randomUUID().toString()
+                            repository.dao.insertFace(
+                                FaceEntity(
+                                    faceUuid = faceUuid,
+                                    mediaId = item.id,
+                                    personId = assignedPersonId,
+                                    segmentId = segmentId,
+                                    bboxNormJson = floatArrayToJson(spec.bboxNorm),
+                                    confidence = 0.85f,
+                                    qualityScore = spec.qualityScore,
+                                    manualLock = false,
+                                    faceDescriptorJson = floatArrayToJson(spec.descriptor)
+                                )
+                            )
+
+                            val refCrops = repository.dao.getRefCropsForPerson(assignedPersonId)
+                            if (refCrops.size < 3 && spec.cropBitmap != null) {
+                                val cropFile = saveFaceCrop(faceUuid, spec.cropBitmap)
+                                repository.dao.insertRefCrop(
+                                    PersonRefCropEntity(
+                                        personId = assignedPersonId,
+                                        sourceFaceUuid = faceUuid,
+                                        cropPath = cropFile.absolutePath,
+                                        captureDateTag = (existingItem.capturedAtUtc ?: existingItem.captureDateOnly ?: now).take(10)
+                                    )
+                                )
+                            }
+                            repository.replenishPersonCoverAndCrops(assignedPersonId, now)
+                        }
+
+                        repository.dao.upsertProcessingStatus(
+                            ProcessingStatusEntity(
+                                mediaId = item.id,
+                                stage = "faces",
+                                state = "done",
+                                producerVersion = "mlkit_face_v2",
+                                settingsDigest = "min_0.08_grad_geom_0.93",
+                                reason = if (detectedFaceSpecs.isEmpty()) "No faces detected" else null,
                                 updatedAt = now
                             )
                         )
                     }
                 }
-                if (textEmbedding != null && existingEmbeddings.none { it.modality == "text" && it.dims >= textEmbedding.size }) {
-                    repository.dao.upsertEmbedding(
-                        MediaEmbeddingEntity(
-                            mediaId = item.id,
-                            segmentId = null,
-                            modality = "text",
-                            modelId = EmbeddingGemmaEngine.MODEL_ID,
-                            dims = textEmbedding.size,
-                            vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(textEmbedding),
-                            updatedAt = now
-                        )
-                    )
-                }
-
-                if (enableVisual && !isAlreadyPcHd) {
-                    repository.dao.upsertProcessingStatus(
-                        ProcessingStatusEntity(
-                            mediaId = item.id,
-                            stage = "visual",
-                            state = "done",
-                            producerVersion = "mlkit_labeler_v1",
-                            settingsDigest = "conf_0.58",
-                            reason = if (labelCsv.isBlank()) "No high-confidence scene labels" else null,
-                            updatedAt = now
-                        )
-                    )
-                }
-
-                if (enableFaces && !isAlreadyPcHd) {
-                    // Preserve any manually locked faces; cluster newly detected faces against known people
-                    val existingFaces = repository.dao.getFacesForMedia(item.id)
-                    val lockedBoxes = existingFaces.filter { it.manualLock }.mapNotNull {
-                        GalleryRepository.parseBbox(it.bboxNormJson)
-                    }
-                    val allPeople = repository.dao.getAllPeople().toMutableList()
-
-                    for (spec in detectedFaceSpecs) {
-                        val overlapsLocked = lockedBoxes.any { GalleryRepository.computeIoU(it, spec.bboxNorm) >= 0.45f }
-                        if (overlapsLocked) continue
-
-                        val segmentId = if (isVideo) {
-                            repository.dao.insertVideoSegment(
-                                VideoSegmentEntity(
-                                    mediaId = item.id,
-                                    segmentType = "keyframe",
-                                    startSec = spec.timestampSec,
-                                    endSec = spec.timestampSec + 1.0,
-                                    visualLabels = labelCsv.ifBlank { null }
-                                )
-                            )
-                        } else null
-
-                        val matchedPerson = findBestMatchingPerson(spec.descriptor, allPeople)
-                        val assignedPersonId = if (matchedPerson != null) {
-                            matchedPerson.id
-                        } else {
-                            // Create a permanent unnamed person_uuid upfront so the user can name them later offline!
-                            val newUuid = UUID.randomUUID().toString()
-                            val newId = repository.dao.insertPerson(
-                                PersonEntity(
-                                    personUuid = newUuid,
-                                    editRevision = 0,
-                                    displayName = null,
-                                    mobileCentroidJson = floatArrayToJson(spec.descriptor),
-                                    updatedAt = now
-                                )
-                            )
-                            repository.dao.getPersonById(newId)?.let { allPeople.add(it) }
-                            newId
-                        }
-
-                        val faceUuid = UUID.randomUUID().toString()
-                        val faceId = repository.dao.insertFace(
-                            FaceEntity(
-                                faceUuid = faceUuid,
-                                mediaId = item.id,
-                                personId = assignedPersonId,
-                                segmentId = segmentId,
-                                bboxNormJson = floatArrayToJson(spec.bboxNorm),
-                                confidence = 0.85f,
-                                qualityScore = spec.qualityScore,
-                                manualLock = false,
-                                faceDescriptorJson = floatArrayToJson(spec.descriptor)
-                            )
-                        )
-
-                        // Save aligned reference crop JPEG for this person if they have < 3 crops
-                        val refCrops = repository.dao.getRefCropsForPerson(assignedPersonId)
-                        if (refCrops.size < 3 && spec.cropBitmap != null) {
-                            val cropFile = saveFaceCrop(faceUuid, spec.cropBitmap)
-                            repository.dao.insertRefCrop(
-                                PersonRefCropEntity(
-                                    personId = assignedPersonId,
-                                    sourceFaceUuid = faceUuid,
-                                    cropPath = cropFile.absolutePath,
-                                    captureDateTag = (existingItem.capturedAtUtc ?: existingItem.captureDateOnly ?: now).take(10)
-                                )
-                            )
-                        }
-                        repository.replenishPersonCoverAndCrops(assignedPersonId, now)
-                    }
-
-                    repository.dao.upsertProcessingStatus(
-                        ProcessingStatusEntity(
-                            mediaId = item.id,
-                            stage = "faces",
-                            state = "done",
-                            producerVersion = "mlkit_face_v1",
-                            settingsDigest = "min_0.08_accurate",
-                            reason = if (detectedFaceSpecs.isEmpty()) "No faces detected" else null,
-                            updatedAt = now
-                        )
-                    )
-                }
             }
 
             repository.reconcileFaceCorrections(item.fileHash)
             repository.rebuildFtsForMedia(item.id)
-            detectedFaceSpecs.forEach { it.cropBitmap?.recycle() }
             detectedFaceSpecs.size
         } finally {
-            ownedBitmaps.forEach { it.recycle() }
+            detectedFaceSpecs.forEach { it.cropBitmap?.recycle() }
         }
     }
 
@@ -894,17 +980,38 @@ class OnDeviceAnalyzer(
         val cropBitmap: Bitmap?
     )
 
-    private fun findBestMatchingPerson(descriptor: FloatArray, people: List<PersonEntity>): PersonEntity? {
+    private fun findBestMatchingPerson(
+        descriptor: FloatArray,
+        people: List<PersonEntity>,
+        rejections: List<PersonRejectionEntity>,
+        coOccurringUuids: Set<String>
+    ): PersonEntity? {
         var best: PersonEntity? = null
-        var bestSim = 0.86f
+        var bestSim = -1f
+        var secondBestSim = -1f
+
         for (p in people) {
+            if (p.isIgnored) continue
+            // Never auto-assign a face to someone rejected against a co-occurring person or same photo
+            val rejectedAgainstCo = coOccurringUuids.any { other ->
+                val (a, b) = if (p.personUuid < other) p.personUuid to other else other to p.personUuid
+                rejections.any { it.personAUuid == a && it.personBUuid == b }
+            }
+            if (rejectedAgainstCo) continue
+
             val centroid = jsonToFloatArray(p.mobileCentroidJson) ?: continue
             val sim = cosineSimilarity(descriptor, centroid)
             if (sim > bestSim) {
+                secondBestSim = bestSim
                 bestSim = sim
                 best = p
+            } else if (sim > secondBestSim) {
+                secondBestSim = sim
             }
         }
+        // Conservative matching threshold + runner-up margin to avoid collapsing distinct people
+        if (best == null || bestSim < 0.93f) return null
+        if (secondBestSim > 0f && (bestSim - secondBestSim) < 0.04f) return null
         return best
     }
 
@@ -912,6 +1019,37 @@ class OnDeviceAnalyzer(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
         return pm.currentThermalStatus >= PowerManager.THERMAL_STATUS_SEVERE
+    }
+
+    /**
+     * Offline-first GPS reverse geocoder (Audit1 #19): checks built-in major Indian & global city
+     * coordinates within 45 km with zero network dependency, falling back to platform Geocoder if present.
+     */
+    @Suppress("DEPRECATION")
+    private fun resolvePlaceFromCoordsOffline(lat: Double, lon: Double): String? {
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        var bestCity: String? = null
+        var bestDistKm = 45.0
+        for (city in OFFLINE_CITY_CATALOG) {
+            val d = haversineKm(lat, lon, city.lat, city.lon)
+            if (d < bestDistKm) {
+                bestDistKm = d
+                bestCity = city.name
+            }
+        }
+        if (bestCity != null) return bestCity
+        return try {
+            if (Geocoder.isPresent()) {
+                val geocoder = Geocoder(context, Locale.getDefault())
+                val list = geocoder.getFromLocation(lat, lon, 1)
+                val addr = list?.firstOrNull()
+                addr?.locality?.takeIf { it.isNotBlank() }
+                    ?: addr?.subAdminArea?.takeIf { it.isNotBlank() }
+                    ?: addr?.adminArea?.takeIf { it.isNotBlank() }
+            } else null
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun inferNearbyOrAlbumPlace(captureUtc: String?, albumName: String): String? {
@@ -935,7 +1073,6 @@ class OnDeviceAnalyzer(
         )
         val cleanAlbum = albumName.trim()
         if (cleanAlbum.isNotBlank() && cleanAlbum.lowercase() !in genericAlbums) {
-            // Strip trailing years like "Ayodhya 2024" -> "Ayodhya"
             val stripped = cleanAlbum.replace(Regex("""\b(19|20)\d{2}\b"""), "").trim()
             if (stripped.length >= 3) return stripped
         }
@@ -945,8 +1082,8 @@ class OnDeviceAnalyzer(
     private fun parseUtcIsoToEpochSec(iso: String?): Long? {
         if (iso.isNullOrBlank()) return null
         return try {
-            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("UTC")
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
             }
             (sdf.parse(iso.trim())?.time ?: return null) / 1000L
         } catch (_: Exception) {
@@ -954,10 +1091,30 @@ class OnDeviceAnalyzer(
         }
     }
 
-    private suspend fun findMatchingBurstGroup(phash: Long): String? {
+    /**
+     * F33: Burst grouping requires BOTH visual similarity (<= 6 Hamming distance) AND temporal
+     * proximity (<= 15 seconds when UTC timestamps exist, or same captureDateOnly otherwise).
+     */
+    private suspend fun findMatchingBurstGroup(
+        phash: Long,
+        captureUtc: String?,
+        captureDateOnly: String?
+    ): String? {
+        val targetEpoch = parseUtcIsoToEpochSec(captureUtc)
+        val targetDate = captureDateOnly ?: captureUtc?.take(10)
         val existing = repository.dao.getAllMediaItems()
         val close = existing.firstOrNull { cand ->
-            cand.photoPhash != null && GalleryRepository.hammingDistance64(phash, cand.photoPhash) <= 6
+            if (cand.photoPhash == null) return@firstOrNull false
+            if (GalleryRepository.hammingDistance64(phash, cand.photoPhash) > 6) return@firstOrNull false
+            val candEpoch = parseUtcIsoToEpochSec(cand.capturedAtUtc)
+            when {
+                targetEpoch != null && candEpoch != null -> abs(targetEpoch - candEpoch) <= 15L
+                targetDate != null && (cand.captureDateOnly != null || cand.capturedAtUtc != null) -> {
+                    val candDate = cand.captureDateOnly ?: cand.capturedAtUtc?.take(10)
+                    candDate == targetDate
+                }
+                else -> false
+            }
         } ?: return null
         return close.burstGroupId ?: "burst_${close.id}".also { gid ->
             repository.dao.updateMediaItem(close.copy(burstGroupId = gid))
@@ -997,32 +1154,79 @@ class OnDeviceAnalyzer(
         }
     }
 
-    private fun computeCompactFaceDescriptor(src: Bitmap, x1: Float, y1: Float, x2: Float, y2: Float): FloatArray {
-        val crop = cropSafeFace(src, x1, y1, x2, y2) ?: return FloatArray(48) { 0f }
-        val small = Bitmap.createScaledBitmap(crop, 4, 4, true)
-        val vec = FloatArray(48)
-        var idx = 0
-        var normSq = 0f
-        for (y in 0 until 4) {
-            for (x in 0 until 4) {
-                val px = small.getPixel(x, y)
-                val r = ((px shr 16) and 0xFF) / 255f
-                val g = ((px shr 8) and 0xFF) / 255f
-                val b = (px and 0xFF) / 255f
-                vec[idx++] = r; normSq += r * r
-                vec[idx++] = g; normSq += g * g
-                vec[idx++] = b; normSq += b * b
-            }
+    /**
+     * Compact 72-d face descriptor combining an 8x8 luminance gradient map (64 dims, lighting-invariant)
+     * plus 8 normalized ML Kit facial landmark geometry ratios (eye distance, nose offset, mouth width).
+     */
+    private fun computeCompactFaceDescriptor(
+        src: Bitmap,
+        x1: Float,
+        y1: Float,
+        x2: Float,
+        y2: Float,
+        face: Face? = null
+    ): FloatArray {
+        val crop = cropSafeFace(src, x1, y1, x2, y2) ?: return FloatArray(72) { 0f }
+        val small = Bitmap.createScaledBitmap(crop, 9, 9, true)
+        val lum = Array(9) { y ->
+            FloatArray(9) { x -> luminance(small.getPixel(x, y)) / 255f }
         }
         small.recycle()
         crop.recycle()
+
+        val vec = FloatArray(72)
+        var idx = 0
+        for (y in 0 until 8) {
+            for (x in 0 until 8) {
+                val dx = lum[y][x + 1] - lum[y][x]
+                val dy = lum[y + 1][x] - lum[y][x]
+                vec[idx++] = dx * 0.7f + dy * 0.7f
+            }
+        }
+        // Normalized facial landmark geometry ratios (8 dims)
+        if (face != null) {
+            val box = face.boundingBox
+            val bw = box.width().toFloat().coerceAtLeast(1f)
+            val bh = box.height().toFloat().coerceAtLeast(1f)
+            val leftEye = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
+            val rightEye = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
+            val nose = face.getLandmark(FaceLandmark.NOSE_BASE)?.position
+            val mouthLeft = face.getLandmark(FaceLandmark.MOUTH_LEFT)?.position
+            val mouthRight = face.getLandmark(FaceLandmark.MOUTH_RIGHT)?.position
+            val mouthBottom = face.getLandmark(FaceLandmark.MOUTH_BOTTOM)?.position
+
+            vec[64] = if (leftEye != null && rightEye != null) abs(rightEye.x - leftEye.x) / bw else 0.35f
+            vec[65] = if (leftEye != null && rightEye != null && nose != null) {
+                (nose.y - (leftEye.y + rightEye.y) / 2f) / bh
+            } else 0.25f
+            vec[66] = if (mouthLeft != null && mouthRight != null) abs(mouthRight.x - mouthLeft.x) / bw else 0.38f
+            vec[67] = if (nose != null && mouthBottom != null) abs(mouthBottom.y - nose.y) / bh else 0.22f
+            vec[68] = if (leftEye != null) (leftEye.x - box.left) / bw else 0.32f
+            vec[69] = if (rightEye != null) (rightEye.x - box.left) / bw else 0.68f
+            vec[70] = if (nose != null) (nose.x - box.left) / bw else 0.50f
+            vec[71] = (bw / bh).coerceIn(0.4f, 1.8f) * 0.5f
+        }
+
+        var normSq = 0f
+        for (v in vec) normSq += v * v
         val norm = sqrt(normSq).coerceAtLeast(1e-6f)
         for (i in vec.indices) vec[i] /= norm
         return vec
     }
 
+    /**
+     * F24: Decodes a downsampled bitmap AND applies EXIF orientation rotation/flip so portrait
+     * camera photos are upright for ML Kit face detection, OCR, and EmbeddingGemma vision!
+     */
     private fun decodeScaledBitmap(uri: Uri, maxDim: Int): Bitmap? {
         return try {
+            val orientation = context.contentResolver.openInputStream(uri)?.use { stream ->
+                ExifInterface(stream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -1031,7 +1235,32 @@ class OnDeviceAnalyzer(
                 sample *= 2
             }
             val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            val decoded = context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: return null
+
+            val matrix = Matrix()
+            var needsTransform = true
+            when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
+                else -> needsTransform = false
+            }
+            if (!needsTransform) return decoded
+            val oriented = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (oriented !== decoded) decoded.recycle()
+            oriented
         } catch (_: Exception) {
             null
         }
@@ -1041,7 +1270,28 @@ class OnDeviceAnalyzer(
         val retriever = MediaMetadataRetriever()
         return try {
             retriever.setDataSource(context, uri)
-            retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    timeUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    720,
+                    720
+                )
+            } else {
+                val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: return null
+                val maxSide = maxOf(raw.width, raw.height).coerceAtLeast(1)
+                if (maxSide <= 720) return raw
+                val scale = 720f / maxSide
+                val scaled = Bitmap.createScaledBitmap(
+                    raw,
+                    (raw.width * scale).toInt().coerceAtLeast(32),
+                    (raw.height * scale).toInt().coerceAtLeast(32),
+                    true
+                )
+                if (scaled !== raw) raw.recycle()
+                scaled
+            }
         } catch (_: Exception) {
             null
         } finally {
@@ -1068,7 +1318,8 @@ class OnDeviceAnalyzer(
     private fun computeSha256(uri: Uri): String? {
         return try {
             val digest = MessageDigest.getInstance("SHA-256")
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            val stream = context.contentResolver.openInputStream(uri) ?: return null
+            stream.use { input ->
                 val buf = ByteArray(16 * 1024)
                 var read = input.read(buf)
                 while (read != -1) {
@@ -1082,23 +1333,123 @@ class OnDeviceAnalyzer(
         }
     }
 
-    private fun convertExifToUtcIso(exifDate: String, offset: String?): String? {
-        // Exif format: "2024:11:14 20:15:30"
-        val m = Regex("""^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})$""").matchEntire(exifDate.trim())
-            ?: return null
-        val (y, mo, d, h, mi, s) = m.destructured
-        // If offset is absent, store raw wall-clock ISO; if present, adjust simple hour/min offset
-        if (offset.isNullOrBlank()) return "$y-$mo-${d}T$h:$mi:${s}Z"
-        return "$y-$mo-${d}T$h:$mi:${s}Z"
-    }
-
-    private fun parseQuickTimeDate(raw: String): String? {
-        val m = Regex("""^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})""").find(raw) ?: return null
-        val (y, mo, d, h, mi, s) = m.destructured
-        return "$y-$mo-${d}T$h:$mi:${s}Z"
-    }
-
     companion object {
+        // Shared across OnDeviceAnalyzer instances (foreground + WorkManager) to serialize DB commits (F19)
+        private val analysisMutex = Mutex()
+
+        private data class OfflineCity(val name: String, val lat: Double, val lon: Double)
+
+        private val OFFLINE_CITY_CATALOG = listOf(
+            OfflineCity("Ayodhya", 26.7922, 82.1998),
+            OfflineCity("Varanasi", 25.3176, 82.9739),
+            OfflineCity("New Delhi", 28.6139, 77.2090),
+            OfflineCity("Mumbai", 19.0760, 72.8777),
+            OfflineCity("Bengaluru", 12.9716, 77.5946),
+            OfflineCity("Jaipur", 26.9124, 75.7873),
+            OfflineCity("Goa", 15.2993, 74.1240),
+            OfflineCity("Agra", 27.1767, 78.0081),
+            OfflineCity("Kolkata", 22.5726, 88.3639),
+            OfflineCity("Chennai", 13.0827, 80.2707),
+            OfflineCity("Hyderabad", 17.3850, 78.4867),
+            OfflineCity("Pune", 18.5204, 73.8567),
+            OfflineCity("Lucknow", 26.8467, 80.9462),
+            OfflineCity("Rishikesh", 30.0869, 78.2676),
+            OfflineCity("Shimla", 31.1048, 77.1734),
+            OfflineCity("Manali", 32.2432, 77.1892),
+            OfflineCity("Udaipur", 24.5854, 73.7125),
+            OfflineCity("Amritsar", 31.6340, 74.8723),
+            OfflineCity("Kochi", 9.9312, 76.2673),
+            OfflineCity("Ahmedabad", 23.0225, 72.5714),
+            OfflineCity("Chandigarh", 30.7333, 76.7794),
+            OfflineCity("Prayagraj", 25.4358, 81.8463),
+            OfflineCity("Haridwar", 29.9457, 78.1642),
+            OfflineCity("Darjeeling", 27.0410, 88.2663),
+            OfflineCity("Srinagar", 34.0837, 74.7973),
+            OfflineCity("London", 51.5074, -0.1278),
+            OfflineCity("New York", 40.7128, -74.0060),
+            OfflineCity("Paris", 48.8566, 2.3522),
+            OfflineCity("Tokyo", 35.6762, 139.6503),
+            OfflineCity("Singapore", 1.3521, 103.8198),
+            OfflineCity("Dubai", 25.2048, 55.2708),
+            OfflineCity("San Francisco", 37.7749, -122.4194),
+            OfflineCity("Sydney", -33.8688, 151.2093)
+        )
+
+        private fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+            val r = 6371.0
+            val dLat = Math.toRadians(lat2 - lat1)
+            val dLon = Math.toRadians(lon2 - lon1)
+            val a = sin(dLat / 2) * sin(dLat / 2) +
+                cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+                sin(dLon / 2) * sin(dLon / 2)
+            return r * 2.0 * atan2(sqrt(a), sqrt(1.0 - a))
+        }
+
+        private fun parseIso6709Location(raw: String?): Pair<Double, Double>? {
+            if (raw.isNullOrBlank()) return null
+            val m = Regex("""^([+-]\d+(?:\.\d+)?)([+-]\d+(?:\.\d+)?)""").find(raw.trim()) ?: return null
+            val lat = m.groupValues[1].toDoubleOrNull() ?: return null
+            val lon = m.groupValues[2].toDoubleOrNull() ?: return null
+            return if (lat in -90.0..90.0 && lon in -180.0..180.0) lat to lon else null
+        }
+
+        internal fun extractExifDateOnly(exifDate: String): String? {
+            val m = Regex("""^(\d{4}):(\d{2}):(\d{2})""").find(exifDate.trim()) ?: return null
+            val (y, mo, d) = m.destructured
+            return "$y-$mo-$d"
+        }
+
+        /**
+         * F23: Truly converts EXIF local timestamp + EXIF offset (e.g. "+05:30", "-04:00", "Z")
+         * into UTC ISO-8601. Returns null when offset is missing so we NEVER falsely label
+         * local wall-clock time as UTC 'Z'!
+         */
+        internal fun convertExifToUtcIso(exifDate: String, offset: String?): String? {
+            if (offset.isNullOrBlank()) return null
+            val m = Regex("""^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})$""").matchEntire(exifDate.trim())
+                ?: return null
+            val (yS, moS, dS, hS, miS, sS) = m.destructured
+            val offsetMin = parseExifOffsetMinutes(offset.trim()) ?: return null
+            val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                isLenient = false
+                clear()
+                set(yS.toInt(), moS.toInt() - 1, dS.toInt(), hS.toInt(), miS.toInt(), sS.toInt())
+            }
+            return try {
+                val localAsUtcMs = cal.timeInMillis
+                val trueUtcMs = localAsUtcMs - offsetMin * 60_000L
+                val outCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply { timeInMillis = trueUtcMs }
+                String.format(
+                    Locale.US,
+                    "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                    outCal.get(Calendar.YEAR),
+                    outCal.get(Calendar.MONTH) + 1,
+                    outCal.get(Calendar.DAY_OF_MONTH),
+                    outCal.get(Calendar.HOUR_OF_DAY),
+                    outCal.get(Calendar.MINUTE),
+                    outCal.get(Calendar.SECOND)
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun parseExifOffsetMinutes(offset: String): Int? {
+            if (offset.equals("Z", ignoreCase = true)) return 0
+            val om = Regex("""^([+-])(\d{2}):?(\d{2})$""").matchEntire(offset) ?: return null
+            val sign = if (om.groupValues[1] == "-") -1 else 1
+            val hrs = om.groupValues[2].toIntOrNull() ?: return null
+            val mins = om.groupValues[3].toIntOrNull() ?: return null
+            if (hrs > 14 || mins > 59) return null
+            return sign * (hrs * 60 + mins)
+        }
+
+        internal fun parseQuickTimeDate(raw: String): String? {
+            val m = Regex("""^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})""").find(raw) ?: return null
+            val (y, mo, d, h, mi, s) = m.destructured
+            return "$y-$mo-${d}T$h:$mi:${s}Z"
+        }
+
         fun computeDHash64(bitmap: Bitmap): Long {
             val scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
             var hash = 0L
@@ -1173,11 +1524,12 @@ class OnDeviceAnalyzer(
         }
 
         fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
-            if (a.size != b.size || a.isEmpty()) return 0f
+            val n = min(a.size, b.size)
+            if (n == 0) return 0f
             var dot = 0f
             var na = 0f
             var nb = 0f
-            for (i in a.indices) {
+            for (i in 0 until n) {
                 dot += a[i] * b[i]
                 na += a[i] * a[i]
                 nb += b[i] * b[i]

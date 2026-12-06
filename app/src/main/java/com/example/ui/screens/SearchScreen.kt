@@ -1,11 +1,18 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +59,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -100,6 +108,17 @@ fun SearchScreen(
 
     LaunchedEffect(Unit) { onRefreshVoiceCapability() }
 
+    var isListeningOnDevice by remember { mutableStateOf(false) }
+    var voiceFeedbackMessage by remember { mutableStateOf<String?>(null) }
+    var activeOnDeviceRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try { activeOnDeviceRecognizer?.destroy() } catch (_: Exception) {}
+            activeOnDeviceRecognizer = null
+        }
+    }
+
     val voiceLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -108,21 +127,120 @@ fun SearchScreen(
                 ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
                 ?.firstOrNull()
             if (!spoken.isNullOrBlank()) {
+                voiceFeedbackMessage = null
                 onQueryChange(spoken, true)
+            } else {
+                voiceFeedbackMessage = "Didn't catch any speech — try speaking again or type above."
             }
         }
     }
 
-    val launchVoiceSearch = {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Try: 'didi on a boat' or 'video of bhaiya saying lovely days'")
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+    fun startOnDeviceRecognition() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            !SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+        ) {
+            return
         }
         try {
-            voiceLauncher.launch(intent)
+            activeOnDeviceRecognizer?.destroy()
+            val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+            activeOnDeviceRecognizer = recognizer
+            recognizer.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isListeningOnDevice = true
+                    voiceFeedbackMessage = "Listening offline on this phone..."
+                }
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
+                    isListeningOnDevice = false
+                }
+                override fun onError(error: Int) {
+                    isListeningOnDevice = false
+                    voiceFeedbackMessage = when (error) {
+                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                            "No speech detected — tap the mic to try again."
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                            "Microphone permission is needed for offline voice search."
+                        else -> "Offline voice couldn't start — you can type above anytime."
+                    }
+                    try { recognizer.destroy() } catch (_: Exception) {}
+                    if (activeOnDeviceRecognizer === recognizer) activeOnDeviceRecognizer = null
+                }
+                override fun onResults(results: Bundle?) {
+                    isListeningOnDevice = false
+                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    if (!spoken.isNullOrBlank()) {
+                        voiceFeedbackMessage = null
+                        onQueryChange(spoken, true)
+                    } else {
+                        voiceFeedbackMessage = "Didn't catch any speech — try again or type above."
+                    }
+                    try { recognizer.destroy() } catch (_: Exception) {}
+                    if (activeOnDeviceRecognizer === recognizer) activeOnDeviceRecognizer = null
+                }
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                    if (!partial.isNullOrBlank()) {
+                        voiceFeedbackMessage = "Hearing: \"$partial\""
+                    }
+                }
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            }
+            isListeningOnDevice = true
+            voiceFeedbackMessage = "Listening offline on this phone..."
+            recognizer.startListening(intent)
         } catch (_: Exception) {
-            onRefreshVoiceCapability()
+            isListeningOnDevice = false
+            voiceFeedbackMessage = "Could not start offline voice — try typing above."
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            startOnDeviceRecognition()
+        } else {
+            voiceFeedbackMessage = "Microphone permission denied. Typed search works 100% offline."
+        }
+    }
+
+    val launchVoiceSearch: () -> Unit = {
+        if (isListeningOnDevice) {
+            try { activeOnDeviceRecognizer?.stopListening() } catch (_: Exception) {}
+            isListeningOnDevice = false
+            voiceFeedbackMessage = null
+        } else if (searchState.voiceCapability.state == VoiceAvailabilityState.ON_DEVICE_READY &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        ) {
+            val hasMic = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                startOnDeviceRecognition()
+            } else {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        } else {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Try: 'didi on a boat' or 'video of bhaiya saying lovely days'")
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+            }
+            try {
+                voiceLauncher.launch(intent)
+            } catch (_: Exception) {
+                voiceFeedbackMessage = "Voice recognizer could not open — type above instead."
+                onRefreshVoiceCapability()
+            }
         }
     }
 
@@ -193,9 +311,25 @@ fun SearchScreen(
                 )
             }
 
-            if (searchState.isSearching) {
+            if (searchState.isSearching || isListeningOnDevice) {
                 item(span = { GridItemSpan(2) }) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            }
+            voiceFeedbackMessage?.let { msg ->
+                item(span = { GridItemSpan(2) }) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
                 }
             }
 
@@ -439,7 +573,11 @@ fun SearchScreen(
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
-                    text = if (voiceEnabled) "Tap to Speak Search" else "Voice Unavailable — Type Above",
+                    text = when {
+                        isListeningOnDevice -> "Listening Offline — Tap to Stop"
+                        voiceEnabled -> "Tap to Speak Search"
+                        else -> "Voice Unavailable — Type Above"
+                    },
                     style = MaterialTheme.typography.titleSmall
                 )
             }

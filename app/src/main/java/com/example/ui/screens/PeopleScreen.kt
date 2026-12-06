@@ -74,6 +74,8 @@ import coil.ImageLoader
 import coil.compose.AsyncImage
 import coil.decode.VideoFrameDecoder
 import com.example.R
+import com.example.ai.OnDeviceAnalyzer
+import com.example.data.db.PersonRejectionEntity
 import com.example.data.db.PersonWithCount
 import com.example.data.db.TimelineMediaItem
 import com.example.domain.RelationshipRules
@@ -333,6 +335,7 @@ fun PersonDetailScreen(
     personWithCount: PersonWithCount?,
     personPhotos: List<TimelineMediaItem>,
     otherPeople: List<PersonWithCount>,
+    personRejections: List<PersonRejectionEntity> = emptyList(),
     onBack: () -> Unit,
     onSavePerson: (personId: Long, name: String, relationship: String?, isSelf: Boolean, aliases: List<String>) -> Unit,
     onHidePerson: (personId: Long, hide: Boolean) -> Unit,
@@ -361,10 +364,39 @@ fun PersonDetailScreen(
     val person = personWithCount.person
     var showEditorSheet by remember { mutableStateOf(person.displayName.isNullOrBlank()) }
 
-    val lookalikeCandidate = remember(otherPeople, person) {
-        if (person.displayName.isNullOrBlank()) null
-        else otherPeople.firstOrNull {
-            it.person.id != person.id && !it.person.isIgnored && it.person.displayName.isNullOrBlank() && it.photoCount > 0
+    val lookalikeCandidate = remember(otherPeople, person, personRejections) {
+        if (person.displayName.isNullOrBlank()) {
+            null
+        } else {
+            val rejectedPairs = personRejections.map { it.personAUuid to it.personBUuid }.toSet()
+            val myCentroid = OnDeviceAnalyzer.jsonToFloatArray(person.mobileCentroidJson)
+            otherPeople
+                .asSequence()
+                .filter { cand ->
+                    cand.person.id != person.id &&
+                        !cand.person.isIgnored &&
+                        cand.person.displayName.isNullOrBlank() &&
+                        cand.photoCount > 0 &&
+                        run {
+                            val (a, b) = if (person.personUuid < cand.person.personUuid) {
+                                person.personUuid to cand.person.personUuid
+                            } else {
+                                cand.person.personUuid to person.personUuid
+                            }
+                            (a to b) !in rejectedPairs
+                        }
+                }
+                .mapNotNull { cand ->
+                    val candCentroid = OnDeviceAnalyzer.jsonToFloatArray(cand.person.mobileCentroidJson)
+                    if (myCentroid != null && candCentroid != null) {
+                        val sim = OnDeviceAnalyzer.cosineSimilarity(myCentroid, candCentroid)
+                        if (sim >= 0.85f) cand to sim else null
+                    } else {
+                        null
+                    }
+                }
+                .maxByOrNull { it.second }
+                ?.first
         }
     }
 

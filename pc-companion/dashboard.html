@@ -140,7 +140,7 @@
 
       <div class="card">
         <h2>Live Upgrade Queue</h2>
-        <p class="sub">Multiple family phones queue safely one-by-one.</p>
+        <p class="sub">Multiple family phones queue safely one-by-one. Abandoned uploads expire automatically.</p>
         <div id="queueList" style="margin-top:12px"></div>
       </div>
     </div>
@@ -149,7 +149,12 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const openQrIds = new Set();
+const DASHBOARD_TOKEN = (document.querySelector('meta[name="dashboard-token"]') || {}).content || '';
+const revealedPairings = new Map();
+
+function apiHeaders(extra) {
+  return Object.assign({ 'X-Dashboard-Token': DASHBOARD_TOKEN }, extra || {});
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -163,73 +168,88 @@ function showToast(msg) {
   t.textContent = msg;
   t.style.display = 'block';
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 2400);
+  window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 2600);
 }
 
-function toggleQr(id) {
-  if (openQrIds.has(id)) openQrIds.delete(id); else openQrIds.add(id);
-  refresh();
+async function revealPairing(id, refreshPin) {
+  if (!refreshPin && revealedPairings.has(id)) {
+    revealedPairings.delete(id);
+    refresh();
+    return;
+  }
+  const res = await fetch('/api/members/' + encodeURIComponent(id) + '/reveal-pairing', {
+    method: 'POST',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ refresh_pin: Boolean(refreshPin) })
+  });
+  if (res.ok) {
+    const info = await res.json();
+    revealedPairings.set(id, info);
+    showToast(refreshPin ? 'Generated fresh 10-minute PIN' : 'Pairing code ready (expires in 10 min)');
+    refresh();
+  } else {
+    showToast('Could not reveal pairing code');
+  }
 }
 
 async function addMember() {
   const inp = document.getElementById('newMemberName');
-  const label = inp.value.trim();
-  if (!label) return;
+  const name = inp.value.trim();
+  if (!name) return;
   const res = await fetch('/api/members', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ label })
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ name, role: 'Family Member' })
   });
   if (res.ok) {
     const created = await res.json();
     inp.value = '';
-    if (created.member_id) openQrIds.add(created.member_id);
-    showToast('Added ' + (created.label || 'phone'));
+    showToast('Added ' + (created.name || 'phone'));
+    if (created.member_id) await revealPairing(created.member_id, false);
     refresh();
   }
 }
 
-async function toggleMember(id, enabled) {
-  await fetch('/api/members/' + encodeURIComponent(id) + '/toggle', {
+async function rotateMember(id, name) {
+  if (!confirm('Rotate pairing token & PIN for "' + name + '"? Previously paired phone must re-pair.')) return;
+  const res = await fetch('/api/members/' + encodeURIComponent(id) + '/rotate', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ enabled })
+    headers: apiHeaders()
   });
-  refresh();
-}
-
-async function revokeMember(id, label) {
-  if (!confirm('Revoke pairing for "' + label + '"?')) return;
-  await fetch('/api/members/' + encodeURIComponent(id), { method: 'DELETE' });
-  openQrIds.delete(id);
-  showToast('Revoked ' + label);
-  refresh();
-}
-
-async function installModels(keys) {
-  await fetch('/api/models/install', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ keys })
-  });
-  refresh();
-}
-
-async function clearModelCache() {
-  if (!confirm('Clear cached AI model downloads from this PC?')) return;
-  const res = await fetch('/api/cache/clear', { method: 'POST' });
   if (res.ok) {
-    showToast('Model cache cleared');
+    revealedPairings.delete(id);
+    showToast('Rotated credentials for ' + name);
     refresh();
   }
+}
+
+async function revokeMember(id, name) {
+  if (!confirm('Revoke pairing and wipe profile data for "' + name + '"?')) return;
+  await fetch('/api/members/' + encodeURIComponent(id), {
+    method: 'DELETE',
+    headers: apiHeaders()
+  });
+  revealedPairings.delete(id);
+  showToast('Revoked ' + name);
+  refresh();
+}
+
+async function installModels(models) {
+  const res = await fetch('/api/models/install', {
+    method: 'POST',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ models })
+  });
+  if (res.ok) showToast('Started local AI engine setup');
+  refresh();
 }
 
 function renderHostPills(data) {
   const container = document.getElementById('hostPills');
   container.replaceChildren(
-    el('span', 'pill', 'Host: ' + data.hostname),
-    el('span', 'pill', 'Wi-Fi IP: ' + data.lan_ip + ':' + data.port),
-    el('span', 'pill', 'Mode: ' + (data.installer.build_mode || 'PC')),
+    el('span', 'pill', 'Host: ' + data.pc_name),
+    el('span', 'pill', 'Wi-Fi IP: ' + data.lan_ip + ':' + data.sync_port),
+    el('span', 'pill', 'Active Engines: ' + ((data.available_models || []).length)),
     el('span', 'pill green', 'Auto-Wipe Temp: ON')
   );
 }
@@ -237,69 +257,73 @@ function renderHostPills(data) {
 function renderMembers(members) {
   const list = document.getElementById('membersList');
   const nodes = members.map((m) => {
-    const showQr = openQrIds.has(m.member_id) || members.length === 1;
+    const pairing = revealedPairings.get(m.member_id);
     const card = el('div', 'member');
 
     const top = el('div', 'member-top');
     const left = el('div');
-    const nameRow = el('div', 'member-name', m.label);
-    const badge = el('span', 'badge ' + (m.enabled ? 'ok' : 'paused'), m.enabled ? 'Active' : 'Paused');
+    const nameRow = el('div', 'member-name', m.name);
+    const badge = el('span', 'badge ' + (m.has_paired_token ? 'ok' : 'paused'), m.role || 'Member');
     nameRow.appendChild(badge);
 
+    const pinStatus = m.pin_active ? ('One-time PIN active (' + Math.ceil(m.pin_expires_in_sec / 60) + 'm left)') : 'PIN consumed/expired';
     const stats = el(
       'div',
       'meta-line',
-      'Upgraded: ' + m.total_upgraded_items + ' items · Temp on PC: ' + m.temp_mb + ' MB'
+      'Upgraded: ' + (m.total_items_upgraded || 0) + ' items · ' + pinStatus
     );
     left.append(nameRow, stats);
 
     const actions = el('div', 'row');
-    const qrBtn = el('button', 'ghost', showQr ? 'Hide QR' : 'Pair QR/PIN');
+    const qrBtn = el('button', 'ghost', pairing ? 'Hide QR/PIN' : 'Pair QR/PIN');
     qrBtn.type = 'button';
-    qrBtn.addEventListener('click', () => toggleQr(m.member_id));
+    qrBtn.addEventListener('click', () => revealPairing(m.member_id, false));
 
-    const toggleBtn = el('button', 'ghost', m.enabled ? 'Pause' : 'Resume');
-    toggleBtn.type = 'button';
-    toggleBtn.addEventListener('click', () => toggleMember(m.member_id, !m.enabled));
+    const rotateBtn = el('button', 'ghost', 'Rotate Key');
+    rotateBtn.type = 'button';
+    rotateBtn.addEventListener('click', () => rotateMember(m.member_id, m.name));
 
     const revokeBtn = el('button', 'danger', 'Revoke');
     revokeBtn.type = 'button';
-    revokeBtn.addEventListener('click', () => revokeMember(m.member_id, m.label));
+    revokeBtn.addEventListener('click', () => revokeMember(m.member_id, m.name));
 
-    actions.append(qrBtn, toggleBtn, revokeBtn);
+    actions.append(qrBtn, rotateBtn, revokeBtn);
     top.append(left, actions);
     card.appendChild(top);
 
-    if (showQr) {
+    if (pairing) {
       const qrBox = el('div', 'qr-box');
       const qrWrap = el('div', 'qr-img-wrap');
-      if (m.qr_data_uri && m.qr_data_uri.startsWith('data:image/svg+xml;base64,')) {
+      if (pairing.qr_svg) {
         const img = document.createElement('img');
-        img.src = m.qr_data_uri;
-        img.alt = 'Pairing QR code for ' + m.label;
+        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(pairing.qr_svg);
+        img.alt = 'Pairing QR code for ' + m.name;
         qrWrap.appendChild(img);
       } else {
         qrWrap.appendChild(el('span', 'meta-line', 'Use PIN or Copy'));
       }
 
       const qrInfo = el('div');
-      qrInfo.appendChild(el('div', 'meta-line', '6-Digit PIN (' + m.label + ')'));
-      qrInfo.appendChild(el('div', 'code pin-code', m.pin));
+      qrInfo.appendChild(el('div', 'meta-line', 'One-Time 6-Digit PIN (' + m.name + ') · expires in 10 min'));
+      qrInfo.appendChild(el('div', 'code pin-code', pairing.pin || '------'));
 
       const sasLine = el('div', 'meta-line', 'SAS Code: ');
-      sasLine.appendChild(el('strong', 'code', m.sas_code));
+      sasLine.appendChild(el('strong', 'code', pairing.sas_code || ''));
       qrInfo.appendChild(sasLine);
 
-      const copyWrap = el('div');
-      copyWrap.style.marginTop = '10px';
+      const btnRow = el('div', 'row');
+      btnRow.style.marginTop = '10px';
       const copyBtn = el('button', 'ghost', 'Copy QR Payload');
       copyBtn.type = 'button';
       copyBtn.addEventListener('click', () => {
-        navigator.clipboard.writeText(m.qr_payload);
-        showToast('Copied pairing code for ' + m.label);
+        navigator.clipboard.writeText(pairing.qr_payload || '');
+        showToast('Copied pairing code for ' + m.name);
       });
-      copyWrap.appendChild(copyBtn);
-      qrInfo.appendChild(copyWrap);
+      const newPinBtn = el('button', 'ghost', 'New PIN');
+      newPinBtn.type = 'button';
+      newPinBtn.addEventListener('click', () => revealPairing(m.member_id, true));
+      btnRow.append(copyBtn, newPinBtn);
+      qrInfo.appendChild(btnRow);
 
       qrBox.append(qrWrap, qrInfo);
       card.appendChild(qrBox);
@@ -309,41 +333,48 @@ function renderMembers(members) {
   list.replaceChildren(...nodes);
 }
 
-function renderInstaller(inst) {
-  document.getElementById('installRecBtn').disabled = Boolean(inst.active_install);
-  document.getElementById('clearCacheBtn').disabled = Boolean(inst.active_install);
+function renderModels(models) {
+  const anyInstalling = models.some((m) => m.status === 'installing');
+  const recBtn = document.getElementById('installRecBtn');
+  recBtn.disabled = anyInstalling;
+  const clearBtn = document.getElementById('clearCacheBtn');
+  if (clearBtn) clearBtn.style.display = 'none';
+
+  const readyCount = models.filter((m) => m.status === 'ready').length;
   document.getElementById('cacheMeta').textContent =
-    'Model cache: ' + inst.cache_mb + ' MB · Free disk: ' + inst.free_disk_gb + ' GB';
+    readyCount + ' of ' + models.length + ' implemented PC AI engines verified locally';
 
   const banner = document.getElementById('installerBanner');
-  if (inst.active_install) {
-    banner.replaceChildren(el('div', 'notice', inst.status_message));
-  } else if (inst.last_error) {
-    banner.replaceChildren(el('div', 'notice error', inst.last_error));
+  const installingMod = models.find((m) => m.status === 'installing');
+  const errorMod = models.find((m) => m.status === 'error');
+  if (installingMod) {
+    banner.replaceChildren(el('div', 'notice', installingMod.title + ': ' + installingMod.message));
+  } else if (errorMod) {
+    banner.replaceChildren(el('div', 'notice error', errorMod.title + ': ' + (errorMod.error || errorMod.message)));
   } else {
     banner.replaceChildren();
   }
 
   const list = document.getElementById('modelsList');
-  const rows = inst.modules.map((mod) => {
+  const rows = models.map((mod) => {
     const row = el('div', 'model-row');
     const info = el('div');
     const titleLine = el('div');
     titleLine.appendChild(el('strong', '', mod.title));
-    titleLine.appendChild(el('span', 'sub', ' (~' + mod.size_gb + ' GB)'));
+    titleLine.appendChild(el('span', 'sub', ' (' + mod.size_hint + ')'));
     info.appendChild(titleLine);
-    info.appendChild(el('div', 'meta-line', mod.role));
+    info.appendChild(el('div', 'meta-line', mod.desc));
     row.appendChild(info);
 
-    if (mod.installed) {
+    if (mod.status === 'ready') {
       row.appendChild(el('span', 'badge ok', 'Ready'));
-    } else if (mod.installing) {
-      row.appendChild(el('span', 'badge paused', 'Installing...'));
+    } else if (mod.status === 'installing') {
+      row.appendChild(el('span', 'badge paused', 'Installing ' + (mod.progress || 0) + '%'));
     } else {
-      const btn = el('button', 'ghost', 'Install');
+      const btn = el('button', 'ghost', mod.status === 'error' ? 'Retry' : 'Install');
       btn.type = 'button';
-      btn.disabled = Boolean(inst.active_install);
-      btn.addEventListener('click', () => installModels([mod.key]));
+      btn.disabled = anyInstalling;
+      btn.addEventListener('click', () => installModels([mod.id]));
       row.appendChild(btn);
     }
     return row;
@@ -360,13 +391,14 @@ function renderQueue(batches) {
   const nodes = batches.map((b) => {
     const card = el('div', 'member');
     const top = el('div', 'member-top');
-    top.appendChild(el('strong', '', b.member_label));
-    top.appendChild(el('span', 'badge ok', b.state + ' · ' + b.processed + '/' + b.total));
+    top.appendChild(el('strong', '', b.batch_id));
+    top.appendChild(el('span', 'badge ' + (b.state === 'failed' ? 'paused' : 'ok'), b.state + ' · ' + (b.file_count || 0) + ' files'));
     const barBg = el('div', 'bar-bg');
     const barFill = el('div', 'bar-fill');
     barFill.style.width = Math.round((b.progress || 0) * 100) + '%';
     barBg.appendChild(barFill);
     card.append(top, barBg);
+    if (b.error) card.appendChild(el('div', 'meta-line', 'Error: ' + b.error));
     return card;
   });
   list.replaceChildren(...nodes);
@@ -374,15 +406,16 @@ function renderQueue(batches) {
 
 async function refresh() {
   try {
-    const res = await fetch('/api/dashboard');
+    const res = await fetch('/api/dashboard', { headers: apiHeaders() });
     if (!res.ok) return;
     const data = await res.json();
     document.getElementById('accelPill').textContent =
-      'Engine: ' + data.accelerator + ' · ' + data.installer.free_disk_gb + ' GB free';
+      (data.hardware && data.hardware.gpu ? data.hardware.gpu : 'CPU') +
+      ' · ' + ((data.hardware && data.hardware.cpu_cores) || 4) + ' Cores';
     renderHostPills(data);
     renderMembers(data.members || []);
-    renderInstaller(data.installer);
-    renderQueue(data.batches || []);
+    renderModels(data.models || []);
+    renderQueue(data.active_batches || []);
   } catch (err) {
     // Retry on next poll tick
   }
@@ -393,12 +426,11 @@ document.getElementById('newMemberName').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') addMember();
 });
 document.getElementById('installRecBtn').addEventListener('click', () => {
-  installModels(['embeddings', 'whisper', 'faces', 'ocr']);
+  installModels(['embeddings', 'speech', 'ocr']);
 });
-document.getElementById('clearCacheBtn').addEventListener('click', clearModelCache);
 
 refresh();
-setInterval(refresh, 2500);
+setInterval(refresh, 3000);
 </script>
 </body>
 </html>

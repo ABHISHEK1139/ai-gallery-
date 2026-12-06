@@ -188,6 +188,15 @@ class UserExperienceRegressionRobolectricTest {
         val mediaId = repo.dao.insertMediaItem(
             MediaItemEntity(fileHash = "hash_maa_1", mediaType = "image", updatedAt = now)
         )
+        repo.dao.upsertMediaCopy(
+            MediaCopyEntity(
+                mobileUri = "content://test/maa_1",
+                mediaId = mediaId,
+                album = "Family",
+                bucketId = "family_bucket",
+                displayName = "IMG_MAA_1.jpg"
+            )
+        )
         val pid = repo.dao.insertPerson(
             PersonEntity(personUuid = "p-crop-1", displayName = "Maa", updatedAt = now)
         )

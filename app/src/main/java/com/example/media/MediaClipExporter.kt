@@ -79,11 +79,16 @@ class MediaClipExporter(private val context: Context) {
         endMs: Long
     ): ClipExportResult = withContext(Dispatchers.Main) {
         val safeStart = startMs.coerceAtLeast(0L)
-        val safeEnd = endMs.coerceAtLeast(safeStart + 500L)
+        val safeEnd = endMs.coerceIn(safeStart + 500L, safeStart + MAX_CLIP_DURATION_MS)
         val outDir = File(context.cacheDir, "shared_clips").apply { mkdirs() }
-        // Clean older clip exports to keep cache tidy
-        outDir.listFiles()?.sortedByDescending { it.lastModified() }?.drop(4)?.forEach { it.delete() }
-        val outFile = File(outDir, "moment_${UUID.randomUUID().toString().take(8)}.mp4")
+        // Clean older clip exports (> 24h or beyond last 4 files) to keep cache tidy
+        val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
+        outDir.listFiles()
+            ?.sortedByDescending { it.lastModified() }
+            ?.forEachIndexed { idx, file ->
+                if (idx >= 4 || file.lastModified() < cutoff) file.delete()
+            }
+        val outFile = File(outDir, "moment_${UUID.randomUUID()}.mp4")
 
         val mediaItem = MediaItem.Builder()
             .setUri(sourceUri)
@@ -101,18 +106,27 @@ class MediaClipExporter(private val context: Context) {
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                         if (!cont.isActive) return
-                        val shareUri = FileProvider.getUriForFile(
-                            context,
-                            "${context.packageName}.fileprovider",
-                            outFile
-                        )
-                        cont.resume(
-                            ClipExportResult.Success(
-                                exportedFile = outFile,
-                                contentUri = shareUri,
-                                durationMs = exportResult.durationMs.takeIf { it > 0 } ?: (safeEnd - safeStart)
+                        try {
+                            val shareUri = FileProvider.getUriForFile(
+                                context,
+                                "${context.packageName}.fileprovider",
+                                outFile
                             )
-                        )
+                            cont.resume(
+                                ClipExportResult.Success(
+                                    exportedFile = outFile,
+                                    contentUri = shareUri,
+                                    durationMs = exportResult.durationMs.takeIf { it > 0 } ?: (safeEnd - safeStart)
+                                )
+                            )
+                        } catch (e: Exception) {
+                            outFile.delete()
+                            cont.resume(
+                                ClipExportResult.Failure(
+                                    e.localizedMessage ?: "Could not prepare exported clip for sharing."
+                                )
+                            )
+                        }
                     }
 
                     override fun onError(
@@ -135,7 +149,14 @@ class MediaClipExporter(private val context: Context) {
                 transformer.cancel()
                 outFile.delete()
             }
-            transformer.start(editedItem, outFile.absolutePath)
+            try {
+                transformer.start(editedItem, outFile.absolutePath)
+            } catch (e: Exception) {
+                outFile.delete()
+                if (cont.isActive) {
+                    cont.resume(ClipExportResult.Failure(e.localizedMessage ?: "Could not start clip export."))
+                }
+            }
         }
     }
 
@@ -145,5 +166,9 @@ class MediaClipExporter(private val context: Context) {
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+    }
+
+    companion object {
+        private const val MAX_CLIP_DURATION_MS = 60_000L
     }
 }

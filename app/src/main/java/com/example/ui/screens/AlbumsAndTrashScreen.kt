@@ -434,6 +434,7 @@ fun RemovedItemsScreen(
             .components { add(VideoFrameDecoder.Factory()) }
             .build()
     }
+    var pendingForgetItem by remember { mutableStateOf<TimelineMediaItem?>(null) }
 
     Column(
         modifier = modifier
@@ -517,7 +518,7 @@ fun RemovedItemsScreen(
                             IconButton(onClick = { onRestoreCopy(entry.copy.mobileUri) }) {
                                 Icon(Icons.Filled.Restore, contentDescription = stringResource(R.string.cd_restore_item))
                             }
-                            IconButton(onClick = { onForgetPermanently(entry.copy.mobileUri) }) {
+                            IconButton(onClick = { pendingForgetItem = entry }) {
                                 Icon(Icons.Filled.DeleteForever, contentDescription = stringResource(R.string.cd_delete_item))
                             }
                         }
@@ -525,5 +526,30 @@ fun RemovedItemsScreen(
                 }
             }
         }
+    }
+
+    pendingForgetItem?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingForgetItem = null },
+            title = { Text("Clear entry from Removed Items?") },
+            text = {
+                Text(
+                    "\"${target.copy.displayName.ifBlank { "This item" }}\" will be removed from AI Gallery's recovery list. Your original file on the phone stays untouched."
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onForgetPermanently(target.copy.mobileUri)
+                    pendingForgetItem = null
+                }) {
+                    Text("Clear Entry")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingForgetItem = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }

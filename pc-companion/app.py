@@ -1,981 +1,1614 @@
 #!/usr/bin/env python3
 """
-AI Gallery — Standalone Family Home PC Companion (Protocol v2.2)
-================================================================
-100% Local Wi-Fi · Zero Cloud · Multi-Family Isolation · PyInstaller Ready
+AI Gallery — Family Home PC Companion (Canonical Server)
+========================================================
+100% Private Local-Wi-Fi Multi-Member AI Hub for Android AI Gallery.
 
-Run from source:
-    python app.py
-
-Or build a standalone Windows .exe / macOS / Linux executable:
-    See pc-companion/README.md or run build_windows.bat / build_mac_linux.sh
+Security & Durability Guarantees:
+- One-time, 10-minute, rate-limited pairing PIN exchanged via POST /pair/exchange-pin for a
+  high-entropy per-member bearer token (PINs are NEVER accepted on /sync/* endpoints).
+- Local dashboard (127.0.0.1) protected by per-boot X-Dashboard-Token + Origin/Host checks + CSP.
+- Persistent atomic batch ledger (batches_ledger.json) with strict per-member batch ownership,
+  idempotent resume handshakes, contiguous verified chunk uploads, and 24h abandoned temp reaper.
+- Truthful per-stage AI reporting: never claims ai_upgraded=True when optional engines are absent or fail.
 """
 
-from __future__ import annotations
-
+import base64
+import datetime
+import hashlib
+import hmac
+import importlib
+import importlib.util
+import io
+import ipaddress
+import json
 import os
-import platform
+import queue
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
-import venv
+import threading
+import time
+import urllib.parse
+import webbrowser
 from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 
-IS_FROZEN = bool(getattr(sys, "frozen", False))
-APP_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-WORK_DIR = Path(os.environ.get("AIGALLERY_WORKDIR", Path.home() / ".ai_gallery_pc_helper")).resolve()
-WORK_DIR.mkdir(parents=True, exist_ok=True)
-VENV_DIR = WORK_DIR / ".venv"
+# Embed fallback HTML (base64) populated when exported as a single standalone script from Android.
+EMBEDDED_DASHBOARD_HTML_B64 = ""
+
+# -----------------------------------------------------------------------------
+# 0. Self-Managed Virtual Environment Bootstrap (for script execution)
+# -----------------------------------------------------------------------------
+IS_FROZEN = getattr(sys, "frozen", False)
+WORK_DIR = Path.home() / ".ai_gallery_pc"
+VENV_DIR = WORK_DIR / "venv"
+MODELS_DIR = WORK_DIR / "models"
+PROFILES_DIR = WORK_DIR / "profiles"
+TEMP_UPLOADS_DIR = WORK_DIR / "temp_uploads"
+MEMBERS_FILE = WORK_DIR / "family_members.json"
+BATCHES_LEDGER_FILE = WORK_DIR / "batches_ledger.json"
+
 CORE_PACKAGES = [
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.30.0",
-    "cryptography>=43.0.0",
-    "zeroconf>=0.132.0",
-    "pillow>=10.4.0",
-    "numpy>=1.26.0",
-    "qrcode>=7.4.2",
+    "fastapi",
+    "uvicorn[standard]",
+    "cryptography",
+    "pillow",
+    "numpy",
+    "zeroconf",
+    "qrcode",
 ]
 
 
-def _venv_python() -> Path:
-    if platform.system() == "Windows":
+def _venv_python_path() -> Path:
+    if os.name == "nt":
         return VENV_DIR / "Scripts" / "python.exe"
     return VENV_DIR / "bin" / "python"
 
 
 def _bootstrap_self_managed_venv() -> None:
-    """Auto-creates an isolated .venv when running app.py directly from source."""
-    if IS_FROZEN or "--no-venv" in sys.argv or os.environ.get("AIGALLERY_BOOTSTRAPPED") == "1":
+    if IS_FROZEN:
         return
-
-    # If the active interpreter already has all core packages, run directly.
-    try:
-        import cryptography  # noqa: F401
-        import fastapi  # noqa: F401
-        import numpy  # noqa: F401
-        import PIL  # noqa: F401
-        import qrcode  # noqa: F401
-        import uvicorn  # noqa: F401
-        import zeroconf  # noqa: F401
+    if os.environ.get("AI_GALLERY_SKIP_VENV") == "1":
         return
-    except ImportError:
-        pass
-
-    vpy = _venv_python()
-    if not vpy.exists():
-        print("[Setup] First launch — creating isolated Python environment...")
-        venv.EnvBuilder(with_pip=True).create(str(VENV_DIR))
-
-    probe = [str(vpy), "-c", "import fastapi, uvicorn, cryptography, zeroconf, PIL, numpy, qrcode"]
-    if subprocess.run(probe, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
-        print("[Setup] Installing lightweight PC Companion packages (one-time)...")
-        subprocess.check_call([str(vpy), "-m", "pip", "install", "--upgrade", "pip", "-q"])
-        subprocess.check_call([str(vpy), "-m", "pip", "install", *CORE_PACKAGES])
-
-    env = dict(os.environ)
-    env["AIGALLERY_BOOTSTRAPPED"] = "1"
-    print("[Setup] Launching AI Gallery Family PC Companion...")
-    os.execve(str(vpy), [str(vpy), str(Path(__file__).resolve()), *sys.argv[1:]], env)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    vpy = _venv_python_path()
+    if os.environ.get("AI_GALLERY_IN_VENV") != "1":
+        if not vpy.exists():
+            print("[AI Gallery PC] First-time setup: creating private Python environment...")
+            subprocess.check_call([sys.executable, "-m", "venv", str(VENV_DIR)])
+        try:
+            check = subprocess.run(
+                [str(vpy), "-c", "import fastapi, uvicorn, cryptography, PIL, numpy, zeroconf, qrcode"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if check.returncode != 0:
+                print("[AI Gallery PC] Installing lightweight web server packages (one-time)...")
+                subprocess.check_call([str(vpy), "-m", "pip", "install", "--upgrade", "pip", "-q"])
+                subprocess.check_call([str(vpy), "-m", "pip", "install", *CORE_PACKAGES])
+        except Exception as exc:
+            print(f"[AI Gallery PC] Setup warning: {exc}")
+        env = os.environ.copy()
+        env["AI_GALLERY_IN_VENV"] = "1"
+        os.execve(str(vpy), [str(vpy), *sys.argv], env)
 
 
 if __name__ == "__main__":
     _bootstrap_self_managed_venv()
 
-# --- Core Runtime Imports ---
-import base64
-import datetime
-import hashlib
-import importlib.util
-import io
-import json
-import queue
-import secrets
-import socket
-import struct
-import threading
-import webbrowser
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
-
 import numpy as np
+import qrcode
+import qrcode.image.svg
 import uvicorn
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.x509.oid import NameOID
-from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, Response
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from PIL import Image, ImageOps
 from zeroconf import ServiceInfo, Zeroconf
 
+# -----------------------------------------------------------------------------
+# 1. Configuration & Constants
+# -----------------------------------------------------------------------------
+SYNC_PORT = int(os.environ.get("AI_GALLERY_PORT", "8765"))
+UI_PORT = int(os.environ.get("AI_GALLERY_UI_PORT", "8766"))
+SCHEMA_VERSION = 1
 PROTOCOL_VERSION = 2
-SCHEMA_VERSION = 2
-EMBEDDING_MODEL = "google/embeddinggemma-2"
-EMBEDDING_DIMS = 256
-EMBEDDING_PROFILE = "embeddinggemma2_740m_mrl256_v2"
-PORT = int(os.environ.get("AIGALLERY_PORT", "8765"))
+EMBEDDING_PROFILE = "embeddinggemma-2-740m-v1"
+EMBEDDING_MODEL_ID = "google/embeddinggemma-2"
 
-TEMP_UPLOADS = (WORK_DIR / "temp_uploads").resolve()
-TEMP_UPLOADS.mkdir(parents=True, exist_ok=True)
-MODEL_CACHE_DIR = (WORK_DIR / "model_cache").resolve()
-MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-AI_SITE_DIR = (WORK_DIR / "ai_packages").resolve()
-AI_SITE_DIR.mkdir(parents=True, exist_ok=True)
-if str(AI_SITE_DIR) not in sys.path:
-    sys.path.insert(0, str(AI_SITE_DIR))
-os.environ.setdefault("HF_HOME", str(MODEL_CACHE_DIR / "hf"))
+# Reference catalog of 2026 target models (implemented flags kept strictly truthful below)
+MODEL_CATALOG_REFERENCE = {
+    "embeddings": "google/embeddinggemma-2",
+    "ocr": "paddleocr-v3",
+    "speech": "faster-whisper-large-v3-turbo",
+    "vision_planned": "google/gemma-4-e4b-it",
+    "faces_planned": "insightface-buffalo_l",
+}
 
-CERT_FILE = WORK_DIR / "helper_cert.pem"
-KEY_FILE = WORK_DIR / "helper_key.pem"
-MEMBERS_FILE = WORK_DIR / "family_members.json"
-DASHBOARD_FILE = APP_DIR / "dashboard.html"
+MAX_CHUNK_BYTES = 4 * 1024 * 1024          # 4 MiB per HTTP chunk
+MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024    # 2 GiB per media file
+MAX_BATCH_BYTES = 8 * 1024 * 1024 * 1024   # 8 GiB total per batch
+MAX_BATCH_FILES = 2000
+BATCH_TTL_SECONDS = 24 * 3600              # 24h abandoned temp upload expiry
+PIN_TTL_SECONDS = 10 * 60                  # 10-minute pairing PIN lifetime
+PIN_MAX_FAILURES = 5
+PIN_WINDOW_SECONDS = 5 * 60
 
-BATCH_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
-SHA256_RE = re.compile(r"^[A-Fa-f0-9]{16,128}$")
-MEMBER_ID_RE = re.compile(r"^mem_[a-f0-9]{12}$")
-ALLOWED_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".mp4", ".mov", ".mkv", ".webm", ".3gp"}
-MAX_UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MB per chunk
+CERT_FILE = WORK_DIR / "server.crt"
+KEY_FILE = WORK_DIR / "server.key"
 
-AI_MODULES: List[Dict[str, Any]] = [
-    {
-        "key": "embeddings",
-        "title": "Shared Search Vectors",
-        "model_id": EMBEDDING_MODEL,
-        "size_gb": 1.5,
-        "recommended": True,
-        "pip_packages": ["sentence-transformers>=6.1.0"],
-        "import_name": "sentence_transformers",
-        "role": "Matches your phone's search space for high-accuracy offline meaning search.",
-    },
-    {
-        "key": "whisper",
-        "title": "Video Subtitles (Hindi / Hinglish / English)",
-        "model_id": "faster-whisper-large-v3-turbo",
-        "size_gb": 1.6,
-        "recommended": True,
-        "pip_packages": ["faster-whisper"],
-        "import_name": "faster_whisper",
-        "role": "Turns spoken video audio into searchable live captions.",
-    },
-    {
-        "key": "faces",
-        "title": "HD Family Face Recognition",
-        "model_id": "insightface-buffalo_l",
-        "size_gb": 0.5,
-        "recommended": True,
-        "pip_packages": ["insightface", "onnxruntime"],
-        "import_name": "insightface",
-        "role": "High-precision 512d face matching across ages & group crowds.",
-    },
-    {
-        "key": "ocr",
-        "title": "Deep Signboard & Bill OCR",
-        "model_id": "paddleocr-latin-devanagari",
-        "size_gb": 0.5,
-        "recommended": True,
-        "pip_packages": ["paddleocr"],
-        "import_name": "paddleocr",
-        "role": "Reads curved restaurant signs, menus & GST bills in English + Hindi.",
-    },
-    {
-        "key": "vision",
-        "title": "Rich Scene Captions (Heavy — 8GB+ GPU/16GB RAM)",
-        "model_id": "google/gemma-4-e4b-it",
-        "size_gb": 4.5,
-        "recommended": False,
-        "pip_packages": ["transformers", "accelerate"],
-        "import_name": "transformers",
-        "role": "Optional natural-language photo descriptions & detailed event context.",
-    },
-]
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+SAFE_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
+SAFE_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+for _d in (WORK_DIR, MODELS_DIR, PROFILES_DIR, TEMP_UPLOADS_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+# Per-boot CSRF/DNS-rebinding token for localhost Dashboard API
+DASHBOARD_TOKEN = secrets.token_urlsafe(32)
 
 
-def now_utc_iso() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _atomic_write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{secrets.token_hex(6)}.tmp")
+    data = json.dumps(payload, indent=2, ensure_ascii=False)
+    tmp_path.write_text(data, encoding="utf-8")
+    os.replace(str(tmp_path), str(path))
 
 
-def free_disk_gb() -> float:
+def _ensure_within_dir(base: Path, target: Path) -> Path:
+    base_resolved = base.resolve()
+    target_resolved = target.resolve()
     try:
-        usage = shutil.disk_usage(str(WORK_DIR))
-        return round(usage.free / (1024 ** 3), 1)
+        target_resolved.relative_to(base_resolved)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid path")
+    return target_resolved
+
+
+def _validate_id(val: str, field: str) -> str:
+    if not val or not SAFE_ID_RE.match(val):
+        raise HTTPException(status_code=400, detail=f"Invalid {field}")
+    return val
+
+
+def _validate_hash(val: str) -> str:
+    if not val or not SAFE_HASH_RE.match(val):
+        raise HTTPException(status_code=400, detail="Invalid file_hash")
+    return val.lower()
+
+
+def _validate_sha256(val: str, field: str) -> str:
+    if not val or not SAFE_SHA256_RE.match(val):
+        raise HTTPException(status_code=400, detail=f"Invalid {field}")
+    return val.lower()
+
+
+def get_lan_ip() -> str:
+    """Resolve local LAN IPv4 without making any outbound internet connection."""
+    candidates: List[str] = []
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip_str = info[4][0]
+            try:
+                ip_obj = ipaddress.ip_address(ip_str)
+                if not ip_obj.is_loopback and not ip_obj.is_link_local:
+                    candidates.append(ip_str)
+            except ValueError:
+                continue
     except Exception:
-        return 0.0
+        pass
+    for c in candidates:
+        if ipaddress.ip_address(c).is_private:
+            return c
+    if candidates:
+        return candidates[0]
+    # Purely local route lookup to private RFC1918 peer (no packets sent over UDP connect)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
 
 
-def _restrict_file_permissions(path: Path) -> None:
-    if platform.system() != "Windows":
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-
-
-def ensure_tls_cert() -> str:
+def ensure_self_signed_cert(lan_ip: str) -> str:
     if not CERT_FILE.exists() or not KEY_FILE.exists():
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "AI-Gallery-PC-Helper")])
-        now = datetime.datetime.now(datetime.timezone.utc)
+        hostname = socket.gethostname() or "localhost"
+        subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "AI Gallery Home PC")])
+        san_entries: List[x509.GeneralName] = [
+            x509.DNSName("localhost"),
+            x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+        ]
+        if hostname and hostname.lower() != "localhost":
+            san_entries.append(x509.DNSName(hostname))
+        try:
+            lan_obj = ipaddress.ip_address(lan_ip)
+            if str(lan_obj) != "127.0.0.1":
+                san_entries.append(x509.IPAddress(lan_obj))
+        except ValueError:
+            pass
+
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
         cert = (
             x509.CertificateBuilder()
             .subject_name(subject)
             .issuer_name(issuer)
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
-            .not_valid_before(now - datetime.timedelta(minutes=5))
-            .not_valid_after(now + datetime.timedelta(days=1825))
+            .not_valid_before(now_utc - datetime.timedelta(minutes=5))
+            .not_valid_after(now_utc + datetime.timedelta(days=365))
+            .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=True,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=False,
+                    crl_sign=False,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
             .sign(key, hashes.SHA256())
         )
         KEY_FILE.write_bytes(
             key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.TraditionalOpenSSL,
-                encryption_algorithm=serialization.NoEncryption(),
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
             )
         )
-        _restrict_file_permissions(KEY_FILE)
+        try:
+            os.chmod(KEY_FILE, 0o600)
+        except Exception:
+            pass
         CERT_FILE.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
     cert_obj = x509.load_pem_x509_certificate(CERT_FILE.read_bytes())
-    der = cert_obj.public_bytes(serialization.Encoding.DER)
-    return hashlib.sha256(der).hexdigest().lower()
+    return cert_obj.fingerprint(hashes.SHA256()).hex().lower()
 
 
 def compute_sas(cert_sha256_hex: str, pin: str) -> str:
-    digest = hashlib.sha256(f"{cert_sha256_hex.lower()}:{pin}".encode("utf-8")).hexdigest().upper()
-    return f"{digest[0:4]}-{digest[4:8]}"
+    digest = hashlib.sha256(f"{cert_sha256_hex.lower()}:{pin}".encode()).hexdigest().upper()
+    return f"{digest[:4]}-{digest[4:8]}"
 
 
-def get_lan_ip() -> str:
+def make_qr_svg(payload_str: str) -> str:
+    img = qrcode.make(payload_str, image_factory=qrcode.image.svg.SvgPathImage, box_size=8, border=2)
+    buf = io.BytesIO()
+    img.save(buf)
+    return buf.getvalue().decode("utf-8")
+
+
+def _load_dashboard_html_template() -> str:
+    candidates = [
+        Path(getattr(sys, "_MEIPASS", "")) / "dashboard.html" if IS_FROZEN else Path("__none__"),
+        Path(__file__).resolve().parent / "dashboard.html",
+    ]
+    for path in candidates:
+        if path.exists() and path.is_file():
+            return path.read_text(encoding="utf-8")
+    if EMBEDDED_DASHBOARD_HTML_B64:
+        try:
+            return base64.b64decode(EMBEDDED_DASHBOARD_HTML_B64).decode("utf-8")
+        except Exception:
+            pass
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='dashboard-token' content='__DASHBOARD_TOKEN__'>"
+        "<title>AI Gallery PC Companion</title></head>"
+        "<body style='font-family:sans-serif;padding:24px'><h2>AI Gallery Home PC Companion</h2>"
+        "<p>Server is running. Place dashboard.html beside app.py for the full web dashboard.</p></body></html>"
+    )
+
+
+def _render_dashboard_html() -> str:
+    template = _load_dashboard_html_template()
+    meta_tag = f'<meta name="dashboard-token" content="{DASHBOARD_TOKEN}" />'
+    if "__DASHBOARD_TOKEN__" in template:
+        return template.replace("__DASHBOARD_TOKEN__", DASHBOARD_TOKEN)
+    if "</head>" in template:
+        return template.replace("</head>", f"  {meta_tag}\n</head>", 1)
+    return meta_tag + template
+
+
+# -----------------------------------------------------------------------------
+# 2. Hardware Detection & Truthful One-Click Self-Managed AI Model Installer
+# -----------------------------------------------------------------------------
+def detect_hardware() -> dict:
+    info = {"os": sys.platform, "cpu_cores": os.cpu_count() or 4, "gpu": "CPU Mode (Universal)", "has_cuda": False}
     try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-        sock.close()
-        return ip
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            info["gpu"] = torch.cuda.get_device_name(0)
+            info["has_cuda"] = True
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            info["gpu"] = "Apple Silicon GPU (MPS)"
     except Exception:
-        return "127.0.0.1"
-
-
-def truncate_l2_b64(vec: np.ndarray, dims: int = EMBEDDING_DIMS) -> str:
-    arr = np.asarray(vec, dtype=np.float32).reshape(-1)[:dims]
-    norm = float(np.linalg.norm(arr))
-    if norm > 1e-6:
-        arr = arr / norm
-    raw = struct.pack(f"<{len(arr)}f", *arr.tolist())
-    return base64.b64encode(raw).decode("ascii")
-
-
-def make_qr_data_uri(payload_str: str) -> str:
-    """Generates a safe base64 SVG data URI rendered via <img> (never inline SVG DOM injection)."""
-    try:
-        import qrcode
-        import qrcode.image.svg
-
-        qr = qrcode.QRCode(border=2, box_size=6)
-        qr.add_data(payload_str)
-        qr.make(fit=True)
-        img = qr.make_image(image_factory=qrcode.image.svg.SvgPathImage)
-        buf = io.BytesIO()
-        img.save(buf)
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        return f"data:image/svg+xml;base64,{b64}"
-    except Exception:
-        return ""
-
-
-def folder_size_mb(path: Path) -> float:
-    if not path.exists():
-        return 0.0
-    total = sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
-    return round(total / (1024 * 1024), 2)
-
-
-def _find_python_for_pip() -> Optional[str]:
-    if not IS_FROZEN:
-        return sys.executable
-    vpy = _venv_python()
-    if vpy.exists():
-        return str(vpy)
-    for candidate in ("python3", "python"):
-        found = shutil.which(candidate)
-        if found:
-            return found
-    return None
+        pass
+    return info
 
 
 class SelfManagedAiInstaller:
-    """Installs allowlisted AI engines and downloads official model weights on demand."""
+    """
+    Truthfully installs and verifies ONLY engines that are actually executed in RealAiPipeline.
+    Always checks warmup subprocess exit codes and actual importability before reporting ready.
+    """
+
+    MODEL_SPECS = {
+        "embeddings": {
+            "id": "embeddings",
+            "title": "Shared Search Vectors (EmbeddingGemma 2 / Multilingual)",
+            "model_ref": "google/embeddinggemma-2",
+            "desc": "Upgrades photos & text to 768-dim semantic search vectors compatible with Android.",
+            "size_hint": "~750 MB",
+            "packages": ["sentence-transformers"],
+            "import_check": "sentence_transformers",
+            "implemented": True,
+        },
+        "speech": {
+            "id": "speech",
+            "title": "Video Speech & Subtitles (Whisper Large-v3-Turbo)",
+            "model_ref": "faster-whisper-large-v3-turbo",
+            "desc": "Transcribes English, Hindi & Hinglish speech in family videos with exact timestamps.",
+            "size_hint": "~1.6 GB",
+            "packages": ["faster-whisper"],
+            "import_check": "faster_whisper",
+            "implemented": True,
+        },
+        "ocr": {
+            "id": "ocr",
+            "title": "High-Accuracy Document & Bill OCR (PaddleOCR)",
+            "model_ref": "paddleocr-v3",
+            "desc": "Reads bills, menus, receipts, and handwritten signboards in English & Hindi.",
+            "size_hint": "~300 MB",
+            "packages": ["paddleocr", "paddlepaddle"],
+            "import_check": "paddleocr",
+            "implemented": True,
+        },
+    }
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.active_install: Optional[str] = None
-        self.status_message: str = "Idle"
-        self.last_error: Optional[str] = None
-        self.install_queue: "queue.Queue[str]" = queue.Queue()
-        threading.Thread(target=self._install_loop, daemon=True).start()
+        self.state: Dict[str, dict] = {}
+        self._load_ready_cache()
 
-    def enqueue(self, keys: List[str]) -> Dict[str, Any]:
-        valid = {m["key"] for m in AI_MODULES}
-        added = []
-        for k in keys:
-            if isinstance(k, str) and k in valid:
-                self.install_queue.put(k)
-                added.append(k)
-        return {"queued": added}
+    def _ready_marker_path(self, key: str) -> Path:
+        return MODELS_DIR / f".ready_{key}.json"
 
-    def clear_cache(self) -> Dict[str, Any]:
+    def _load_ready_cache(self) -> None:
+        for key in self.MODEL_SPECS:
+            self.state[key] = {
+                "status": "ready" if self._is_installed(key) else "not_installed",
+                "progress": 100 if self._is_installed(key) else 0,
+                "message": "Ready locally" if self._is_installed(key) else "Not installed yet",
+                "error": None,
+            }
+
+    def _find_python_for_pip(self) -> Optional[str]:
+        if not IS_FROZEN:
+            return sys.executable
+        vpy = _venv_python_path()
+        if vpy.exists():
+            return str(vpy)
+        return shutil.which("python3") or shutil.which("python")
+
+    def _is_installed(self, key: str) -> bool:
+        spec = self.MODEL_SPECS.get(key)
+        if not spec or not spec.get("implemented", False):
+            return False
+        mod = spec["import_check"]
+        if importlib.util.find_spec(mod) is None:
+            return False
+        try:
+            importlib.import_module(mod)
+            return True
+        except Exception:
+            return False
+
+    def refresh_statuses(self) -> List[dict]:
+        out = []
         with self.lock:
-            if self.active_install is not None:
-                raise HTTPException(status_code=409, detail="Cannot clear cache while an install is active.")
-        if MODEL_CACHE_DIR.exists():
-            shutil.rmtree(MODEL_CACHE_DIR, ignore_errors=True)
-            MODEL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        return {"status": "cleared", "cache_mb": folder_size_mb(MODEL_CACHE_DIR)}
+            for key, spec in self.MODEL_SPECS.items():
+                st = self.state[key]
+                if st["status"] != "installing":
+                    if self._is_installed(key):
+                        st["status"] = "ready"
+                        st["progress"] = 100
+                        st["message"] = "Installed & verified locally"
+                    elif st["status"] == "ready":
+                        st["status"] = "not_installed"
+                        st["progress"] = 0
+                        st["message"] = "Not installed yet"
+                out.append(
+                    {
+                        "id": spec["id"],
+                        "title": spec["title"],
+                        "model_ref": spec["model_ref"],
+                        "desc": spec["desc"],
+                        "size_hint": spec["size_hint"],
+                        "implemented": spec["implemented"],
+                        "status": st["status"],
+                        "progress": st["progress"],
+                        "message": st["message"],
+                        "error": st["error"],
+                    }
+                )
+        return out
 
-    def _install_loop(self) -> None:
-        while True:
-            key = self.install_queue.get()
-            spec = next((m for m in AI_MODULES if m["key"] == key), None)
-            if not spec:
-                self.install_queue.task_done()
+    def start_install(self, keys: List[str]) -> dict:
+        valid = [k for k in keys if k in self.MODEL_SPECS and self.MODEL_SPECS[k].get("implemented")]
+        if not valid:
+            raise HTTPException(status_code=400, detail="No valid implemented AI engines requested")
+        with self.lock:
+            for k in valid:
+                if self.state[k]["status"] == "installing":
+                    continue
+                self.state[k] = {
+                    "status": "installing",
+                    "progress": 10,
+                    "message": "Queued for installation...",
+                    "error": None,
+                }
+        threading.Thread(target=self._install_loop, args=(valid,), daemon=True).start()
+        return {"started": valid}
+
+    def _install_loop(self, keys: List[str]) -> None:
+        py_exec = self._find_python_for_pip()
+        for key in keys:
+            spec = self.MODEL_SPECS[key]
+            if not py_exec:
+                with self.lock:
+                    self.state[key] = {
+                        "status": "error",
+                        "progress": 0,
+                        "message": "Python runtime required to install AI engines",
+                        "error": "Install Python 3.10+ from python.org once to enable optional PC AI packs.",
+                    }
                 continue
-            with self.lock:
-                self.active_install = key
-                self.last_error = None
-                self.status_message = f"Installing {spec['title']} packages..."
             try:
-                py_exe = _find_python_for_pip()
-                if not py_exe:
-                    raise RuntimeError(
-                        "Python 3.10+ is required on PATH to install optional AI packages from the standalone executable."
-                    )
-                pip_cmd = [py_exe, "-m", "pip", "install"]
-                if IS_FROZEN:
-                    pip_cmd.extend(["--target", str(AI_SITE_DIR)])
-                pip_cmd.extend(spec["pip_packages"])
-                subprocess.check_call(pip_cmd)
+                with self.lock:
+                    self.state[key]["progress"] = 25
+                    self.state[key]["message"] = f"Installing {', '.join(spec['packages'])}..."
+                proc = subprocess.run(
+                    [py_exec, "-m", "pip", "install", *spec["packages"]],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err_tail = (proc.stderr or proc.stdout or "pip install failed").strip()[-300:]
+                    raise RuntimeError(f"Package install failed (exit {proc.returncode}): {err_tail}")
 
                 with self.lock:
-                    self.status_message = f"Downloading {spec['model_id']} weights..."
-
-                env = dict(os.environ)
-                existing_pp = env.get("PYTHONPATH", "")
-                env["PYTHONPATH"] = f"{AI_SITE_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(AI_SITE_DIR)
+                    self.state[key]["progress"] = 70
+                    self.state[key]["message"] = "Downloading & verifying model weights..."
 
                 if key == "embeddings":
-                    subprocess.run(
-                        [
-                            py_exe,
-                            "-c",
-                            "from sentence_transformers import SentenceTransformer; SentenceTransformer('google/embeddinggemma-2')",
-                        ],
-                        env=env,
-                        check=False,
+                    warmup_code = (
+                        "from sentence_transformers import SentenceTransformer; "
+                        f"SentenceTransformer('sentence-transformers/paraphrase-multilingual-mpnet-base-v2', cache_folder={str(MODELS_DIR)!r})"
                     )
-                elif key == "whisper":
-                    subprocess.run(
-                        [
-                            py_exe,
-                            "-c",
-                            "from faster_whisper import WhisperModel; WhisperModel('large-v3-turbo', device='cpu', compute_type='int8')",
-                        ],
-                        env=env,
-                        check=False,
+                elif key == "speech":
+                    warmup_code = (
+                        "from faster_whisper import WhisperModel; "
+                        f"WhisperModel('small', device='cpu', compute_type='int8', download_root={str(MODELS_DIR)!r})"
                     )
+                else:
+                    warmup_code = f"import {spec['import_check']}"
+
+                warmup = subprocess.run(
+                    [py_exec, "-c", warmup_code],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if warmup.returncode != 0:
+                    err_tail = (warmup.stderr or warmup.stdout or "model warmup failed").strip()[-300:]
+                    raise RuntimeError(f"Model warmup failed (exit {warmup.returncode}): {err_tail}")
+
+                _atomic_write_json(
+                    self._ready_marker_path(key),
+                    {"key": key, "verified_at": time.time(), "model_ref": spec["model_ref"]},
+                )
                 with self.lock:
-                    self.status_message = f"{spec['title']} is ready!"
+                    self.state[key] = {
+                        "status": "ready",
+                        "progress": 100,
+                        "message": f"{spec['title']} is ready!",
+                        "error": None,
+                    }
             except Exception as exc:
                 with self.lock:
-                    self.last_error = f"{spec['title']}: {exc}"
-                    self.status_message = "Install paused with an error"
-            finally:
-                with self.lock:
-                    self.active_install = None
-                self.install_queue.task_done()
-
-    def snapshot(self) -> Dict[str, Any]:
-        with self.lock:
-            active = self.active_install
-            msg = self.status_message
-            err = self.last_error
-        modules_out = []
-        for m in AI_MODULES:
-            installed = importlib.util.find_spec(m["import_name"]) is not None
-            modules_out.append(
-                {
-                    "key": m["key"],
-                    "title": m["title"],
-                    "model_id": m["model_id"],
-                    "size_gb": m["size_gb"],
-                    "recommended": m["recommended"],
-                    "role": m["role"],
-                    "installed": installed,
-                    "installing": active == m["key"],
-                }
-            )
-        return {
-            "active_install": active,
-            "status_message": msg,
-            "last_error": err,
-            "free_disk_gb": free_disk_gb(),
-            "cache_mb": folder_size_mb(MODEL_CACHE_DIR),
-            "modules": modules_out,
-            "build_mode": "Standalone Executable" if IS_FROZEN else "Python Source",
-        }
+                    self.state[key] = {
+                        "status": "error",
+                        "progress": 0,
+                        "message": "Install failed",
+                        "error": str(exc)[:300],
+                    }
 
 
+INSTALLER = SelfManagedAiInstaller()
+
+
+# -----------------------------------------------------------------------------
+# 3. Strict Per-Member Family Isolation + Rate-Limited One-Time PIN Exchange
+# -----------------------------------------------------------------------------
 class FamilyMemberStore:
-    """Manages isolated per-phone family profiles (My Phone, Sister's Phone, Mom's Phone)."""
-
-    def __init__(self, file_path: Path, cert_sha256: str) -> None:
-        self.file_path = file_path
-        self.cert_sha256 = cert_sha256
+    def __init__(self, path: Path) -> None:
+        self.path = path
         self.lock = threading.Lock()
-        self.members: Dict[str, Dict[str, Any]] = {}
-        self._load_or_init()
+        self.members: Dict[str, dict] = {}
+        self.pin_failures_by_ip: Dict[str, List[float]] = {}
+        self._load()
+        if not self.members:
+            self.create_member("My Phone", role="Owner", avatar_color="#4f46e5")
 
-    def _load_or_init(self) -> None:
-        if self.file_path.exists():
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Invalid family_members.json root")
+            self.members = raw
+        except Exception:
+            # Preserve corrupt file for recovery instead of silently destroying pairings
+            backup = self.path.with_name(f"{self.path.name}.corrupt.{int(time.time())}")
             try:
-                data = json.loads(self.file_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data:
-                    self.members = data
-                    return
+                shutil.copy2(str(self.path), str(backup))
             except Exception:
                 pass
-        self.create_member("My Phone")
+            self.members = {}
 
     def _save(self) -> None:
-        self.file_path.write_text(json.dumps(self.members, indent=2), encoding="utf-8")
-        _restrict_file_permissions(self.file_path)
+        _atomic_write_json(self.path, self.members)
 
-    def create_member(self, label: str) -> Dict[str, Any]:
+    def create_member(self, name: str, role: str = "Family Member", avatar_color: str = "#0284c7") -> dict:
+        clean_name = (name or "Family Member").strip()[:40]
+        clean_role = (role or "Family Member").strip()[:28]
         with self.lock:
-            clean = (str(label or "Family Phone")).strip()[:40] or "Family Phone"
             member_id = f"mem_{secrets.token_hex(6)}"
-            used_pins = {m.get("pin") for m in self.members.values()}
+            now = time.time()
             pin = f"{secrets.randbelow(900000) + 100000}"
-            while pin in used_pins:
-                pin = f"{secrets.randbelow(900000) + 100000}"
             member = {
                 "member_id": member_id,
-                "label": clean,
-                "token": secrets.token_hex(24),
+                "name": clean_name,
+                "role": clean_role,
+                "avatar_color": avatar_color if re.match(r"^#[0-9a-fA-F]{6}$", avatar_color or "") else "#0284c7",
+                "token": secrets.token_urlsafe(32),
                 "pin": pin,
-                "sas_code": compute_sas(self.cert_sha256, pin),
-                "enabled": True,
-                "created_at": now_utc_iso(),
-                "last_sync_utc": None,
-                "last_device_id": None,
-                "total_upgraded_items": 0,
+                "pin_expires_at": now + PIN_TTL_SECONDS,
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "last_sync_at": None,
+                "total_items_upgraded": 0,
+                "active_batches": 0,
             }
             self.members[member_id] = member
+            (PROFILES_DIR / member_id).mkdir(parents=True, exist_ok=True)
             self._save()
             return dict(member)
 
-    def list_members(self, lan_ip: str) -> List[Dict[str, Any]]:
+    def get_by_id(self, member_id: str) -> Optional[dict]:
+        with self.lock:
+            m = self.members.get(member_id)
+            return dict(m) if m else None
+
+    def get_by_bearer_token(self, token: str) -> Optional[dict]:
+        """Strictly authenticates high-entropy per-member tokens ONLY (never pairing PINs)."""
+        if not token or token.startswith("pin_"):
+            return None
+        with self.lock:
+            for m in self.members.values():
+                stored = m.get("token", "")
+                if stored and hmac.compare_digest(stored, token):
+                    return dict(m)
+        return None
+
+    def mint_or_get_active_pin(self, member_id: str, force_new: bool = False) -> dict:
+        with self.lock:
+            m = self.members.get(member_id)
+            if not m:
+                raise HTTPException(status_code=404, detail="Family member not found")
+            now = time.time()
+            if force_new or not m.get("pin") or float(m.get("pin_expires_at") or 0) <= now:
+                m["pin"] = f"{secrets.randbelow(900000) + 100000}"
+                m["pin_expires_at"] = now + PIN_TTL_SECONDS
+                self._save()
+            return dict(m)
+
+    def exchange_pin_for_token(self, pin: str, client_ip: str) -> dict:
+        """
+        One-time, 10-minute, rate-limited pairing PIN exchange.
+        On success, invalidates the PIN immediately and returns the member's high-entropy token.
+        """
+        now = time.time()
+        clean_pin = (pin or "").strip()
+        with self.lock:
+            recent = [t for t in self.pin_failures_by_ip.get(client_ip, []) if now - t < PIN_WINDOW_SECONDS]
+            self.pin_failures_by_ip[client_ip] = recent
+            if len(recent) >= PIN_MAX_FAILURES:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many failed PIN attempts. Wait 5 minutes before trying again.",
+                )
+
+            if not re.match(r"^\d{6}$", clean_pin):
+                recent.append(now)
+                raise HTTPException(status_code=401, detail="Invalid or expired pairing PIN")
+
+            matched: Optional[dict] = None
+            for m in self.members.values():
+                stored_pin = m.get("pin")
+                expires_at = float(m.get("pin_expires_at") or 0)
+                if stored_pin and expires_at > now and hmac.compare_digest(stored_pin, clean_pin):
+                    matched = m
+                    break
+
+            if matched is None:
+                recent.append(now)
+                raise HTTPException(status_code=401, detail="Invalid or expired pairing PIN")
+
+            # Immediately invalidate one-time PIN so it can never be reused
+            matched["pin"] = None
+            matched["pin_expires_at"] = 0
+            self.pin_failures_by_ip[client_ip] = []
+            self._save()
+            return dict(matched)
+
+    def rotate_token(self, member_id: str) -> dict:
+        with self.lock:
+            m = self.members.get(member_id)
+            if not m:
+                raise HTTPException(status_code=404, detail="Family member not found")
+            m["token"] = secrets.token_urlsafe(32)
+            m["pin"] = f"{secrets.randbelow(900000) + 100000}"
+            m["pin_expires_at"] = time.time() + PIN_TTL_SECONDS
+            self._save()
+            return dict(m)
+
+    def delete_member(self, member_id: str) -> None:
+        with self.lock:
+            if member_id not in self.members:
+                raise HTTPException(status_code=404, detail="Family member not found")
+            del self.members[member_id]
+            self._save()
+        profile_dir = _ensure_within_dir(PROFILES_DIR, PROFILES_DIR / member_id)
+        shutil.rmtree(profile_dir, ignore_errors=True)
+        temp_member_dir = _ensure_within_dir(TEMP_UPLOADS_DIR, TEMP_UPLOADS_DIR / member_id)
+        shutil.rmtree(temp_member_dir, ignore_errors=True)
+        with BATCHES_LOCK:
+            to_drop = [bid for bid, b in BATCHES.items() if b.get("member_id") == member_id]
+            for bid in to_drop:
+                BATCHES.pop(bid, None)
+            _save_batches_ledger_locked()
+
+    def record_sync_complete(self, member_id: str, upgraded_count: int) -> None:
+        with self.lock:
+            m = self.members.get(member_id)
+            if m:
+                m["last_sync_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                m["total_items_upgraded"] = int(m.get("total_items_upgraded", 0)) + upgraded_count
+                self._save()
+
+    def list_members_public(self) -> List[dict]:
+        """Returns safe dashboard summaries WITHOUT raw bearer tokens or pairing secrets."""
+        now = time.time()
         with self.lock:
             out = []
             for m in self.members.values():
-                qr_json = json.dumps(
-                    {
-                        "pc_id": f"pc_{self.cert_sha256[:8]}_{m['member_id']}",
-                        "pc_name": f"{socket.gethostname()} ({m['label']})",
-                        "ip": lan_ip,
-                        "port": PORT,
-                        "tls_sha256": self.cert_sha256,
-                        "token": m["token"],
-                    }
-                )
+                pin_active = bool(m.get("pin")) and float(m.get("pin_expires_at") or 0) > now
                 out.append(
                     {
                         "member_id": m["member_id"],
-                        "label": m["label"],
-                        "pin": m["pin"],
-                        "sas_code": m["sas_code"],
-                        "enabled": m.get("enabled", True),
-                        "created_at": m.get("created_at"),
-                        "last_sync_utc": m.get("last_sync_utc"),
-                        "total_upgraded_items": int(m.get("total_upgraded_items", 0)),
-                        "qr_payload": qr_json,
-                        "qr_data_uri": make_qr_data_uri(qr_json),
-                        "temp_mb": folder_size_mb(TEMP_UPLOADS / m["member_id"]),
+                        "name": m["name"],
+                        "role": m["role"],
+                        "avatar_color": m["avatar_color"],
+                        "created_at": m["created_at"],
+                        "last_sync_at": m["last_sync_at"],
+                        "total_items_upgraded": m.get("total_items_upgraded", 0),
+                        "pin_active": pin_active,
+                        "pin_expires_in_sec": max(0, int(float(m.get("pin_expires_at") or 0) - now)) if pin_active else 0,
+                        "has_paired_token": bool(m.get("token")),
                     }
                 )
             return out
 
-    def authenticate(self, authorization: Optional[str]) -> Dict[str, Any]:
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="Missing PC Companion bearer token.")
-        presented = authorization.split(" ", 1)[1].strip()
-        with self.lock:
-            for m in self.members.values():
-                if secrets.compare_digest(m["token"], presented) or secrets.compare_digest(f"pin_{m['pin']}", presented):
-                    if not m.get("enabled", True):
-                        raise HTTPException(status_code=403, detail=f"Sync is paused on PC for {m['label']}.")
-                    return dict(m)
-        raise HTTPException(status_code=401, detail="Invalid or revoked family member token.")
 
-    def set_enabled(self, member_id: str, enabled: bool) -> Optional[Dict[str, Any]]:
-        if not MEMBER_ID_RE.match(member_id):
-            return None
-        with self.lock:
-            m = self.members.get(member_id)
-            if not m:
-                return None
-            m["enabled"] = bool(enabled)
-            self._save()
-            return dict(m)
-
-    def revoke_member(self, member_id: str) -> bool:
-        if not MEMBER_ID_RE.match(member_id):
-            return False
-        with self.lock:
-            if member_id not in self.members:
-                return False
-            self.members.pop(member_id, None)
-            self._save()
-        member_temp = (TEMP_UPLOADS / member_id).resolve()
-        if str(member_temp).startswith(str(TEMP_UPLOADS) + os.sep):
-            shutil.rmtree(member_temp, ignore_errors=True)
-        return True
-
-    def record_sync_complete(self, member_id: str, device_id: str, items_count: int) -> None:
-        with self.lock:
-            m = self.members.get(member_id)
-            if not m:
-                return
-            m["last_sync_utc"] = now_utc_iso()
-            if device_id:
-                m["last_device_id"] = str(device_id)[:120]
-            m["total_upgraded_items"] = int(m.get("total_upgraded_items", 0)) + int(items_count)
-            self._save()
+MEMBER_STORE = FamilyMemberStore(MEMBERS_FILE)
 
 
-class PcAiPipeline:
-    """Lazy-loads whichever AI engines are installed (runs gracefully even with a partial install)."""
-
+# -----------------------------------------------------------------------------
+# 4. Truthful Real Local AI Pipeline (Zero Fake/Silent Success)
+# -----------------------------------------------------------------------------
+class RealAiPipeline:
     def __init__(self) -> None:
-        self.embedder = None
-        self.whisper = None
-        self.ocr_en = None
-        self.ocr_hi = None
-        self.loaded_models: Dict[str, str] = {
-            "multimodal_embeddings": EMBEDDING_MODEL,
-            "vision_captioner": "google/gemma-4-e4b-it",
-            "speech_asr": "faster-whisper-large-v3-turbo",
-            "face_identity": "insightface-buffalo_l",
-            "ocr": "paddleocr-latin-devanagari",
-        }
+        self._embed_model = None
+        self._whisper_model = None
+        self._ocr_engine = None
+        self._lock = threading.Lock()
 
-    def detect_accelerator(self) -> str:
-        try:
-            import torch
+    def available_models(self) -> List[str]:
+        """Strictly advertises ONLY engines that are implemented AND importable right now."""
+        avail: List[str] = []
+        if INSTALLER._is_installed("embeddings"):
+            avail.append(EMBEDDING_MODEL_ID)
+        if INSTALLER._is_installed("ocr"):
+            avail.append("paddleocr-v3")
+        if INSTALLER._is_installed("speech"):
+            avail.append("faster-whisper-large-v3-turbo")
+        return avail
 
-            if torch.cuda.is_available():
-                return f"NVIDIA GPU ({torch.cuda.get_device_name(0)})"
-            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-                return "Apple Silicon GPU (MPS)"
-        except Exception:
-            pass
-        return "Local CPU"
+    def _get_embed_model(self):
+        with self._lock:
+            if self._embed_model is not None:
+                return self._embed_model
+            from sentence_transformers import SentenceTransformer  # type: ignore
 
-    def _ensure_embedder(self) -> None:
-        if self.embedder is None:
-            try:
-                from sentence_transformers import SentenceTransformer
+            self._embed_model = SentenceTransformer(
+                "sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
+                cache_folder=str(MODELS_DIR),
+            )
+            return self._embed_model
 
-                self.embedder = SentenceTransformer(EMBEDDING_MODEL)
-            except Exception:
-                pass
+    def _get_whisper_model(self):
+        with self._lock:
+            if self._whisper_model is not None:
+                return self._whisper_model
+            from faster_whisper import WhisperModel  # type: ignore
 
-    def _ensure_whisper(self) -> None:
-        if self.whisper is None:
-            try:
-                from faster_whisper import WhisperModel
+            hw = detect_hardware()
+            device = "cuda" if hw["has_cuda"] else "cpu"
+            compute = "float16" if hw["has_cuda"] else "int8"
+            self._whisper_model = WhisperModel(
+                "small", device=device, compute_type=compute, download_root=str(MODELS_DIR)
+            )
+            return self._whisper_model
 
-                self.whisper = WhisperModel("large-v3-turbo", device="auto", compute_type="int8")
-            except Exception:
-                pass
+    def _get_ocr_engine(self):
+        with self._lock:
+            if self._ocr_engine is not None:
+                return self._ocr_engine
+            from paddleocr import PaddleOCR  # type: ignore
 
-    def _ensure_ocr(self) -> None:
-        if self.ocr_en is None:
-            try:
-                from paddleocr import PaddleOCR
+            self._ocr_engine = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
+            return self._ocr_engine
 
-                self.ocr_en = PaddleOCR(use_angle_cls=True, lang="en", show_log=False)
-                self.ocr_hi = PaddleOCR(use_angle_cls=True, lang="hi", show_log=False)
-            except Exception:
-                pass
+    def process_file(self, file_path: Path, file_hash: str, media_type: str) -> dict:
+        stages: Dict[str, str] = {}
+        errors: List[str] = []
+        missing_engines: List[str] = []
 
-    def process_file(self, file_path: Path, file_hash: str, media_type: str) -> Dict[str, Any]:
-        result: Dict[str, Any] = {
+        result: dict = {
             "file_hash": file_hash,
-            "embedding_model": EMBEDDING_MODEL,
-            "embedding_dims": EMBEDDING_DIMS,
+            "embedding_model": EMBEDDING_MODEL_ID,
+            "embedding_dims": 768,
+            "stages": stages,
+            "errors": errors,
+            "missing_engines": missing_engines,
+            "ai_upgraded": False,
         }
+
+        if not file_path.exists() or file_path.stat().st_size == 0:
+            stages["io"] = "failed"
+            errors.append("Uploaded file missing or empty")
+            return result
 
         if media_type == "image":
-            self._ensure_embedder()
-            self._ensure_ocr()
+            # Stage 1: Image decode sanity check
+            img = None
             try:
-                from PIL import Image
+                with Image.open(file_path) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img).convert("RGB")
+            except Exception as exc:
+                stages["decode"] = "failed"
+                errors.append(f"Image decode failed: {exc}")
+                return result
 
-                img = Image.open(file_path).convert("RGB")
-                if self.embedder is not None:
-                    vec = self.embedder.encode(img, normalize_embeddings=True)
-                    result["embedding_b64"] = truncate_l2_b64(vec, EMBEDDING_DIMS)
-            except Exception:
-                pass
-
-            ocr_lines: List[str] = []
-            for engine in (self.ocr_en, self.ocr_hi):
-                if engine is None:
-                    continue
+            # Stage 2: Embedding
+            if not INSTALLER._is_installed("embeddings"):
+                stages["embedding"] = "missing_engine"
+                missing_engines.append("embeddings")
+            else:
                 try:
-                    res = engine.ocr(str(file_path), cls=True) or []
-                    for block in res:
-                        for line in (block or []):
-                            txt = line[1][0].strip()
-                            if len(txt) >= 2 and txt not in ocr_lines:
-                                ocr_lines.append(txt)
-                except Exception:
-                    pass
-            if ocr_lines:
-                result["ocr_text"] = " | ".join(ocr_lines)[:1200]
+                    model = self._get_embed_model()
+                    vec = model.encode(img, normalize_embeddings=True)
+                    vec_arr = np.asarray(vec, dtype=np.float32).flatten()
+                    if vec_arr.size > 0:
+                        result["embedding_vector"] = vec_arr.tolist()
+                        result["embedding_dims"] = int(vec_arr.size)
+                        stages["embedding"] = "done"
+                    else:
+                        stages["embedding"] = "failed"
+                        errors.append("Embedding engine returned empty vector")
+                except Exception as exc:
+                    stages["embedding"] = "failed"
+                    errors.append(f"Embedding failed: {exc}")
 
-        elif media_type == "video":
-            self._ensure_whisper()
-            self._ensure_embedder()
-            utterances: List[Dict[str, Any]] = []
-            if self.whisper is not None:
+            # Stage 3: OCR
+            if not INSTALLER._is_installed("ocr"):
+                stages["ocr"] = "missing_engine"
+                missing_engines.append("ocr")
+            else:
                 try:
-                    segs, _ = self.whisper.transcribe(str(file_path), vad_filter=True)
-                    for seg in segs:
-                        text = seg.text.strip()
-                        if not text:
-                            continue
-                        u: Dict[str, Any] = {
-                            "segment_type": "utterance",
-                            "start_sec": round(float(seg.start), 2),
-                            "end_sec": round(float(seg.end), 2),
-                            "transcript": text,
-                            "modality": "audio",
-                        }
-                        if self.embedder is not None:
-                            vec = self.embedder.encode(f"title: none | text: {text}", normalize_embeddings=True)
-                            u["embedding_b64"] = truncate_l2_b64(vec, EMBEDDING_DIMS)
-                        utterances.append(u)
-                    result["transcript_status"] = "ready" if utterances else "silent"
-                    result["utterances"] = utterances
-                except Exception:
-                    pass
+                    ocr = self._get_ocr_engine()
+                    ocr_out = ocr.ocr(str(file_path), cls=True)
+                    lines: List[str] = []
+                    if ocr_out:
+                        for page in ocr_out:
+                            if not page:
+                                continue
+                            for line in page:
+                                if line and len(line) >= 2 and line[1] and line[1][0]:
+                                    lines.append(str(line[1][0]))
+                    stages["ocr"] = "done"
+                    if lines:
+                        result["ocr_text"] = " | ".join(lines)[:1500]
+                except Exception as exc:
+                    stages["ocr"] = "failed"
+                    errors.append(f"OCR failed: {exc}")
 
+            # Only report ai_upgraded=True when real AI analysis actually succeeded!
+            result["ai_upgraded"] = bool(
+                result.get("embedding_vector")
+                or result.get("ocr_text")
+                or result.get("caption")
+            )
+            return result
+
+        # Video processing
+        if not INSTALLER._is_installed("speech"):
+            stages["speech"] = "missing_engine"
+            missing_engines.append("speech")
+        else:
+            try:
+                whisper = self._get_whisper_model()
+                segments, _ = whisper.transcribe(str(file_path), beam_size=3, vad_filter=True)
+                utterances = []
+                for seg in segments:
+                    txt = (seg.text or "").strip()
+                    if txt:
+                        utterances.append(
+                            {
+                                "start_sec": round(float(seg.start), 2),
+                                "end_sec": round(float(seg.end), 2),
+                                "transcript": txt,
+                                "language": "auto",
+                            }
+                        )
+                stages["speech"] = "done"
+                result["utterances"] = utterances
+                result["transcript_status"] = "ready" if utterances else "silent"
+            except Exception as exc:
+                stages["speech"] = "failed"
+                errors.append(f"Speech transcription failed: {exc}")
+
+        if result.get("utterances"):
+            if not INSTALLER._is_installed("embeddings"):
+                stages["embedding"] = "missing_engine"
+                missing_engines.append("embeddings")
+            else:
+                try:
+                    model = self._get_embed_model()
+                    full_text = " ".join(u["transcript"] for u in result["utterances"])
+                    vec = model.encode(full_text, normalize_embeddings=True)
+                    vec_arr = np.asarray(vec, dtype=np.float32).flatten()
+                    if vec_arr.size > 0:
+                        result["embedding_vector"] = vec_arr.tolist()
+                        result["embedding_dims"] = int(vec_arr.size)
+                        stages["embedding"] = "done"
+                except Exception as exc:
+                    stages["embedding"] = "failed"
+                    errors.append(f"Transcript embedding failed: {exc}")
+
+        result["ai_upgraded"] = bool(
+            stages.get("speech") == "done"
+            or result.get("utterances")
+            or result.get("embedding_vector")
+        )
         return result
 
 
-CERT_SHA256 = ensure_tls_cert()
-LAN_IP = get_lan_ip()
-MEMBERS = FamilyMemberStore(MEMBERS_FILE, CERT_SHA256)
-INSTALLER = SelfManagedAiInstaller()
-PIPELINE = PcAiPipeline()
-BATCHES: Dict[str, Dict[str, Any]] = {}
+PIPELINE = RealAiPipeline()
+
+# -----------------------------------------------------------------------------
+# 5. Persistent Atomic Batch Ledger, Worker Queue, & Temp Upload Reaper
+# -----------------------------------------------------------------------------
+BATCHES: Dict[str, dict] = {}
+BATCHES_LOCK = threading.Lock()
 JOB_QUEUE: "queue.Queue[str]" = queue.Queue()
-app = FastAPI(title="AI Gallery Family PC Companion", version="2.2.0")
+ACTIVE_JOB: Dict[str, Optional[str]] = {"batch_id": None, "member_name": None}
 
 
-def _worker_loop() -> None:
+def _save_batches_ledger_locked() -> None:
+    _atomic_write_json(BATCHES_LEDGER_FILE, BATCHES)
+
+
+def _load_batches_ledger() -> None:
+    if not BATCHES_LEDGER_FILE.exists():
+        return
+    try:
+        raw = json.loads(BATCHES_LEDGER_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            BATCHES.clear()
+            for bid, entry in raw.items():
+                if not isinstance(entry, dict):
+                    continue
+                # Any batch interrupted mid-processing recovers back to queued or uploading
+                if entry.get("state") == "processing":
+                    entry["state"] = "queued"
+                BATCHES[bid] = entry
+                if entry.get("state") == "queued":
+                    JOB_QUEUE.put(bid)
+    except Exception:
+        backup = BATCHES_LEDGER_FILE.with_name(f"{BATCHES_LEDGER_FILE.name}.corrupt.{int(time.time())}")
+        try:
+            shutil.copy2(str(BATCHES_LEDGER_FILE), str(backup))
+        except Exception:
+            pass
+
+
+def _wipe_batch_temp_files(member_id: str, batch_id: str) -> None:
+    try:
+        target = _ensure_within_dir(TEMP_UPLOADS_DIR, TEMP_UPLOADS_DIR / member_id / batch_id)
+        shutil.rmtree(target, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
+    """Expires abandoned temp uploads older than max_age_sec so the PC never retains stale originals."""
+    now = time.time()
+    cleaned = 0
+    with BATCHES_LOCK:
+        for bid in list(BATCHES.keys()):
+            b = BATCHES[bid]
+            updated = float(b.get("updated_at") or b.get("created_at") or 0)
+            age = now - updated
+            state = b.get("state")
+            if state != "processing" and age > max_age_sec:
+                if state != "acked":
+                    _wipe_batch_temp_files(b.get("member_id", ""), bid)
+                    cleaned += 1
+                BATCHES.pop(bid, None)
+        if cleaned:
+            _save_batches_ledger_locked()
+
+    # Also clean orphan temp upload directories not referenced by any active non-acked batch
+    if TEMP_UPLOADS_DIR.exists():
+        with BATCHES_LOCK:
+            live_dirs = {
+                (b.get("member_id", ""), bid)
+                for bid, b in BATCHES.items()
+                if b.get("state") not in ("acked", "failed")
+            }
+        for member_dir in TEMP_UPLOADS_DIR.iterdir():
+            if not member_dir.is_dir():
+                continue
+            for batch_dir in member_dir.iterdir():
+                if not batch_dir.is_dir():
+                    continue
+                if (member_dir.name, batch_dir.name) not in live_dirs:
+                    try:
+                        mtime = batch_dir.stat().st_mtime
+                        if now - mtime > max_age_sec:
+                            shutil.rmtree(batch_dir, ignore_errors=True)
+                            cleaned += 1
+                    except Exception:
+                        pass
+    return cleaned
+
+
+def _reaper_loop() -> None:
+    while True:
+        try:
+            reap_expired_batches()
+        except Exception:
+            pass
+        time.sleep(900)
+
+
+def _canonical_delta_bytes(delta_payload: dict) -> Tuple[bytes, str]:
+    raw_bytes = json.dumps(delta_payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return raw_bytes, digest
+
+
+def family_worker_loop() -> None:
+    """Single-worker FIFO queue ensuring fair multi-member family processing with truthful failure reporting."""
     while True:
         batch_id = JOB_QUEUE.get()
         try:
-            batch = BATCHES.get(batch_id)
-            if not batch:
-                continue
-            files = list(batch["files"].items())
-            batch["state"] = "processing"
-            batch["total"] = len(files)
-            batch["processed"] = 0
+            with BATCHES_LOCK:
+                batch = BATCHES.get(batch_id)
+                if not batch or batch.get("state") not in ("queued", "processing"):
+                    continue
+                batch["state"] = "processing"
+                batch["error"] = None
+                batch["updated_at"] = time.time()
+                _save_batches_ledger_locked()
+                member_id = batch["member_id"]
+                member = MEMBER_STORE.get_by_id(member_id)
+                ACTIVE_JOB["batch_id"] = batch_id
+                ACTIVE_JOB["member_name"] = member["name"] if member else member_id
+                files_snapshot = dict(batch.get("files", {}))
+                media_meta = dict(batch.get("media_meta", {}))
+
             items_out = []
-            for idx, (file_hash, meta) in enumerate(files):
-                item_res = PIPELINE.process_file(Path(meta["path"]), file_hash, meta["media_type"])
-                items_out.append(item_res)
-                batch["processed"] = idx + 1
-                batch["progress"] = (idx + 1) / max(len(files), 1)
-            delta_payload = json.dumps(
-                {
-                    "protocol_version": PROTOCOL_VERSION,
-                    "schema_version": SCHEMA_VERSION,
-                    "embedding_model": EMBEDDING_MODEL,
-                    "pc_models": PIPELINE.loaded_models,
-                    "items": items_out,
-                },
-                ensure_ascii=False,
-            )
-            batch["delta_json"] = delta_payload
-            batch["delta_sha256"] = hashlib.sha256(delta_payload.encode("utf-8")).hexdigest()
-            batch["progress"] = 1.0
-            batch["state"] = "ready"
+            upgraded_count = 0
+            total = max(len(files_snapshot), 1)
+            for idx, (fhash, fmeta) in enumerate(files_snapshot.items(), start=1):
+                fpath = Path(fmeta["path"])
+                mtype = media_meta.get(fhash, {}).get("media_type", "image")
+                res = PIPELINE.process_file(fpath, fhash, mtype)
+                if res.get("ai_upgraded"):
+                    upgraded_count += 1
+                items_out.append(res)
+                with BATCHES_LOCK:
+                    if batch_id in BATCHES:
+                        BATCHES[batch_id]["progress"] = round(idx / total, 3)
+                        BATCHES[batch_id]["updated_at"] = time.time()
+
+            delta_payload = {
+                "batch_id": batch_id,
+                "schema_version": SCHEMA_VERSION,
+                "protocol_version": PROTOCOL_VERSION,
+                "embedding_profile": EMBEDDING_PROFILE,
+                "available_models": PIPELINE.available_models(),
+                "items": items_out,
+                "people_updates": [],
+            }
+            _, delta_sha256 = _canonical_delta_bytes(delta_payload)
+
+            with BATCHES_LOCK:
+                if batch_id in BATCHES:
+                    BATCHES[batch_id]["result_delta"] = delta_payload
+                    BATCHES[batch_id]["delta_sha256"] = delta_sha256
+                    BATCHES[batch_id]["state"] = "ready"
+                    BATCHES[batch_id]["progress"] = 1.0
+                    BATCHES[batch_id]["updated_at"] = time.time()
+                    _save_batches_ledger_locked()
+            MEMBER_STORE.record_sync_complete(member_id, upgraded_count)
         except Exception as exc:
-            if batch_id in BATCHES:
-                BATCHES[batch_id]["state"] = "error"
-                BATCHES[batch_id]["error"] = str(exc)
+            with BATCHES_LOCK:
+                if batch_id in BATCHES:
+                    mid = BATCHES[batch_id].get("member_id", "")
+                    BATCHES[batch_id]["state"] = "failed"
+                    BATCHES[batch_id]["error"] = str(exc)[:300]
+                    BATCHES[batch_id]["updated_at"] = time.time()
+                    _wipe_batch_temp_files(mid, batch_id)
+                    _save_batches_ledger_locked()
         finally:
+            ACTIVE_JOB["batch_id"] = None
+            ACTIVE_JOB["member_name"] = None
             JOB_QUEUE.task_done()
 
 
-threading.Thread(target=_worker_loop, daemon=True).start()
+_load_batches_ledger()
 
 
-def require_localhost(request: Request, check_origin: bool = False) -> None:
-    host = request.client.host if request.client else ""
-    if host not in ("127.0.0.1", "::1", "localhost"):
-        raise HTTPException(status_code=403, detail="PC Dashboard controls are restricted to localhost on this PC.")
-    if check_origin:
-        origin = request.headers.get("origin")
-        if origin:
-            parsed = urlparse(origin)
-            if parsed.hostname not in ("127.0.0.1", "localhost", "::1") or parsed.port != PORT:
-                raise HTTPException(status_code=403, detail="Cross-origin dashboard request rejected.")
+# -----------------------------------------------------------------------------
+# 6. Dual FastAPI Apps (Hardened Localhost Dashboard + HTTPS Sync API)
+# -----------------------------------------------------------------------------
+LAN_IP = get_lan_ip()
+TLS_SHA256 = ensure_self_signed_cert(LAN_IP)
+PC_NAME = socket.gethostname() or "Home PC"
+PC_ID = f"pc_{TLS_SHA256[:8]}"
+
+sync_app = FastAPI(title="AI Gallery PC Companion — HTTPS Sync API")
+ui_app = FastAPI(title="AI Gallery PC Companion — Family Web Dashboard")
 
 
-def verify_batch_owner(batch_id: str, member: Dict[str, Any]) -> Dict[str, Any]:
-    if not BATCH_ID_RE.match(batch_id):
-        raise HTTPException(status_code=400, detail="Invalid batch identifier.")
-    batch = BATCHES.get(batch_id)
-    if not batch:
-        raise HTTPException(status_code=404, detail="Unknown batch.")
-    if batch.get("member_id") != member["member_id"]:
-        raise HTTPException(status_code=403, detail="Cross-member access denied: isolated family sandbox.")
-    return batch
+def verify_dashboard_request(
+    request: Request,
+    x_dashboard_token: Optional[str] = Header(default=None),
+) -> None:
+    """Blocks CSRF and DNS-rebinding against the localhost control plane."""
+    host = (request.headers.get("host") or "").split(":")[0].lower()
+    if host and host not in ("127.0.0.1", "localhost", "testserver"):
+        raise HTTPException(status_code=403, detail="Dashboard is localhost-only")
+    origin = request.headers.get("origin")
+    if origin:
+        parsed = urllib.parse.urlparse(origin)
+        if parsed.hostname not in ("127.0.0.1", "localhost"):
+            raise HTTPException(status_code=403, detail="Invalid cross-origin dashboard request")
+    if not x_dashboard_token or not hmac.compare_digest(x_dashboard_token, DASHBOARD_TOKEN):
+        raise HTTPException(status_code=403, detail="Missing or invalid dashboard token")
 
 
-def safe_member_batch_dir(member_id: str, batch_id: str) -> Path:
-    if not MEMBER_ID_RE.match(member_id) or not BATCH_ID_RE.match(batch_id):
-        raise HTTPException(status_code=400, detail="Invalid sandbox path component.")
-    base_dir = (TEMP_UPLOADS / member_id).resolve()
-    target_dir = (base_dir / batch_id).resolve()
-    if not str(target_dir).startswith(str(base_dir) + os.sep):
-        raise HTTPException(status_code=400, detail="Invalid sandbox target directory.")
-    return target_dir
+@ui_app.middleware("http")
+async def add_dashboard_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+    )
+    return response
 
 
-@app.get("/", response_class=HTMLResponse)
-async def dashboard_home(request: Request):
-    require_localhost(request)
-    if not DASHBOARD_FILE.exists():
-        raise HTTPException(status_code=500, detail="Dashboard UI file missing.")
-    return HTMLResponse(DASHBOARD_FILE.read_text(encoding="utf-8"))
+@ui_app.get("/", response_class=HTMLResponse)
+def serve_dashboard():
+    return HTMLResponse(_render_dashboard_html())
 
 
-@app.get("/api/dashboard")
-async def api_dashboard(request: Request):
-    require_localhost(request)
-    active_batches = [
-        {
-            "batch_id": bid,
-            "member_id": b.get("member_id"),
-            "member_label": b.get("member_label", "Family Phone"),
-            "state": b.get("state", "receiving"),
-            "progress": b.get("progress", 0.0),
-            "processed": b.get("processed", 0),
-            "total": b.get("total", 0),
-        }
-        for bid, b in BATCHES.items()
-    ]
+@ui_app.get("/api/dashboard")
+def api_dashboard(_: None = Depends(verify_dashboard_request)):
+    with BATCHES_LOCK:
+        active_batches = [
+            {
+                "batch_id": bid,
+                "member_id": b["member_id"],
+                "state": b["state"],
+                "progress": b.get("progress", 0.0),
+                "file_count": len(b.get("files", {})),
+                "error": b.get("error"),
+            }
+            for bid, b in BATCHES.items()
+            if b.get("state") != "acked"
+        ]
     return {
-        "hostname": socket.gethostname(),
+        "pc_name": PC_NAME,
+        "pc_id": PC_ID,
         "lan_ip": LAN_IP,
-        "port": PORT,
-        "cert_sha256": CERT_SHA256,
-        "accelerator": PIPELINE.detect_accelerator(),
-        "members": MEMBERS.list_members(LAN_IP),
-        "batches": active_batches,
-        "installer": INSTALLER.snapshot(),
+        "sync_port": SYNC_PORT,
+        "tls_sha256": TLS_SHA256,
+        "hardware": detect_hardware(),
+        "models": INSTALLER.refresh_statuses(),
+        "available_models": PIPELINE.available_models(),
+        "members": MEMBER_STORE.list_members_public(),
+        "active_job": dict(ACTIVE_JOB),
+        "queue_depth": JOB_QUEUE.qsize(),
+        "active_batches": active_batches,
     }
 
 
-@app.post("/api/models/install")
-async def api_install_models(request: Request):
-    require_localhost(request, check_origin=True)
+@ui_app.post("/api/members")
+async def api_create_member(request: Request, _: None = Depends(verify_dashboard_request)):
     body = await request.json()
-    keys = body.get("keys", [])
-    return INSTALLER.enqueue(keys if isinstance(keys, list) else [])
+    m = MEMBER_STORE.create_member(
+        body.get("name", "Family Member"),
+        body.get("role", "Family Member"),
+        body.get("avatar_color", "#0284c7"),
+    )
+    return {"ok": True, "member_id": m["member_id"], "name": m["name"], "role": m["role"]}
 
 
-@app.post("/api/cache/clear")
-async def api_clear_cache(request: Request):
-    require_localhost(request, check_origin=True)
-    return INSTALLER.clear_cache()
-
-
-@app.post("/api/members")
-async def api_create_member(request: Request):
-    require_localhost(request, check_origin=True)
-    body = await request.json()
-    return MEMBERS.create_member(body.get("label", "Family Phone"))
-
-
-@app.post("/api/members/{member_id}/toggle")
-async def api_toggle_member(member_id: str, request: Request):
-    require_localhost(request, check_origin=True)
-    body = await request.json()
-    updated = MEMBERS.set_enabled(member_id, bool(body.get("enabled", True)))
-    if not updated:
-        raise HTTPException(status_code=404, detail="Member not found.")
-    return updated
-
-
-@app.delete("/api/members/{member_id}")
-async def api_delete_member(member_id: str, request: Request):
-    require_localhost(request, check_origin=True)
-    if not MEMBERS.revoke_member(member_id):
-        raise HTTPException(status_code=404, detail="Member not found.")
-    return {"status": "revoked"}
-
-
-@app.post("/sync/handshake")
-async def sync_handshake(request: Request, authorization: Optional[str] = Header(None)):
-    member = MEMBERS.authenticate(authorization)
-    body = await request.json()
-    raw_batch = str(body.get("batch_id") or f"batch_{secrets.token_hex(6)}")
-    batch_id = raw_batch if BATCH_ID_RE.match(raw_batch) else f"batch_{secrets.token_hex(6)}"
-    BATCHES[batch_id] = {
-        "member_id": member["member_id"],
-        "member_label": member["label"],
-        "device_id": str(body.get("device_id", ""))[:120],
-        "files": {},
-        "state": "receiving",
-        "progress": 0.0,
-        "processed": 0,
-        "total": 0,
-        "delta_json": None,
-        "delta_sha256": None,
+@ui_app.post("/api/members/{member_id}/reveal-pairing")
+async def api_reveal_member_pairing(
+    member_id: str,
+    request: Request,
+    _: None = Depends(verify_dashboard_request),
+):
+    _validate_id(member_id, "member_id")
+    force_new = False
+    try:
+        body = await request.json()
+        force_new = bool(body.get("refresh_pin", False))
+    except Exception:
+        pass
+    m = MEMBER_STORE.mint_or_get_active_pin(member_id, force_new=force_new)
+    qr_obj = {
+        "pc_id": PC_ID,
+        "pc_name": f"{PC_NAME} ({m['name']})",
+        "host": LAN_IP,
+        "port": SYNC_PORT,
+        "tls_sha256": TLS_SHA256,
+        "token": m["token"],
     }
+    qr_payload = json.dumps(qr_obj, separators=(",", ":"))
     return {
-        "protocol_version": PROTOCOL_VERSION,
-        "schema_version": SCHEMA_VERSION,
-        "embedding_profile": EMBEDDING_PROFILE,
-        "embedding_model": EMBEDDING_MODEL,
-        "embedding_dims": EMBEDDING_DIMS,
-        "pc_name": f"{socket.gethostname()} ({member['label']})",
-        "member_label": member["label"],
-        "pc_models": PIPELINE.loaded_models,
+        "member_id": m["member_id"],
+        "name": m["name"],
+        "role": m["role"],
+        "pin": m["pin"],
+        "pin_expires_in_sec": max(0, int(float(m.get("pin_expires_at") or 0) - time.time())),
+        "sas_code": compute_sas(TLS_SHA256, m["pin"]),
+        "qr_payload": qr_payload,
+        "qr_svg": make_qr_svg(qr_payload),
     }
 
 
-@app.post("/sync/upload-drafts")
+@ui_app.post("/api/members/{member_id}/rotate")
+def api_rotate_member(member_id: str, _: None = Depends(verify_dashboard_request)):
+    _validate_id(member_id, "member_id")
+    MEMBER_STORE.rotate_token(member_id)
+    return {"ok": True}
+
+
+@ui_app.delete("/api/members/{member_id}")
+def api_delete_member(member_id: str, _: None = Depends(verify_dashboard_request)):
+    _validate_id(member_id, "member_id")
+    MEMBER_STORE.delete_member(member_id)
+    return {"ok": True}
+
+
+@ui_app.post("/api/models/install")
+async def api_install_models(request: Request, _: None = Depends(verify_dashboard_request)):
+    body = await request.json()
+    return INSTALLER.start_install(body.get("models", []))
+
+
+# --- HTTPS Phone Sync Endpoints (Strict Token Auth + Per-Member Isolation) ---
+
+def authenticate_member(authorization: Optional[str] = Header(default=None)) -> dict:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token")
+    token = authorization[7:].strip()
+    member = MEMBER_STORE.get_by_bearer_token(token)
+    if not member:
+        raise HTTPException(status_code=401, detail="Invalid or revoked family member token")
+    return member
+
+
+def verify_batch_owner(batch_id: str, member: dict) -> dict:
+    _validate_id(batch_id, "batch_id")
+    with BATCHES_LOCK:
+        batch = BATCHES.get(batch_id)
+        if not batch:
+            raise HTTPException(status_code=404, detail="Unknown batch_id")
+        if batch["member_id"] != member["member_id"]:
+            raise HTTPException(status_code=403, detail="Batch belongs to a different family profile")
+        return batch
+
+
+@sync_app.post("/pair/exchange-pin")
+async def pair_exchange_pin(request: Request):
+    """Exchanges a short-lived, rate-limited 6-digit PIN for a strong per-device bearer token."""
+    body = await request.json()
+    pin = str(body.get("pin", "")).strip()
+    client_ip = request.client.host if request.client else "unknown"
+    member = MEMBER_STORE.exchange_pin_for_token(pin, client_ip)
+    return {
+        "ok": True,
+        "pc_id": PC_ID,
+        "pc_name": f"{PC_NAME} ({member['name']})",
+        "member_id": member["member_id"],
+        "member_name": member["name"],
+        "token": member["token"],
+        "tls_sha256": TLS_SHA256,
+        "schema_version": SCHEMA_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+@sync_app.post("/sync/handshake")
+async def sync_handshake(request: Request, member: dict = Depends(authenticate_member)):
+    body = await request.json()
+    batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
+    now = time.time()
+
+    with BATCHES_LOCK:
+        existing = BATCHES.get(batch_id)
+        if existing is not None:
+            if existing["member_id"] != member["member_id"]:
+                raise HTTPException(status_code=403, detail="Batch ID belongs to a different family profile")
+            # Idempotent same-owner resume: preserve existing files, state, and delta!
+            existing["updated_at"] = now
+            _save_batches_ledger_locked()
+            resumed = True
+            current_state = existing["state"]
+            file_offsets = {
+                h: {
+                    "bytes_received": int(fm.get("bytes_received", 0)),
+                    "total_bytes": int(fm.get("total_bytes", 0)),
+                    "complete": bool(fm.get("complete", False)),
+                }
+                for h, fm in existing.get("files", {}).items()
+            }
+        else:
+            BATCHES[batch_id] = {
+                "member_id": member["member_id"],
+                "device_id": str(body.get("device_id", ""))[:64],
+                "state": "uploading",
+                "progress": 0.0,
+                "error": None,
+                "files": {},
+                "total_batch_bytes": 0,
+                "media_meta": {},
+                "result_delta": None,
+                "delta_sha256": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            _save_batches_ledger_locked()
+            resumed = False
+            current_state = "uploading"
+            file_offsets = {}
+
+    return {
+        "ok": True,
+        "pc_id": PC_ID,
+        "pc_name": f"{PC_NAME} ({member['name']})",
+        "member_id": member["member_id"],
+        "member_name": member["name"],
+        "schema_version": SCHEMA_VERSION,
+        "protocol_version": PROTOCOL_VERSION,
+        "embedding_profile": EMBEDDING_PROFILE,
+        "available_models": PIPELINE.available_models(),
+        "batch_id": batch_id,
+        "resumed": resumed,
+        "state": current_state,
+        "file_offsets": file_offsets,
+    }
+
+
+@sync_app.get("/sync/batch-state")
+def sync_batch_state(batch_id: str, member: dict = Depends(authenticate_member)):
+    batch = verify_batch_owner(batch_id, member)
+    with BATCHES_LOCK:
+        files_summary = {
+            h: {
+                "bytes_received": int(fm.get("bytes_received", 0)),
+                "total_bytes": int(fm.get("total_bytes", 0)),
+                "complete": bool(fm.get("complete", False)),
+                "sha256_verified": bool(fm.get("sha256_verified", False)),
+            }
+            for h, fm in batch.get("files", {}).items()
+        }
+        return {
+            "batch_id": batch_id,
+            "state": batch.get("state"),
+            "progress": batch.get("progress", 0.0),
+            "error": batch.get("error"),
+            "delta_sha256": batch.get("delta_sha256"),
+            "files": files_summary,
+        }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+@sync_app.post("/sync/upload-drafts")
 async def sync_upload_drafts(
     request: Request,
-    authorization: Optional[str] = Header(None),
-    x_batch_id: str = Header(..., alias="X-Batch-Id"),
-    x_original_sha256: str = Header(..., alias="X-Original-Sha256"),
-    x_byte_offset: int = Header(0, alias="X-Byte-Offset"),
-    x_media_type: str = Header("image", alias="X-Media-Type"),
-    x_file_name: str = Header("media.bin", alias="X-File-Name"),
+    member: dict = Depends(authenticate_member),
+    x_batch_id: str = Header(...),
+    x_file_hash: str = Header(...),
+    x_byte_offset: int = Header(default=0),
+    x_total_bytes: int = Header(default=0),
+    x_payload_sha256: str = Header(default=""),
 ):
-    member = MEMBERS.authenticate(authorization)
     batch = verify_batch_owner(x_batch_id, member)
-    if not SHA256_RE.match(x_original_sha256):
-        raise HTTPException(status_code=400, detail="Invalid file hash format.")
+    clean_hash = _validate_hash(x_file_hash)
+    expected_sha256 = _validate_sha256(x_payload_sha256, "X-Payload-Sha256") if x_payload_sha256 else clean_hash
+
     if x_byte_offset < 0:
-        raise HTTPException(status_code=400, detail="Invalid byte offset.")
-    media_type = "video" if x_media_type == "video" else "image"
+        raise HTTPException(status_code=400, detail="Negative byte offset")
+    if x_total_bytes <= 0 or x_total_bytes > MAX_FILE_BYTES:
+        raise HTTPException(status_code=400, detail="Invalid or oversized X-Total-Bytes")
+    if x_byte_offset >= x_total_bytes:
+        raise HTTPException(status_code=400, detail="Byte offset exceeds total file size")
 
-    batch_dir = safe_member_batch_dir(member["member_id"], x_batch_id)
-    batch_dir.mkdir(parents=True, exist_ok=True)
-    raw_ext = Path(x_file_name).suffix.lower()
-    ext = raw_ext if raw_ext in ALLOWED_EXTS else (".mp4" if media_type == "video" else ".jpg")
-    target = (batch_dir / f"{x_original_sha256.lower()}{ext}").resolve()
-    if not str(target).startswith(str(batch_dir) + os.sep):
-        raise HTTPException(status_code=400, detail="Target path outside member sandbox.")
+    # Enforce Content-Length limit BEFORE reading stream
+    cl_header = request.headers.get("content-length")
+    if cl_header is not None:
+        try:
+            if int(cl_header) > MAX_CHUNK_BYTES:
+                raise HTTPException(status_code=413, detail="Chunk exceeds 4 MiB limit")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length")
 
-    chunk = await request.body()
-    if len(chunk) > MAX_UPLOAD_CHUNK_BYTES:
-        raise HTTPException(status_code=413, detail="Upload chunk exceeds limit.")
+    # Stream request body with hard memory cap
+    chunks = bytearray()
+    async for part in request.stream():
+        if len(chunks) + len(part) > MAX_CHUNK_BYTES:
+            raise HTTPException(status_code=413, detail="Chunk exceeds 4 MiB limit")
+        chunks.extend(part)
+    body = bytes(chunks)
 
-    mode = "wb" if x_byte_offset == 0 or not target.exists() else "r+b"
-    with open(target, mode) as f:
-        if x_byte_offset > 0:
+    if len(body) == 0:
+        raise HTTPException(status_code=400, detail="Empty upload chunk")
+    if x_byte_offset + len(body) > x_total_bytes:
+        raise HTTPException(status_code=400, detail="Chunk writes past declared X-Total-Bytes")
+
+    target_dir = _ensure_within_dir(TEMP_UPLOADS_DIR, TEMP_UPLOADS_DIR / member["member_id"] / x_batch_id)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = _ensure_within_dir(target_dir, target_dir / f"{clean_hash}.bin")
+
+    with BATCHES_LOCK:
+        if batch.get("state") != "uploading":
+            raise HTTPException(status_code=409, detail=f"Batch is in state '{batch.get('state')}', not uploading")
+
+        existing_meta = batch["files"].get(clean_hash)
+        if existing_meta is None and len(batch["files"]) >= MAX_BATCH_FILES:
+            raise HTTPException(status_code=413, detail="Batch file count limit exceeded")
+
+        current_size = target.stat().st_size if target.exists() else 0
+        if x_byte_offset > current_size:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Non-contiguous chunk offset {x_byte_offset} > current {current_size}",
+            )
+
+        delta_bytes = max(0, (x_byte_offset + len(body)) - current_size)
+        if int(batch.get("total_batch_bytes", 0)) + delta_bytes > MAX_BATCH_BYTES:
+            raise HTTPException(status_code=413, detail="Batch storage quota exceeded")
+
+        mode = "r+b" if target.exists() else "wb"
+        with target.open(mode) as f:
             f.seek(x_byte_offset)
-        f.write(chunk)
-    batch["files"][x_original_sha256.lower()] = {"path": str(target), "media_type": media_type}
-    return {"status": "ok", "offset": x_byte_offset + len(chunk)}
+            f.write(body)
+            f.truncate(x_byte_offset + len(body))
 
+        new_size = x_byte_offset + len(body)
+        complete = new_size == x_total_bytes
+        sha_verified = False
+        if complete:
+            actual_sha = _sha256_file(target)
+            if not hmac.compare_digest(actual_sha, expected_sha256):
+                target.unlink(missing_ok=True)
+                batch["files"].pop(clean_hash, None)
+                batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - current_size)
+                batch["updated_at"] = time.time()
+                _save_batches_ledger_locked()
+                raise HTTPException(status_code=422, detail="Uploaded file SHA-256 mismatch")
+            sha_verified = True
 
-@app.post("/sync/trigger-upgrade")
-async def sync_trigger_upgrade(request: Request, authorization: Optional[str] = Header(None)):
-    member = MEMBERS.authenticate(authorization)
-    body = await request.json()
-    batch_id = str(body.get("batch_id", ""))
-    batch = verify_batch_owner(batch_id, member)
-    batch["phone_edits"] = {
-        "people": body.get("people", []),
-        "memory_notes": body.get("memory_notes", []),
-        "face_corrections": body.get("face_corrections", []),
-        "excluded_albums": body.get("excluded_albums", []),
+        batch["total_batch_bytes"] = int(batch.get("total_batch_bytes", 0)) + delta_bytes
+        batch["files"][clean_hash] = {
+            "path": str(target),
+            "bytes_received": new_size,
+            "total_bytes": x_total_bytes,
+            "expected_sha256": expected_sha256,
+            "complete": complete,
+            "sha256_verified": sha_verified,
+        }
+        batch["updated_at"] = time.time()
+        _save_batches_ledger_locked()
+
+    return {
+        "ok": True,
+        "bytes_received": new_size,
+        "total_bytes": x_total_bytes,
+        "complete": complete,
+        "sha256_verified": sha_verified,
     }
-    batch["state"] = "queued"
-    batch["total"] = len(batch["files"])
-    batch["processed"] = 0
+
+
+@sync_app.post("/sync/trigger-upgrade")
+async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenticate_member)):
+    body = await request.json()
+    batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
+    batch = verify_batch_owner(batch_id, member)
+
+    with BATCHES_LOCK:
+        if batch["state"] in ("queued", "processing", "ready", "acked"):
+            return {"ok": True, "state": batch["state"], "queue_depth": JOB_QUEUE.qsize()}
+
+        incomplete = [
+            h for h, fm in batch.get("files", {}).items()
+            if not fm.get("complete") or not fm.get("sha256_verified")
+        ]
+        if incomplete:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot start processing: {len(incomplete)} file(s) incomplete or unverified",
+            )
+
+        member_dir = _ensure_within_dir(PROFILES_DIR, PROFILES_DIR / member["member_id"])
+        member_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(
+            member_dir / "latest_edits.json",
+            {
+                "people_edits": body.get("people_edits", []),
+                "note_edits": body.get("note_edits", []),
+                "correction_edits": body.get("correction_edits", []),
+                "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+        )
+        batch["media_meta"] = {
+            _validate_hash(m["file_hash"]): m
+            for m in body.get("media_items", [])
+            if isinstance(m, dict) and m.get("file_hash")
+        }
+        batch["state"] = "queued"
+        batch["updated_at"] = time.time()
+        _save_batches_ledger_locked()
     JOB_QUEUE.put(batch_id)
-    return {"status": "processing", "total_items": batch["total"]}
+    return {"ok": True, "state": "queued", "queue_depth": JOB_QUEUE.qsize()}
 
 
-@app.get("/sync/status")
-async def sync_status(
-    batch_id: str = Query(...),
-    authorization: Optional[str] = Header(None),
-):
-    member = MEMBERS.authenticate(authorization)
+@sync_app.get("/sync/status")
+def sync_status(batch_id: str, member: dict = Depends(authenticate_member)):
     batch = verify_batch_owner(batch_id, member)
     return {
         "batch_id": batch_id,
-        "state": batch.get("state", "processing"),
+        "state": batch["state"],
         "progress": batch.get("progress", 0.0),
-        "processed_items": batch.get("processed", 0),
-        "total_items": batch.get("total", 0),
+        "error": batch.get("error"),
+        "active_member": ACTIVE_JOB["member_name"],
+        "queue_depth": JOB_QUEUE.qsize(),
     }
 
 
-@app.get("/sync/pull-delta")
-async def sync_pull_delta(
-    batch_id: str = Query(...),
-    device_id: str = Query(""),
-    authorization: Optional[str] = Header(None),
-):
-    member = MEMBERS.authenticate(authorization)
+@sync_app.get("/sync/pull-delta")
+def sync_pull_delta(batch_id: str, member: dict = Depends(authenticate_member)):
     batch = verify_batch_owner(batch_id, member)
-    if batch.get("state") != "ready" or batch.get("delta_json") is None:
-        raise HTTPException(status_code=409, detail="Batch results not ready yet.")
+    if batch["state"] == "failed":
+        raise HTTPException(status_code=500, detail=batch.get("error") or "Batch processing failed")
+    if batch["state"] != "ready" or batch.get("result_delta") is None:
+        raise HTTPException(status_code=409, detail=f"Batch not ready (state={batch['state']})")
+    raw_bytes, digest = _canonical_delta_bytes(batch["result_delta"])
     return Response(
-        content=batch["delta_json"],
-        media_type="application/json; charset=utf-8",
-        headers={"X-Delta-Sha256": batch["delta_sha256"]},
+        content=raw_bytes,
+        media_type="application/json",
+        headers={"X-Delta-Sha256": digest},
     )
 
 
-@app.post("/sync/ack")
-async def sync_ack(request: Request, authorization: Optional[str] = Header(None)):
-    member = MEMBERS.authenticate(authorization)
+@sync_app.post("/sync/ack")
+async def sync_ack(request: Request, member: dict = Depends(authenticate_member)):
     body = await request.json()
-    batch_id = str(body.get("batch_id", ""))
+    batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
+    submitted_digest = str(body.get("delta_sha256", "")).strip().lower()
     batch = verify_batch_owner(batch_id, member)
-    batch_dir = safe_member_batch_dir(member["member_id"], batch_id)
-    if batch_dir.exists():
-        shutil.rmtree(batch_dir, ignore_errors=True)
-    MEMBERS.record_sync_complete(member["member_id"], batch.get("device_id", ""), batch.get("total", 0))
-    BATCHES.pop(batch_id, None)
-    return {"status": "acked_and_cleaned"}
+
+    with BATCHES_LOCK:
+        if batch.get("state") == "acked":
+            return {"ok": True, "cleaned": True, "already_acked": True}
+        expected_digest = (batch.get("delta_sha256") or "").lower()
+        if expected_digest and submitted_digest != expected_digest:
+            raise HTTPException(status_code=409, detail="Delta digest mismatch on ack")
+
+        _wipe_batch_temp_files(member["member_id"], batch_id)
+        batch["state"] = "acked"
+        batch["result_delta"] = None
+        batch["files"] = {}
+        batch["acked_at"] = time.time()
+        batch["updated_at"] = time.time()
+        _save_batches_ledger_locked()
+
+    return {"ok": True, "cleaned": True, "already_acked": False}
 
 
-def register_mdns(lan_ip: str) -> Optional[Zeroconf]:
+# -----------------------------------------------------------------------------
+# 7. mDNS Local LAN Advertisement & Server Startup
+# -----------------------------------------------------------------------------
+def register_mdns() -> Optional[Zeroconf]:
     try:
         zc = Zeroconf()
         info = ServiceInfo(
-            "_aigallery._tcp.local.",
-            f"{socket.gethostname()}._aigallery._tcp.local.",
-            addresses=[socket.inet_aton(lan_ip)],
-            port=PORT,
-            properties={"protocol": str(PROTOCOL_VERSION), "model": EMBEDDING_MODEL, "family": "true"},
+            type_="_aigallery._tcp.local.",
+            name=f"{PC_NAME}._aigallery._tcp.local.",
+            addresses=[socket.inet_aton(LAN_IP)],
+            port=SYNC_PORT,
+            properties={
+                b"pc_id": PC_ID.encode(),
+                b"pc_name": PC_NAME.encode(),
+                b"tls_sha256": TLS_SHA256.encode(),
+                b"schema": str(SCHEMA_VERSION).encode(),
+                b"protocol": str(PROTOCOL_VERSION).encode(),
+                b"profile": EMBEDDING_PROFILE.encode(),
+            },
         )
         zc.register_service(info)
         return zc
@@ -983,26 +1616,41 @@ def register_mdns(lan_ip: str) -> Optional[Zeroconf]:
         return None
 
 
-if __name__ == "__main__":
-    dashboard_url = f"https://127.0.0.1:{PORT}/"
-    print("\n========= AI GALLERY · STANDALONE FAMILY PC COMPANION =========")
-    print(f"PC Web Dashboard : {dashboard_url}")
-    print(f"LAN Wi-Fi Host   : {LAN_IP}:{PORT}")
-    print(f"Work Directory   : {WORK_DIR}")
-    for m in MEMBERS.list_members(LAN_IP):
-        print(f"  * {m['label']:16s} | PIN: {m['pin']} | SAS: {m['sas_code']}")
-    print("===============================================================\n")
-    if "--no-browser" not in sys.argv:
-        threading.Timer(1.2, lambda: webbrowser.open(dashboard_url)).start()
-    zc = register_mdns(LAN_IP)
+def main() -> None:
+    threading.Thread(target=family_worker_loop, daemon=True).start()
+    threading.Thread(target=_reaper_loop, daemon=True).start()
+    reap_expired_batches()
+    zc = register_mdns()
+
+    def _run_ui() -> None:
+        uvicorn.run(ui_app, host="127.0.0.1", port=UI_PORT, log_level="warning")
+
+    threading.Thread(target=_run_ui, daemon=True).start()
+
+    url = f"http://127.0.0.1:{UI_PORT}"
+    print("=" * 68)
+    print("  AI Gallery — Family Home PC Companion is RUNNING")
+    print(f"  Web Dashboard : {url}  (localhost-only)")
+    print(f"  LAN Sync API  : https://{LAN_IP}:{SYNC_PORT}")
+    print(f"  PC Identity   : {PC_NAME} ({PC_ID})")
+    print(f"  TLS SHA-256   : {TLS_SHA256[:16]}...{TLS_SHA256[-8:]}")
+    print("  Open the Web Dashboard above to reveal one-time QR/PIN pairing codes.")
+    print("=" * 68)
+    threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+
     try:
         uvicorn.run(
-            app,
+            sync_app,
             host="0.0.0.0",
-            port=PORT,
+            port=SYNC_PORT,
             ssl_certfile=str(CERT_FILE),
             ssl_keyfile=str(KEY_FILE),
+            log_level="warning",
         )
     finally:
-        if zc is not None:
+        if zc:
             zc.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -6,19 +6,23 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.security.MessageDigest
 
 data class SafMediaEntry(
     val uri: Uri,
     val displayName: String,
     val mimeType: String,
     val albumName: String,
-    val bucketId: String
+    val bucketId: String,
+    val sizeBytes: Long = 0L,
+    val lastModifiedMs: Long = 0L
 )
 
 data class SafFolderScanResult(
     val rootFolderName: String,
     val treeUri: Uri,
-    val entries: List<SafMediaEntry>
+    val entries: List<SafMediaEntry>,
+    val scanSucceeded: Boolean = true
 )
 
 /**
@@ -41,6 +45,20 @@ object SafFolderScanner {
         } catch (_: SecurityException) {
             // Some OEM document providers keep read access for the session without persistable flag
         }
+    }
+
+    /**
+     * Derives a collision-free, deterministic bucket ID from the provider authority, tree URI,
+     * and parent document ID so two separate "Camera" folders (or non-ASCII/Hindi folder names)
+     * never collide in album exclusion or album browsing.
+     */
+    fun deriveStableBucketId(authority: String?, treeUriString: String, parentDocId: String): String {
+        val raw = "${authority.orEmpty()}|$treeUriString|$parentDocId"
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(raw.toByteArray(Charsets.UTF_8))
+            .take(8)
+            .joinToString("") { "%02x".format(it) }
+        return "saf_$hash"
     }
 
     fun resolveFolderLabel(context: Context, treeUri: Uri): String {
@@ -72,29 +90,52 @@ object SafFolderScanner {
         treeUri: Uri,
         maxDepth: Int = 5
     ): SafFolderScanResult = withContext(Dispatchers.IO) {
-        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+        val rootDocId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (_: Exception) {
+            return@withContext SafFolderScanResult(
+                rootFolderName = resolveFolderLabel(context, treeUri),
+                treeUri = treeUri,
+                entries = emptyList(),
+                scanSucceeded = false
+            )
+        }
         val rootName = resolveFolderLabel(context, treeUri)
         val results = mutableListOf<SafMediaEntry>()
         val visitedDirs = mutableSetOf<String>()
+        val treeUriStr = treeUri.toString()
+        val authority = treeUri.authority
+        var rootQuerySucceeded = false
 
         fun walk(dirDocId: String, currentAlbumName: String, depth: Int) {
             if (depth > maxDepth || !visitedDirs.add(dirDocId)) return
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+            val childrenUri = try {
+                DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
+            } catch (_: Exception) {
+                return
+            }
             val projection = arrayOf(
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
             )
             try {
                 context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                    if (depth == 0) rootQuerySucceeded = true
                     val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
                     val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
                     val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
                     while (cursor.moveToNext()) {
                         val childId = if (idIdx >= 0) cursor.getString(idIdx) else null
                         val childName = (if (nameIdx >= 0) cursor.getString(nameIdx) else null).orEmpty()
                         val childMime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null).orEmpty()
+                        val childSize = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                        val childMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
                         if (childId.isNullOrBlank()) continue
                         if (childName.startsWith(".")) continue // Skip hidden .thumbnails / .trashed folders
 
@@ -102,16 +143,22 @@ object SafFolderScanner {
                             val nextAlbum = childName.ifBlank { currentAlbumName }
                             walk(childId, nextAlbum, depth + 1)
                         } else if (isSupportedMedia(childMime, childName)) {
-                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            val docUri = try {
+                                DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
+                            } catch (_: Exception) {
+                                continue
+                            }
                             val cleanAlbum = currentAlbumName.ifBlank { rootName }
-                            val bucket = "saf_${cleanAlbum.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
+                            val bucket = deriveStableBucketId(authority, treeUriStr, dirDocId)
                             results.add(
                                 SafMediaEntry(
                                     uri = docUri,
                                     displayName = childName.ifBlank { "media_item" },
                                     mimeType = childMime,
                                     albumName = cleanAlbum,
-                                    bucketId = bucket
+                                    bucketId = bucket,
+                                    sizeBytes = childSize,
+                                    lastModifiedMs = childMod
                                 )
                             )
                         }
@@ -126,7 +173,8 @@ object SafFolderScanner {
         SafFolderScanResult(
             rootFolderName = rootName,
             treeUri = treeUri,
-            entries = results
+            entries = results,
+            scanSucceeded = rootQuerySucceeded
         )
     }
 
