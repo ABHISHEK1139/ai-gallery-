@@ -9,7 +9,6 @@ import com.example.data.db.TimelineMediaItem
 import com.example.data.db.VideoSegmentEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 data class SearchEvidence(
     val heardQuote: String? = null,
@@ -87,9 +86,9 @@ class HybridRanker(
         val peopleById = people.associateBy { it.id }
 
         // 1. FTS search (exact semantic terms first, plus weaker expanded action hints)
-        val primaryFtsHits = ftsManager.search(parsed.semanticTerms, limit = 150)
+        val primaryFtsHits = ftsManager.search(parsed.semanticTerms, limit = 500)
         val expandedFtsHits = if (parsed.expandedActionHints.isNotEmpty()) {
-            ftsManager.search(parsed.expandedActionHints, limit = 80)
+            ftsManager.search(parsed.expandedActionHints, limit = 250)
         } else {
             emptyList()
         }
@@ -129,7 +128,7 @@ class HybridRanker(
 
         val queryVec = queryVectorOverride ?: if (embeddingEngine?.isModelReady() == true) {
             try {
-                withTimeoutOrNull(2_500L) { embeddingEngine.embedSearchQuery(parsed.rawQuery) }
+                embeddingEngine.embedSearchQuery(parsed.rawQuery)
             } catch (_: Throwable) {
                 null
             }
@@ -233,7 +232,9 @@ class HybridRanker(
             val dateRef = item.capturedAtUtc ?: item.captureDateOnly ?: ""
             val yearMatches = parsed.yearFilter == null || dateRef.startsWith("${parsed.yearFilter}")
             // Synthetic album_year dates ("YYYY-01-01") do not carry a real month — never falsely match January!
-            val hasReliableMonth = item.captureTimeSource != "album_year" && dateRef.length >= 7
+            val hasReliableMonth = item.captureTimeSource != "album_year" &&
+                item.captureTimeSource != "album_year_approx" &&
+                dateRef.length >= 7
             val monthMatches = parsed.monthFilter == null ||
                 (hasReliableMonth && dateRef.substring(5, 7).toIntOrNull() == parsed.monthFilter)
 
@@ -331,7 +332,7 @@ class HybridRanker(
             val seenFaceInfo = findBestSeenFaceInfo(faces, segments, peopleById, parsed)
 
             val seenNames = faces.mapNotNull { f ->
-                f.personId?.let { peopleById[it]?.displayName }
+                f.personId?.let { peopleById[it] }?.takeIf { !it.isIgnored }?.displayName
             }.distinct()
 
             val bestTimestampSec = matchedSegment?.startSec
@@ -490,10 +491,15 @@ class HybridRanker(
         parsed: ParsedQuery
     ): Pair<String?, Double?> {
         val requestedIds = parsed.personSlots.flatMap { it.matchedPersonIds }.toSet()
+        val visibleFaces = faces.filter { f ->
+            val pid = f.personId ?: return@filter false
+            val person = peopleById[pid] ?: return@filter false
+            !person.isIgnored
+        }
         val relevantFaces = if (requestedIds.isNotEmpty()) {
-            faces.filter { it.personId in requestedIds }
+            visibleFaces.filter { it.personId in requestedIds }
         } else {
-            faces
+            visibleFaces
         }
         val segById = segments.associateBy { it.id }
         val timedFace = relevantFaces.firstOrNull { it.segmentId != null && segById[it.segmentId] != null }

@@ -239,7 +239,7 @@ abstract class GalleryDatabase : RoomDatabase() {
                       AND `source` = 'machine'
                       AND `media_id` NOT IN (
                           SELECT `media_id` FROM `processing_status`
-                          WHERE `stage` IN ('speech', 'pc_transcript') AND `state` = 'done'
+                          WHERE `stage` IN ('speech', 'pc_speech', 'pc_transcript') AND `state` = 'done'
                       )
                     """.trimIndent()
                 )

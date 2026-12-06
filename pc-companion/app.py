@@ -124,7 +124,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, Response
 from PIL import Image, ImageOps
 from zeroconf import ServiceInfo, Zeroconf
 
@@ -138,6 +138,7 @@ PROTOCOL_VERSION = 2
 EMBEDDING_PROFILE = "embeddinggemma-2-740m-v1"
 EMBEDDING_MODEL_ID = "google/embeddinggemma-2"
 EMBEDDING_MODEL_REVISION = "embeddinggemma-2-multimodal-v1"
+EMBEDDING_MODEL_HUB_REVISION = "f9972ac22e696a105c482202646979e33e4b5a1e"
 ALLOWED_WHISPER_VARIANTS = ("large-v3-turbo", "small")
 
 # Reference catalog of target models (loaded model IDs are reported truthfully from runtime state below)
@@ -180,6 +181,17 @@ def _atomic_write_json(path: Path, payload: object) -> None:
     os.replace(str(tmp_path), str(path))
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 def _ensure_within_dir(base: Path, target: Path) -> Path:
     base_resolved = base.resolve()
     target_resolved = target.resolve()
@@ -191,21 +203,30 @@ def _ensure_within_dir(base: Path, target: Path) -> Path:
 
 
 def _validate_id(val: str, field: str) -> str:
-    if not val or not SAFE_ID_RE.match(val):
+    if not isinstance(val, str) or not val or not SAFE_ID_RE.match(val):
         raise HTTPException(status_code=400, detail=f"Invalid {field}")
     return val
 
 
 def _validate_hash(val: str) -> str:
-    if not val or not SAFE_HASH_RE.match(val):
+    if not isinstance(val, str) or not val or not SAFE_HASH_RE.match(val):
         raise HTTPException(status_code=400, detail="Invalid file_hash")
     return val.lower()
 
 
 def _validate_sha256(val: str, field: str) -> str:
-    if not val or not SAFE_SHA256_RE.match(val):
+    if not isinstance(val, str) or not val or not SAFE_SHA256_RE.match(val):
         raise HTTPException(status_code=400, detail=f"Invalid {field}")
     return val.lower()
+
+
+def _optional_json_list(body: dict, key: str, detail: str) -> list:
+    val = body.get(key)
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        raise HTTPException(status_code=400, detail=detail)
+    return val
 
 
 def get_lan_ip() -> str:
@@ -530,8 +551,9 @@ class SelfManagedAiInstaller:
                 "size_hint": "~1.5 GB",
                 "packages": [
                     "numpy==1.26.4",
-                    "sentence-transformers==6.1.0",
-                    "transformers==4.51.3",
+                    "pillow==11.0.0",
+                    "sentence-transformers==6.3.0",
+                    "transformers==5.26.0",
                     "accelerate==1.6.0",
                 ],
                 "import_check": "sentence_transformers",
@@ -545,7 +567,7 @@ class SelfManagedAiInstaller:
                 "model_revision": whisper_ref,
                 "desc": f"Runs actual faster-whisper '{whisper_variant}' locally for English, Hindi & Hinglish video speech.",
                 "size_hint": whisper_size,
-                "packages": ["faster-whisper==1.1.0"],
+                "packages": ["numpy==1.26.4", "faster-whisper==1.1.0"],
                 "import_check": "faster_whisper",
                 "implemented": True,
                 "requires_verified_marker": True,
@@ -557,7 +579,7 @@ class SelfManagedAiInstaller:
                 "model_revision": "paddleocr-v3-en-hi",
                 "desc": "Reads bills, receipts, and signboards in English (and Devanagari/Hindi when downloaded).",
                 "size_hint": "~350 MB",
-                "packages": ["numpy==1.26.4", "paddleocr==2.9.1", "paddlepaddle==2.6.2"],
+                "packages": ["numpy==1.26.4", "pillow==11.0.0", "paddleocr==2.9.1", "paddlepaddle==2.6.2"],
                 "import_check": "paddleocr",
                 "implemented": True,
                 "requires_verified_marker": True,
@@ -566,6 +588,7 @@ class SelfManagedAiInstaller:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self._install_lock = threading.Lock()
         self._frozen_probe_cache: Dict[Tuple[str, str, float], bool] = {}
         self.MODEL_SPECS: Dict[str, dict] = self._build_model_specs()
         self.state: Dict[str, dict] = {}
@@ -709,6 +732,10 @@ class SelfManagedAiInstaller:
         return {"started": to_install}
 
     def _install_loop(self, keys: List[str]) -> None:
+        with self._install_lock:
+            self._install_loop_locked(keys)
+
+    def _install_loop_locked(self, keys: List[str]) -> None:
         py_exec = _ensure_frozen_ai_venv() if IS_FROZEN else self._find_python_for_pip()
         for key in keys:
             spec = self.MODEL_SPECS[key]
@@ -749,7 +776,7 @@ class SelfManagedAiInstaller:
                     warmup_code = (
                         "from PIL import Image; "
                         "from sentence_transformers import SentenceTransformer; "
-                        f"m = SentenceTransformer({EMBEDDING_MODEL_ID!r}, cache_folder={str(MODELS_DIR)!r}); "
+                        f"m = SentenceTransformer({EMBEDDING_MODEL_ID!r}, cache_folder={str(MODELS_DIR)!r}, revision={EMBEDDING_MODEL_HUB_REVISION!r}); "
                         "v_txt = m.encode('title: none | text: test photo', normalize_embeddings=True); "
                         "v_img = m.encode(Image.new('RGB', (32, 32), (128, 128, 128)), normalize_embeddings=True); "
                         "assert len(v_txt) == len(v_img) and len(v_txt) in (256, 768), f'Unexpected dims: {len(v_txt)}/{len(v_img)}'"
@@ -1038,6 +1065,7 @@ class RealAiPipeline:
             model = SentenceTransformer(
                 EMBEDDING_MODEL_ID,
                 cache_folder=str(MODELS_DIR),
+                revision=EMBEDDING_MODEL_HUB_REVISION,
             )
             # Smoke-verify multimodal image + text capability before caching
             probe_img = Image.new("RGB", (32, 32), (128, 128, 128))
@@ -1093,11 +1121,12 @@ class RealAiPipeline:
             "from pathlib import Path\n"
             "from PIL import Image, ImageOps\n"
             "_cache = {'embed': None, 'embed_key': None, 'ocr': None, 'ocr_langs': [], 'whisper': None, 'whisper_key': None}\n"
-            "def _get_embed(model_id, models_dir):\n"
-            "    if _cache['embed'] is None or _cache['embed_key'] != model_id:\n"
+            "def _get_embed(model_id, models_dir, revision=None):\n"
+            "    key = (model_id, revision)\n"
+            "    if _cache['embed'] is None or _cache['embed_key'] != key:\n"
             "        from sentence_transformers import SentenceTransformer\n"
-            "        _cache['embed'] = SentenceTransformer(model_id, cache_folder=models_dir)\n"
-            "        _cache['embed_key'] = model_id\n"
+            "        _cache['embed'] = SentenceTransformer(model_id, cache_folder=models_dir, revision=revision)\n"
+            "        _cache['embed_key'] = key\n"
             "    return _cache['embed']\n"
             "def _get_ocr():\n"
             "    if _cache['ocr'] is None:\n"
@@ -1129,7 +1158,7 @@ class RealAiPipeline:
             "            stages['decode'] = 'failed'; errors.append(str(e)); return res\n"
             "        if req['has_embeddings']:\n"
             "            try:\n"
-            "                m = _get_embed(req['embed_model'], models_dir)\n"
+            "                m = _get_embed(req['embed_model'], models_dir, req.get('embed_hub_rev'))\n"
             "                v = np.asarray(m.encode(img, normalize_embeddings=True), dtype=np.float32).flatten()\n"
             "                if v.size in (256, 768) and np.all(np.isfinite(v)):\n"
             "                    res['embedding_vector'] = v.tolist(); res['embedding_dims'] = int(v.size); stages['embedding'] = 'done'\n"
@@ -1175,7 +1204,7 @@ class RealAiPipeline:
             "    if res.get('utterances'):\n"
             "        if req['has_embeddings']:\n"
             "            try:\n"
-            "                m = _get_embed(req['embed_model'], models_dir)\n"
+            "                m = _get_embed(req['embed_model'], models_dir, req.get('embed_hub_rev'))\n"
             "                doc_text = 'title: none | text: ' + ' '.join(u['transcript'] for u in res['utterances'])\n"
             "                v = np.asarray(m.encode(doc_text, normalize_embeddings=True), dtype=np.float32).flatten()\n"
             "                if v.size in (256, 768) and np.all(np.isfinite(v)):\n"
@@ -1300,6 +1329,7 @@ class RealAiPipeline:
             "models_dir": str(MODELS_DIR),
             "embed_model": EMBEDDING_MODEL_ID,
             "embed_rev": EMBEDDING_MODEL_REVISION,
+            "embed_hub_rev": EMBEDDING_MODEL_HUB_REVISION,
             "has_embeddings": INSTALLER._is_installed("embeddings"),
             "has_ocr": INSTALLER._is_installed("ocr"),
             "has_speech": INSTALLER._is_installed("speech"),
@@ -1522,8 +1552,24 @@ PIPELINE = RealAiPipeline()
 # -----------------------------------------------------------------------------
 BATCHES: Dict[str, dict] = {}
 BATCHES_LOCK = threading.Lock()
+UPLOAD_FILE_LOCKS: Dict[Tuple[str, str], threading.Lock] = {}
 JOB_QUEUE: "queue.Queue[str]" = queue.Queue()
 ACTIVE_JOB: Dict[str, Optional[str]] = {"batch_id": None, "member_name": None}
+
+
+def _get_upload_file_lock(batch_id: str, file_hash: str) -> threading.Lock:
+    with BATCHES_LOCK:
+        key = (batch_id, file_hash)
+        lk = UPLOAD_FILE_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            UPLOAD_FILE_LOCKS[key] = lk
+        return lk
+
+
+def _clear_batch_upload_locks_locked(batch_id: str) -> None:
+    for key in [k for k in UPLOAD_FILE_LOCKS if k[0] == batch_id]:
+        UPLOAD_FILE_LOCKS.pop(key, None)
 
 
 def _save_batches_ledger_locked() -> None:
@@ -1556,7 +1602,23 @@ def _load_batches_ledger() -> None:
                         fp = Path(fp_str) if fp_str else None
                         actual_size = fp.stat().st_size if (fp and fp.exists() and fp.is_file()) else 0
                         expected_rec = int(fmeta.get("bytes_received", 0))
-                        if actual_size != expected_rec:
+                        expected_total = int(fmeta.get("total_bytes", 0))
+                        expected_sha = str(fmeta.get("expected_sha256") or "").strip().lower()
+                        is_oversized = expected_total > 0 and actual_size > expected_total
+                        is_complete_size_mismatch = bool(fmeta.get("complete")) and expected_total > 0 and actual_size != expected_total
+                        if is_oversized or is_complete_size_mismatch:
+                            if fp and fp.exists():
+                                try:
+                                    fp.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+                            actual_size = 0
+                            fmeta["bytes_received"] = 0
+                            fmeta["complete"] = False
+                            fmeta["sha256_verified"] = False
+                            has_missing_or_short = True
+                            dirty = True
+                        elif actual_size != expected_rec:
                             fmeta["bytes_received"] = actual_size
                             fmeta["complete"] = False
                             fmeta["sha256_verified"] = False
@@ -1564,6 +1626,22 @@ def _load_batches_ledger() -> None:
                             dirty = True
                         elif not fmeta.get("complete") or not fmeta.get("sha256_verified"):
                             has_missing_or_short = True
+                        elif expected_sha and fp and fp.exists():
+                            try:
+                                if not hmac.compare_digest(_sha256_file(fp), expected_sha):
+                                    fp.unlink(missing_ok=True)
+                                    actual_size = 0
+                                    fmeta["bytes_received"] = 0
+                                    fmeta["complete"] = False
+                                    fmeta["sha256_verified"] = False
+                                    has_missing_or_short = True
+                                    dirty = True
+                            except Exception:
+                                fmeta["bytes_received"] = 0
+                                fmeta["complete"] = False
+                                fmeta["sha256_verified"] = False
+                                has_missing_or_short = True
+                                dirty = True
                         recomputed_bytes += actual_size
                     entry["total_batch_bytes"] = recomputed_bytes
                     if entry.get("state") == "queued" and has_missing_or_short:
@@ -1580,6 +1658,15 @@ def _load_batches_ledger() -> None:
             shutil.copy2(str(BATCHES_LEDGER_FILE), str(backup))
         except Exception:
             pass
+
+
+def _wipe_batch_staged_edits(member_id: str, batch_id: str) -> None:
+    try:
+        staged = _ensure_within_dir(PROFILES_DIR, PROFILES_DIR / member_id / f"staged_edits_{batch_id}")
+        if staged.exists():
+            shutil.rmtree(staged, ignore_errors=True)
+    except Exception:
+        pass
 
 
 def _wipe_batch_temp_files(member_id: str, batch_id: str) -> Tuple[bool, Optional[str]]:
@@ -1628,6 +1715,7 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
             state = b.get("state")
             if state == "cleanup_pending":
                 ok, err = _wipe_batch_temp_files(b.get("member_id", ""), bid)
+                _wipe_batch_staged_edits(b.get("member_id", ""), bid)
                 if ok:
                     b["state"] = "acked"
                     b["files"] = {}
@@ -1635,6 +1723,7 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
                     b["cleanup_error"] = None
                     b["acked_at"] = now
                     b["updated_at"] = now
+                    _clear_batch_upload_locks_locked(bid)
                     cleaned += 1
                     ledger_dirty = True
                 else:
@@ -1642,12 +1731,14 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
                     ledger_dirty = True
                 continue
             effective_ttl = READY_BATCH_TTL_SECONDS if (state == "ready" and max_age_sec == BATCH_TTL_SECONDS) else max_age_sec
-            if state != "processing" and age > effective_ttl:
+            if state != "processing" and int(b.get("active_uploads", 0)) <= 0 and age > effective_ttl:
                 if state != "acked":
                     ok, err = _wipe_batch_temp_files(b.get("member_id", ""), bid)
+                    _wipe_batch_staged_edits(b.get("member_id", ""), bid)
                     if ok:
                         cleaned += 1
                         BATCHES.pop(bid, None)
+                        _clear_batch_upload_locks_locked(bid)
                         ledger_dirty = True
                     else:
                         b["state"] = "cleanup_pending"
@@ -1655,6 +1746,7 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
                         ledger_dirty = True
                 else:
                     BATCHES.pop(bid, None)
+                    _clear_batch_upload_locks_locked(bid)
                     ledger_dirty = True
         if ledger_dirty:
             _save_batches_ledger_locked()
@@ -1719,6 +1811,7 @@ def family_worker_loop() -> None:
                 ACTIVE_JOB["member_name"] = member["name"] if member else member_id
                 files_snapshot = dict(batch.get("files", {}))
                 media_meta = dict(batch.get("media_meta", {}))
+                media_meta_explicit = bool(batch.get("media_meta_explicit", bool(media_meta)))
 
             items_out = []
             upgraded_count = 0
@@ -1729,6 +1822,8 @@ def family_worker_loop() -> None:
                     if cur_b is None or fhash in set(cur_b.get("revoked_hashes") or []):
                         continue
                 fpath = Path(fmeta["path"])
+                if media_meta_explicit and fhash not in media_meta:
+                    continue
                 meta_entry = media_meta.get(fhash, {})
                 mtype = meta_entry.get("media_type", "image")
                 input_kind = meta_entry.get("input_kind") or fmeta.get("input_kind") or "original"
@@ -1770,10 +1865,16 @@ def family_worker_loop() -> None:
                     mid = BATCHES[batch_id].get("member_id", "")
                     BATCHES[batch_id]["state"] = "failed"
                     BATCHES[batch_id]["error"] = str(exc)[:300]
+                    BATCHES[batch_id]["files"] = {}
+                    BATCHES[batch_id]["total_batch_bytes"] = 0
+                    BATCHES[batch_id]["result_delta"] = None
+                    BATCHES[batch_id]["delta_sha256"] = None
                     BATCHES[batch_id]["updated_at"] = time.time()
                     cleaned, clean_err = _wipe_batch_temp_files(mid, batch_id)
+                    _wipe_batch_staged_edits(mid, batch_id)
                     if not cleaned:
                         BATCHES[batch_id]["cleanup_error"] = clean_err
+                    _clear_batch_upload_locks_locked(batch_id)
                     _save_batches_ledger_locked()
         finally:
             ACTIVE_JOB["batch_id"] = None
@@ -2143,17 +2244,6 @@ def sync_batch_state(batch_id: str, member: dict = Depends(authenticate_member))
         }
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while True:
-            chunk = f.read(256 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest().lower()
-
-
 @sync_app.post("/sync/upload-drafts")
 async def sync_upload_drafts(
     request: Request,
@@ -2203,78 +2293,104 @@ async def sync_upload_drafts(
     target_dir.mkdir(parents=True, exist_ok=True)
     target = _ensure_within_dir(target_dir, target_dir / f"{clean_hash}.bin")
 
-    with BATCHES_LOCK:
-        if batch.get("state") != "uploading":
-            raise HTTPException(status_code=409, detail=f"Batch is in state '{batch.get('state')}', not uploading")
+    file_lock = _get_upload_file_lock(x_batch_id, clean_hash)
+    with file_lock:
+        delta_bytes = len(body)
+        reserved_delta = 0
+        with BATCHES_LOCK:
+            if batch.get("state") != "uploading":
+                raise HTTPException(status_code=409, detail=f"Batch is in state '{batch.get('state')}', not uploading")
+            if clean_hash in set(batch.get("revoked_hashes") or []):
+                raise HTTPException(status_code=409, detail="File hash was revoked for this batch")
 
-        existing_meta = batch["files"].get(clean_hash)
-        if existing_meta is None and len(batch["files"]) >= MAX_BATCH_FILES:
-            raise HTTPException(status_code=413, detail="Batch file count limit exceeded")
+            existing_meta = batch["files"].get(clean_hash)
+            if existing_meta is None and len(batch["files"]) >= MAX_BATCH_FILES:
+                raise HTTPException(status_code=413, detail="Batch file count limit exceeded")
 
-        current_size = target.stat().st_size if target.exists() else 0
-        if x_byte_offset == 0 and (current_size > 0 or existing_meta is not None):
-            # Clean restart from byte 0 (e.g. rebuilt proxy or mismatched resume metadata)
-            target.unlink(missing_ok=True)
-            batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - current_size)
-            batch["files"].pop(clean_hash, None)
-            existing_meta = None
-            current_size = 0
-        elif x_byte_offset > 0:
-            if existing_meta is not None:
-                prev_total = int(existing_meta.get("total_bytes", 0))
-                prev_sha = str(existing_meta.get("expected_sha256", "")).lower()
-                prev_kind = str(existing_meta.get("input_kind", "original"))
-                if prev_total != x_total_bytes or (prev_sha and prev_sha != expected_sha256) or prev_kind != clean_input_kind:
+            current_size = target.stat().st_size if target.exists() else 0
+            if x_byte_offset == 0 and (current_size > 0 or existing_meta is not None):
+                # Clean restart from byte 0 (e.g. rebuilt proxy or mismatched resume metadata)
+                target.unlink(missing_ok=True)
+                batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - current_size)
+                batch["files"].pop(clean_hash, None)
+                existing_meta = None
+                current_size = 0
+            elif x_byte_offset > 0:
+                if existing_meta is not None:
+                    prev_total = int(existing_meta.get("total_bytes", 0))
+                    prev_sha = str(existing_meta.get("expected_sha256", "")).lower()
+                    prev_kind = str(existing_meta.get("input_kind", "original"))
+                    if prev_total != x_total_bytes or (prev_sha and prev_sha != expected_sha256) or prev_kind != clean_input_kind:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Upload metadata changed mid-file; restart from X-Byte-Offset: 0",
+                        )
+                if x_byte_offset != current_size:
                     raise HTTPException(
                         status_code=409,
-                        detail="Upload metadata changed mid-file; restart from X-Byte-Offset: 0",
+                        detail=f"Chunk offset mismatch: got {x_byte_offset}, expected {current_size}",
                     )
-            if x_byte_offset != current_size:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Chunk offset mismatch: got {x_byte_offset}, expected {current_size}",
-                )
 
-        delta_bytes = len(body)
-        if int(batch.get("total_batch_bytes", 0)) + delta_bytes > MAX_BATCH_BYTES:
-            raise HTTPException(status_code=413, detail="Batch storage quota exceeded")
+            if int(batch.get("total_batch_bytes", 0)) + delta_bytes > MAX_BATCH_BYTES:
+                raise HTTPException(status_code=413, detail="Batch storage quota exceeded")
 
-        mode = "r+b" if target.exists() else "wb"
-        with target.open(mode) as f:
-            f.seek(x_byte_offset)
-            f.write(body)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except Exception:
-                pass
+            batch["total_batch_bytes"] = int(batch.get("total_batch_bytes", 0)) + delta_bytes
+            reserved_delta = delta_bytes
+            batch["active_uploads"] = int(batch.get("active_uploads", 0)) + 1
 
-        new_size = current_size + len(body)
-        complete = new_size == x_total_bytes
-        sha_verified = False
-        if complete:
-            actual_sha = _sha256_file(target)
-            if not hmac.compare_digest(actual_sha, expected_sha256):
+        try:
+            mode = "r+b" if target.exists() else "wb"
+            with target.open(mode) as f:
+                f.seek(x_byte_offset)
+                f.write(body)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+
+            new_size = current_size + delta_bytes
+            complete = new_size == x_total_bytes
+            sha_verified = False
+            actual_sha = ""
+            if complete:
+                actual_sha = _sha256_file(target)
+                sha_verified = hmac.compare_digest(actual_sha, expected_sha256)
+        except Exception:
+            with BATCHES_LOCK:
+                batch["active_uploads"] = max(0, int(batch.get("active_uploads", 1)) - 1)
+                batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - reserved_delta)
+            raise
+
+        with BATCHES_LOCK:
+            batch["active_uploads"] = max(0, int(batch.get("active_uploads", 1)) - 1)
+            if batch.get("state") != "uploading" or clean_hash in set(batch.get("revoked_hashes") or []):
                 target.unlink(missing_ok=True)
                 batch["files"].pop(clean_hash, None)
-                batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - current_size)
+                batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - (current_size + reserved_delta))
+                batch["updated_at"] = time.time()
+                _save_batches_ledger_locked()
+                raise HTTPException(status_code=409, detail="Batch upload aborted or file revoked during transfer")
+
+            if complete and not sha_verified:
+                target.unlink(missing_ok=True)
+                batch["files"].pop(clean_hash, None)
+                batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - (current_size + reserved_delta))
                 batch["updated_at"] = time.time()
                 _save_batches_ledger_locked()
                 raise HTTPException(status_code=422, detail="Uploaded file SHA-256 mismatch")
-            sha_verified = True
 
-        batch["total_batch_bytes"] = int(batch.get("total_batch_bytes", 0)) + delta_bytes
-        batch["files"][clean_hash] = {
-            "path": str(target),
-            "bytes_received": new_size,
-            "total_bytes": x_total_bytes,
-            "expected_sha256": expected_sha256,
-            "input_kind": clean_input_kind,
-            "complete": complete,
-            "sha256_verified": sha_verified,
-        }
-        batch["updated_at"] = time.time()
-        _save_batches_ledger_locked()
+            batch["files"][clean_hash] = {
+                "path": str(target),
+                "bytes_received": new_size,
+                "total_bytes": x_total_bytes,
+                "expected_sha256": expected_sha256,
+                "input_kind": clean_input_kind,
+                "complete": complete,
+                "sha256_verified": sha_verified,
+            }
+            batch["updated_at"] = time.time()
+            _save_batches_ledger_locked()
 
     return {
         "ok": True,
@@ -2341,17 +2457,22 @@ async def sync_upload_edits(request: Request, member: dict = Depends(authenticat
     """Receives bounded edit pages (people, notes, face corrections) so large libraries never hit 4 MiB JSON limits."""
     body = await _read_json_body(request, max_bytes=MAX_JSON_BODY_BYTES)
     batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
-    page_index = int(body.get("page_index", 0))
-    page_total = max(1, int(body.get("page_total", 1)))
-    if page_index < 0 or page_index >= page_total or page_total > 10_000:
+    raw_page_index = body.get("page_index", 0)
+    raw_page_total = body.get("page_total", 1)
+    if isinstance(raw_page_index, bool) or isinstance(raw_page_total, bool):
+        raise HTTPException(status_code=400, detail="Invalid edit page bounds")
+    try:
+        page_index = int(raw_page_index)
+        page_total = int(raw_page_total)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid edit page bounds")
+    if page_total < 1 or page_index < 0 or page_index >= page_total or page_total > 10_000:
         raise HTTPException(status_code=400, detail="Invalid edit page bounds")
     batch = verify_batch_owner(batch_id, member)
 
-    people_edits = body.get("people_edits") or []
-    note_edits = body.get("note_edits") or []
-    correction_edits = body.get("correction_edits") or []
-    if not all(isinstance(x, list) for x in (people_edits, note_edits, correction_edits)):
-        raise HTTPException(status_code=400, detail="Edit collections must be lists")
+    people_edits = _optional_json_list(body, "people_edits", "Edit collections must be lists")
+    note_edits = _optional_json_list(body, "note_edits", "Edit collections must be lists")
+    correction_edits = _optional_json_list(body, "correction_edits", "Edit collections must be lists")
 
     member_dir = _ensure_within_dir(PROFILES_DIR, PROFILES_DIR / member["member_id"])
     staged_dir = _ensure_within_dir(member_dir, member_dir / f"staged_edits_{batch_id}")
@@ -2361,6 +2482,13 @@ async def sync_upload_edits(request: Request, member: dict = Depends(authenticat
     with BATCHES_LOCK:
         if batch.get("state") != "uploading":
             raise HTTPException(status_code=409, detail=f"Batch is in state '{batch.get('state')}', not uploading")
+        if page_index == 0:
+            for old_pf in staged_dir.glob("page_*.json"):
+                try:
+                    old_pf.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            batch["staged_edit_pages"] = 0
         _atomic_write_json(
             page_file,
             {
@@ -2382,27 +2510,61 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
     batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
     batch = verify_batch_owner(batch_id, member)
 
-    revoked_raw = body.get("revoked_file_hashes") or []
-    people_body = body.get("people_edits") or []
-    notes_body = body.get("note_edits") or []
-    corrections_body = body.get("correction_edits") or []
-    media_items_body = body.get("media_items") or []
-    if not all(isinstance(x, list) for x in (revoked_raw, people_body, notes_body, corrections_body, media_items_body)):
-        raise HTTPException(status_code=400, detail="Batch metadata arrays must be JSON lists")
+    revoked_raw = _optional_json_list(body, "revoked_file_hashes", "Batch metadata arrays must be JSON lists")
+    people_body = _optional_json_list(body, "people_edits", "Batch metadata arrays must be JSON lists")
+    notes_body = _optional_json_list(body, "note_edits", "Batch metadata arrays must be JSON lists")
+    corrections_body = _optional_json_list(body, "correction_edits", "Batch metadata arrays must be JSON lists")
+    media_items_body = _optional_json_list(body, "media_items", "Batch metadata arrays must be JSON lists")
 
     with BATCHES_LOCK:
-        if batch["state"] in ("queued", "processing", "ready", "acked"):
+        if batch["state"] == "acked":
+            return {"ok": True, "state": batch["state"], "queue_depth": JOB_QUEUE.qsize()}
+        if batch["state"] in ("failed", "cleanup_pending"):
+            raise HTTPException(status_code=409, detail=f"Cannot trigger upgrade for batch in state '{batch['state']}'")
+
+        # Immediately shred any uploaded files revoked by mid-sync album exclusion (even if queued/processing/ready)!
+        revoked_removed = _revoke_hashes_from_batch_locked(batch, revoked_raw)
+        if batch["state"] in ("queued", "processing", "ready"):
+            if revoked_removed or revoked_raw:
+                batch["updated_at"] = time.time()
+                _save_batches_ledger_locked()
             return {"ok": True, "state": batch["state"], "queue_depth": JOB_QUEUE.qsize()}
 
-        # Immediately shred any uploaded files revoked by mid-sync album exclusion!
-        _revoke_hashes_from_batch_locked(batch, revoked_raw)
+        if int(batch.get("active_uploads", 0)) > 0:
+            if revoked_removed or revoked_raw:
+                batch["updated_at"] = time.time()
+                _save_batches_ledger_locked()
+            raise HTTPException(status_code=409, detail="File upload still in progress; retry trigger-upgrade")
+
         revoked_hashes = set(batch.get("revoked_hashes") or [])
+        has_explicit_media_items = "media_items" in body and body.get("media_items") is not None
+        built_meta = {
+            _validate_hash(m["file_hash"]): m
+            for m in media_items_body
+            if isinstance(m, dict) and m.get("file_hash") is not None and _validate_hash(m["file_hash"]) not in revoked_hashes
+        }
+        pruned_orphans = False
+        if has_explicit_media_items:
+            orphan_hashes = [h for h in list(batch.get("files", {}).keys()) if h not in built_meta]
+            for oh in orphan_hashes:
+                ometa = batch["files"].pop(oh, None)
+                if ometa:
+                    pruned_orphans = True
+                    batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - int(ometa.get("bytes_received", 0)))
+                    if ometa.get("path"):
+                        try:
+                            _ensure_within_dir(TEMP_UPLOADS_DIR, Path(ometa["path"])).unlink(missing_ok=True)
+                        except Exception:
+                            pass
 
         incomplete = [
             h for h, fm in batch.get("files", {}).items()
             if not fm.get("complete") or not fm.get("sha256_verified")
         ]
         if incomplete:
+            if revoked_removed or revoked_raw or pruned_orphans:
+                batch["updated_at"] = time.time()
+                _save_batches_ledger_locked()
             raise HTTPException(
                 status_code=409,
                 detail=f"Cannot start processing: {len(incomplete)} file(s) incomplete or unverified",
@@ -2437,11 +2599,8 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
                 "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             },
         )
-        batch["media_meta"] = {
-            _validate_hash(m["file_hash"]): m
-            for m in media_items_body
-            if isinstance(m, dict) and m.get("file_hash") and _validate_hash(m["file_hash"]) not in revoked_hashes
-        }
+        batch["media_meta"] = built_meta
+        batch["media_meta_explicit"] = has_explicit_media_items
         batch["state"] = "queued"
         batch["updated_at"] = time.time()
         _save_batches_ledger_locked()
@@ -2452,24 +2611,26 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
 @sync_app.get("/sync/status")
 def sync_status(batch_id: str, member: dict = Depends(authenticate_member)):
     batch = verify_batch_owner(batch_id, member)
-    return {
-        "batch_id": batch_id,
-        "state": batch["state"],
-        "progress": batch.get("progress", 0.0),
-        "error": batch.get("error"),
-        "active_member": ACTIVE_JOB["member_name"],
-        "queue_depth": JOB_QUEUE.qsize(),
-    }
+    with BATCHES_LOCK:
+        return {
+            "batch_id": batch_id,
+            "state": batch["state"],
+            "progress": batch.get("progress", 0.0),
+            "error": batch.get("error"),
+            "active_member": ACTIVE_JOB["member_name"],
+            "queue_depth": JOB_QUEUE.qsize(),
+        }
 
 
 @sync_app.get("/sync/pull-delta")
 def sync_pull_delta(batch_id: str, member: dict = Depends(authenticate_member)):
     batch = verify_batch_owner(batch_id, member)
-    if batch["state"] == "failed":
-        raise HTTPException(status_code=500, detail=batch.get("error") or "Batch processing failed")
-    if batch["state"] != "ready" or batch.get("result_delta") is None:
-        raise HTTPException(status_code=409, detail=f"Batch not ready (state={batch['state']})")
-    raw_bytes, digest = _canonical_delta_bytes(batch["result_delta"])
+    with BATCHES_LOCK:
+        if batch["state"] == "failed":
+            raise HTTPException(status_code=500, detail=batch.get("error") or "Batch processing failed")
+        if batch["state"] != "ready" or batch.get("result_delta") is None:
+            raise HTTPException(status_code=409, detail=f"Batch not ready (state={batch['state']})")
+        raw_bytes, digest = _canonical_delta_bytes(batch["result_delta"])
     return Response(
         content=raw_bytes,
         media_type="application/json",
@@ -2502,6 +2663,7 @@ async def sync_ack(request: Request, member: dict = Depends(authenticate_member)
             raise HTTPException(status_code=409, detail="Missing or mismatched delta_sha256 on ack")
 
         cleaned, clean_err = _wipe_batch_temp_files(member["member_id"], batch_id)
+        _wipe_batch_staged_edits(member["member_id"], batch_id)
         now = time.time()
         if not cleaned:
             # NEVER claim cleaned: True when temp files still exist on disk (e.g. Windows file lock)!
@@ -2521,9 +2683,11 @@ async def sync_ack(request: Request, member: dict = Depends(authenticate_member)
         batch["acked_digest"] = expected_digest
         batch["result_delta"] = None
         batch["files"] = {}
+        batch["total_batch_bytes"] = 0
         batch["cleanup_error"] = None
         batch["acked_at"] = now
         batch["updated_at"] = now
+        _clear_batch_upload_locks_locked(batch_id)
         _save_batches_ledger_locked()
 
     return {"ok": True, "cleaned": True, "cleanup_pending": False, "already_acked": False}

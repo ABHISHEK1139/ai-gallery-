@@ -24,7 +24,9 @@ data class RestorePreview(
     val notesWaitingForOriginals: Int,
     val correctionsLinkedCount: Int,
     val correctionsWaitingForOriginals: Int,
-    val rawJson: String
+    val rawJson: String,
+    val captionsLinkedCount: Int = 0,
+    val captionsWaitingForOriginals: Int = 0
 )
 
 data class RestoreOutcome(
@@ -280,7 +282,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             require(editRev >= 0) { "Invalid edit_revision at index $i." }
             val displayName = optNullableStringStrict(obj, "display_name")
             val relationship = optNullableStringStrict(obj, "relationship")
-            val aliasesRaw = obj.optString("aliases_json", "[]")
+            val aliasesRaw = optNullableStringStrict(obj, "aliases_json")?.takeIf { it.isNotBlank() } ?: "[]"
             JSONArray(aliasesRaw) // validates JSON array syntax
             val centroidRaw = optNullableStringStrict(obj, "mobile_centroid_json")?.takeIf { it.isNotBlank() }
             if (centroidRaw != null) {
@@ -380,6 +382,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             require(hash.isNotEmpty()) { "Blank manual_caption file_hash at index $i." }
             val startSec = obj.getDouble("start_sec")
             val endSec = obj.getDouble("end_sec")
+            require(startSec.isFinite() && startSec >= 0.0) { "Invalid manual_caption start_sec at index $i." }
+            require(endSec.isFinite() && endSec >= 0.0) { "Invalid manual_caption end_sec at index $i." }
             val transcript = obj.getString("transcript").trim()
             if (transcript.isNotEmpty()) {
                 manualCaptions.add(ValidatedManualCaption(hash, startSec, maxOf(endSec, startSec + 1.0), transcript))
@@ -410,6 +414,12 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                 if (repository.dao.getMediaItemByHash(corr.fileHash) != null) corrLinked++ else corrWaiting++
             }
 
+            var captionsLinked = 0
+            var captionsWaiting = 0
+            for (mc in parsed.manualCaptions) {
+                if (repository.dao.getMediaItemByHash(mc.fileHash) != null) captionsLinked++ else captionsWaiting++
+            }
+
             Result.success(
                 RestorePreview(
                     formatVersion = parsed.version,
@@ -419,7 +429,9 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     notesWaitingForOriginals = notesWaiting,
                     correctionsLinkedCount = corrLinked,
                     correctionsWaitingForOriginals = corrWaiting,
-                    rawJson = rawJson
+                    rawJson = rawJson,
+                    captionsLinkedCount = captionsLinked,
+                    captionsWaitingForOriginals = captionsWaiting
                 )
             )
         } catch (ce: CancellationException) {

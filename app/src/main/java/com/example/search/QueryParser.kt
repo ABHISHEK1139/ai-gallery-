@@ -97,8 +97,8 @@ class QueryParser {
         val matchedSlotKeys = mutableSetOf<String>()
         val personConsumedIndices = mutableSetOf<Int>()
 
-        // 1. Match people & relationship aliases using dynamic longest-first token spans up to 8 tokens (R28)
-        val maxAliasTokens = aliasTokensToPeople.keys.maxOfOrNull { it.size }?.coerceIn(1, 8) ?: 3
+        // 1. Match people & relationship aliases using dynamic longest-first token spans up to 16 tokens (R28)
+        val maxAliasTokens = aliasTokensToPeople.keys.maxOfOrNull { it.size }?.coerceIn(1, 16) ?: 3
         var i = 0
         while (i < tokens.size) {
             if (i in consumedIndices) {
@@ -368,10 +368,11 @@ class QueryParser {
         for ((label, lowerLabel) in candidates) {
             if (lowerLabel == probe) return null // exact match already handled
             val compactCand = lowerLabel.replace(" ", "")
+            val maxAllowed = if (compactCand.length <= 5) 1 else 2
+            if (kotlin.math.abs(probe.length - compactCand.length) > maxAllowed + 2) continue
             val editDist = levenshtein(probe, compactCand)
             val phonDist = levenshtein(probePhonetic, phoneticSkeleton(compactCand))
             val effectiveDist = min(editDist, phonDist)
-            val maxAllowed = if (compactCand.length <= 5) 1 else 2
             if (effectiveDist in 1..maxAllowed && effectiveDist < bestDist) {
                 bestDist = effectiveDist
                 bestLabel = label

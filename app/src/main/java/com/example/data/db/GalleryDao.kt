@@ -113,6 +113,16 @@ interface GalleryDao {
 
     @Query(
         """
+        SELECT * FROM media_items
+        WHERE capture_date_only = :dateOnly
+          AND photo_phash IS NOT NULL
+          AND index_tier != 'excluded'
+        """
+    )
+    suspend fun getMediaItemsWithPhashByDate(dateOnly: String): List<MediaItemEntity>
+
+    @Query(
+        """
         SELECT mi.* FROM media_items mi
         WHERE mi.id != :excludeMediaId
           AND mi.media_type = 'image'

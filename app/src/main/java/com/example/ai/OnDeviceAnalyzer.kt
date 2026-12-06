@@ -169,7 +169,7 @@ class OnDeviceAnalyzer(
             ).also { facesTotal = it.second }.first
         } else 0
 
-        val remainingPending = (imported - analyzed).coerceAtLeast(0)
+        val remainingPending = repository.dao.getItemsNeedingLocalAnalysis().size
         IngestionSummary(imported, analyzed, remainingPending, facesTotal)
     }
 
@@ -216,7 +216,7 @@ class OnDeviceAnalyzer(
             ).also { facesTotal = it.second }.first
         } else 0
 
-        val remainingPending = (imported - analyzed).coerceAtLeast(0)
+        val remainingPending = repository.dao.getItemsNeedingLocalAnalysis().size
         IngestionSummary(imported, analyzed, remainingPending, facesTotal)
     }
 
@@ -226,6 +226,22 @@ class OnDeviceAnalyzer(
         isPaused: () -> Boolean = { false },
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Int = analyzePendingOnDeviceInternal(enableVisual, enableFaces, isPaused, onProgress).first
+
+    private suspend fun isCopyExcludedIncludingLegacy(copy: com.example.data.db.MediaCopyEntity): Boolean {
+        if (repository.dao.isAlbumExcluded(copy.volumeName, copy.bucketId)) return true
+        val legacyUnderscore = com.example.media.SafFolderScanner.deriveLegacyBucketId(copy.album)
+        if (repository.dao.isAlbumExcluded(copy.volumeName, legacyUnderscore)) return true
+        val legacySpace = "saf_${copy.album.trim().lowercase()}"
+        if (legacySpace != legacyUnderscore && repository.dao.isAlbumExcluded(copy.volumeName, legacySpace)) return true
+        return false
+    }
+
+    private suspend fun hasEligibleCopyForMedia(mediaId: Long): Boolean {
+        if (repository.dao.countEligibleCopiesForMedia(mediaId) <= 0) return false
+        return repository.dao.getCopiesForMedia(mediaId).any {
+            it.accessible && it.copyRemovalState == "active" && !isCopyExcludedIncludingLegacy(it)
+        }
+    }
 
     private suspend fun analyzePendingOnDeviceInternal(
         enableVisual: Boolean,
@@ -246,7 +262,7 @@ class OnDeviceAnalyzer(
                     .filter { it.accessible && it.copyRemovalState == "active" }
                 var eligibleCopy: MediaCopyEntity? = null
                 for (c in copies) {
-                    if (!repository.dao.isAlbumExcluded(c.volumeName, c.bucketId)) {
+                    if (!isCopyExcludedIncludingLegacy(c)) {
                         eligibleCopy = c
                         break
                     }
@@ -283,7 +299,7 @@ class OnDeviceAnalyzer(
                 .filter { it.accessible && it.copyRemovalState == "active" }
             var eligibleCopy: MediaCopyEntity? = null
             for (c in copies) {
-                if (!repository.dao.isAlbumExcluded(c.volumeName, c.bucketId)) {
+                if (!isCopyExcludedIncludingLegacy(c)) {
                     eligibleCopy = c
                     break
                 }
@@ -296,7 +312,7 @@ class OnDeviceAnalyzer(
             try {
                 if (bmp != null) {
                     val vec = engine.embedImage(bmp)
-                    if (vec != null && repository.dao.countEligibleCopiesForMedia(item.id) > 0) {
+                    if (vec != null && hasEligibleCopyForMedia(item.id)) {
                         repository.dao.upsertEmbedding(
                             MediaEmbeddingEntity(
                                 mediaId = item.id,
@@ -781,10 +797,6 @@ class OnDeviceAnalyzer(
                 return@withContext 0
             }
 
-            val computedBurstId = if (!isVideo && item.burstGroupId == null && computedPhash != null) {
-                findMatchingBurstGroup(computedPhash, item.capturedAtUtc, item.captureDateOnly)
-            } else item.burstGroupId
-
             val ocrCombined = discoveredOcrLines.joinToString(" | ").take(1200)
             detectOcrCategoryTags(ocrCombined).forEach { discoveredLabels.add(it) }
             val ocrDateFallback = if (item.capturedAtUtc == null && item.captureDateOnly == null) {
@@ -795,7 +807,7 @@ class OnDeviceAnalyzer(
                 embeddingEngine.embedTextDocument(item.placeName, ocrCombined)
             } else null
 
-            if (repository.dao.countEligibleCopiesForMedia(item.id) == 0) {
+            if (!hasEligibleCopyForMedia(item.id)) {
                 return@withContext 0
             }
 
@@ -804,6 +816,15 @@ class OnDeviceAnalyzer(
                 repository.database.withTransaction {
                     val existingItem = repository.dao.getMediaItemById(item.id) ?: return@withTransaction
                     if (existingItem.indexTier == "excluded") return@withTransaction
+
+                    val computedBurstId = if (!isVideo && existingItem.burstGroupId == null && computedPhash != null) {
+                        findMatchingBurstGroup(
+                            phash = computedPhash,
+                            captureUtc = existingItem.capturedAtUtc,
+                            captureDateOnly = existingItem.captureDateOnly,
+                            excludeMediaId = existingItem.id
+                        )
+                    } else existingItem.burstGroupId
 
                     val isAlreadyPcTier = existingItem.indexTier == "pc_hd" || existingItem.indexTier == "pc_partial"
                     val labelCsv = discoveredLabels.joinToString(", ")
@@ -1213,17 +1234,8 @@ class OnDeviceAnalyzer(
         return matchKnownPlaceFromAlbumName(albumName)
     }
 
-    private fun parseUtcIsoToEpochSec(iso: String?): Long? {
-        if (iso.isNullOrBlank()) return null
-        return try {
-            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }
-            (sdf.parse(iso.trim())?.time ?: return null) / 1000L
-        } catch (_: Exception) {
-            null
-        }
-    }
+    private fun parseUtcIsoToEpochSec(iso: String?): Long? =
+        com.example.data.BackupRestoreManager.parseUtcIsoToEpochMillis(iso)?.div(1000L)
 
     private fun epochSecToUtcIso(epochSec: Long): String {
         val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -1240,19 +1252,21 @@ class OnDeviceAnalyzer(
     private suspend fun findMatchingBurstGroup(
         phash: Long,
         captureUtc: String?,
-        captureDateOnly: String?
+        captureDateOnly: String?,
+        excludeMediaId: Long? = null
     ): String? {
         val targetEpoch = parseUtcIsoToEpochSec(captureUtc)
         val targetDate = captureDateOnly ?: captureUtc?.take(10)
-        val candidates = if (targetEpoch != null) {
-            repository.dao.getMediaItemsCapturedBetween(
+        val candidates = when {
+            targetEpoch != null -> repository.dao.getMediaItemsCapturedBetween(
                 minUtc = epochSecToUtcIso(targetEpoch - 15L),
                 maxUtc = epochSecToUtcIso(targetEpoch + 15L)
             )
-        } else {
-            repository.dao.getAllMediaItems()
+            !targetDate.isNullOrBlank() -> repository.dao.getMediaItemsWithPhashByDate(targetDate)
+            else -> emptyList()
         }
         val close = candidates.firstOrNull { cand ->
+            if (excludeMediaId != null && cand.id == excludeMediaId) return@firstOrNull false
             if (cand.photoPhash == null) return@firstOrNull false
             if (GalleryRepository.hammingDistance64(phash, cand.photoPhash) > 6) return@firstOrNull false
             val candEpoch = parseUtcIsoToEpochSec(cand.capturedAtUtc)
@@ -1736,31 +1750,43 @@ class OnDeviceAnalyzer(
             }
         }
 
+        private fun containsOcrPhrase(lowerText: String, phrase: String): Boolean {
+            if (phrase == "₹") return lowerText.contains("₹")
+            if (phrase == "mg") return Regex("(?<![a-z])mg(?![a-z0-9])").containsMatchIn(lowerText)
+            val escaped = Regex.escape(phrase)
+            val boundary = if (phrase.endsWith(".")) {
+                Regex("(?<![a-z0-9])$escaped")
+            } else {
+                Regex("(?<![a-z0-9])$escaped(?![a-z0-9])")
+            }
+            return boundary.containsMatchIn(lowerText)
+        }
+
         fun detectOcrCategoryTags(ocrText: String): Set<String> {
             if (ocrText.isBlank()) return emptySet()
             val lower = ocrText.lowercase()
             val tags = linkedSetOf<String>()
             if (listOf("total", "gst", "cgst", "sgst", "invoice", "receipt", "bill", "amount", "₹", "rs.", "inr", "subtotal")
-                    .any { lower.contains(it) }
+                    .any { containsOcrPhrase(lower, it) }
             ) {
                 tags.add("bill")
                 tags.add("receipt")
                 tags.add("document")
             }
             if (listOf("restaurant", "cafe", "bhojanalaya", "dhaba", "hotel", "menu", "dine", "table no", "kitchen", "sweets")
-                    .any { lower.contains(it) }
+                    .any { containsOcrPhrase(lower, it) }
             ) {
                 tags.add("restaurant")
                 tags.add("food")
             }
             if (listOf("pnr", "boarding", "ticket", "irctc", "flight", "seat", "train no")
-                    .any { lower.contains(it) }
+                    .any { containsOcrPhrase(lower, it) }
             ) {
                 tags.add("ticket")
                 tags.add("travel")
             }
             if (listOf("hospital", "clinic", "prescription", "rx", "pharmacy", "medicine", "mg")
-                    .any { lower.contains(it) }
+                    .any { containsOcrPhrase(lower, it) }
             ) {
                 tags.add("medical")
                 tags.add("document")
@@ -1786,6 +1812,13 @@ class OnDeviceAnalyzer(
 }
 
 private suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { cont ->
-    addOnSuccessListener { result -> cont.resume(result) }
-    addOnFailureListener { exc -> cont.resumeWithException(exc) }
+    addOnSuccessListener { result ->
+        if (cont.isActive) cont.resume(result)
+    }
+    addOnFailureListener { exc ->
+        if (cont.isActive) cont.resumeWithException(exc)
+    }
+    addOnCanceledListener {
+        if (cont.isActive) cont.cancel()
+    }
 }

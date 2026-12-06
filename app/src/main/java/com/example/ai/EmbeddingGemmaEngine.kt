@@ -65,6 +65,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
     private val downloadMutex = Mutex()
     private var activeEngine: EmbeddingEngine? = null
     private var activeBackendName: String = "Not loaded"
+    @Volatile
+    private var verifiedDigestCacheKey: Triple<Long, Long, String>? = null
 
     private val downloadHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -160,7 +162,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
      */
     suspend fun downloadModelOnce(
         downloadUrl: String = DEFAULT_OFFICIAL_GOOGLE_URL,
-        expectedSha256: String? = PINNED_MODEL_SHA256.takeIf { it.isNotBlank() }
+        expectedSha256: String? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         if (!downloadMutex.tryLock()) {
             return@withContext Result.failure(IllegalStateException("Model download already in progress."))
@@ -269,8 +271,13 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     }
 
                     computedSha256 = digest.digest().joinToString("") { "%02x".format(it) }
-                    val requiredPin = expectedSha256?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
-                    if (requiredPin != null && computedSha256 != requiredPin) {
+                    val effectiveExpectedSha = expectedSha256?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+                        ?: if (downloadUrl.trim() == DEFAULT_OFFICIAL_GOOGLE_URL && PINNED_MODEL_SHA256.isNotBlank()) {
+                            PINNED_MODEL_SHA256.lowercase()
+                        } else {
+                            null
+                        }
+                    if (effectiveExpectedSha != null && computedSha256 != effectiveExpectedSha) {
                         throw SecurityException("Model pack checksum mismatch — refusing unverified file.")
                     }
                     val linkedPin = serverLinkedSha256
@@ -314,6 +321,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     throw IllegalStateException("Could not save downloaded model file to storage.")
                 }
                 writeVerifiedSidecar(modelFile, computedSha256)
+                verifiedDigestCacheKey = Triple(modelFile.length(), modelFile.lastModified(), computedSha256.lowercase())
                 if (backupFile.exists()) backupFile.delete()
             }
 
@@ -423,15 +431,67 @@ class EmbeddingGemmaEngine(private val context: Context) {
     suspend fun removeModelPack() = withContext(Dispatchers.IO) {
         engineMutex.withLock {
             closeActiveEngineLocked()
+            verifiedDigestCacheKey = null
             if (modelFile.exists()) modelFile.delete()
             if (verifiedSidecarFile.exists()) verifiedSidecarFile.delete()
         }
         refreshStatus()
     }
 
+    /** Verifies on-disk SHA-256 against the verified sidecar before JNI load, caching unchanged file metadata. */
+    internal fun verifyInstalledModelDigestLocked(): Boolean {
+        if (!isModelReady()) {
+            verifiedDigestCacheKey = null
+            closeActiveEngineLocked()
+            return false
+        }
+        return try {
+            val sidecarObj = JSONObject(verifiedSidecarFile.readText(Charsets.UTF_8))
+            val expectedSha = sidecarObj.optString("sha256", "").trim().lowercase()
+            if (!isValidSha256Hex(expectedSha)) {
+                verifiedDigestCacheKey = null
+                closeActiveEngineLocked()
+                return false
+            }
+            val file = modelFile
+            val key = Triple(file.length(), file.lastModified(), expectedSha)
+            if (verifiedDigestCacheKey == key) return true
+
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().buffered().use { input ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                }
+            }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (actualSha != expectedSha) {
+                verifiedDigestCacheKey = null
+                closeActiveEngineLocked()
+                if (verifiedSidecarFile.exists()) verifiedSidecarFile.delete()
+                _status.value = _status.value.copy(
+                    isInstalled = false,
+                    installedSizeMb = 0,
+                    activeBackend = "Not loaded",
+                    statusMessage = "Model pack integrity check failed — tap to re-download"
+                )
+                false
+            } else {
+                verifiedDigestCacheKey = key
+                true
+            }
+        } catch (_: Exception) {
+            verifiedDigestCacheKey = null
+            closeActiveEngineLocked()
+            false
+        }
+    }
+
     /** Must be called while holding [engineMutex]. */
     private fun getOrInitEngineLocked(): EmbeddingEngine? {
-        if (!isModelReady()) return null
+        if (!verifyInstalledModelDigestLocked()) return null
         activeEngine?.let { return it }
 
         // Prefer GPU acceleration on 8GB+ devices, with automatic clean CPU fallback
@@ -502,15 +562,23 @@ class EmbeddingGemmaEngine(private val context: Context) {
         closeActiveEngineLocked()
     }
 
+    /** Warms up LiteRT-LM JNI runtime in background when model pack is verified & ready. */
+    suspend fun prewarmIfReady() = withContext(Dispatchers.IO) {
+        if (!isModelReady()) return@withContext
+        engineMutex.withLock {
+            getOrInitEngineLocked()
+        }
+    }
+
     /**
      * Embeds a user search query using EmbeddingGemma 2's asymmetric query task prefix.
-     * Protected by engineMutex + a 2.5s timeout so search NEVER stalls or races with closeEngine().
+     * Protected by engineMutex + an 8s timeout so cold JNI init rarely drops the first query.
      */
     suspend fun embedSearchQuery(rawQuery: String, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
         withContext(Dispatchers.IO) {
             val cleaned = rawQuery.trim()
             if (cleaned.isEmpty()) return@withContext null
-            withTimeoutOrNull(2_500L) {
+            withTimeoutOrNull(8_000L) {
                 engineMutex.withLock {
                     val engine = getOrInitEngineLocked() ?: return@withLock null
                     try {
@@ -636,8 +704,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
         /** Official Google AI Edge LiteRT-LM repository for EmbeddingGemma 2 740M. */
         const val DEFAULT_OFFICIAL_GOOGLE_URL =
             "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm"
-        /** Optional release-pinned SHA-256 digest; also cross-checked against HF X-Linked-Etag SHA-256 at download time. */
-        const val PINNED_MODEL_SHA256 = ""
+        /** Release-pinned SHA-256 digest of official embeddinggemma-2-740m.litertlm (rev 6bd134d). */
+        const val PINNED_MODEL_SHA256 = "e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c"
         const val FULL_DIMS = 768
         const val DEFAULT_MRL_DIMS = 256
 
@@ -658,7 +726,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
             "https://huggingface.co/litert-community/embeddinggemma-2-300m/resolve/",
             "https://huggingface.co/google/embeddinggemma-2/resolve/",
             "https://storage.googleapis.com/litert-models/embeddinggemma-2/",
-            "https://storage.googleapis.com/ai-edge/embeddinggemma-2",
+            "https://storage.googleapis.com/ai-edge/embeddinggemma-2/",
+            "https://storage.googleapis.com/ai-edge/embeddinggemma-2.",
             "https://dl.google.com/litert-models/embeddinggemma-2/"
         )
 
@@ -676,6 +745,31 @@ class EmbeddingGemmaEngine(private val context: Context) {
             "storage.googleapis.com"
         )
 
+        private fun hasUnsafeUrlCharactersOrAuthority(normalized: String): Boolean {
+            val lower = normalized.lowercase()
+            if (normalized.contains("..") ||
+                normalized.contains("@") ||
+                normalized.contains("\\") ||
+                lower.contains("%2e%2e") ||
+                lower.contains("%2e.") ||
+                lower.contains(".%2e") ||
+                lower.contains("%40") ||
+                lower.contains("%5c")
+            ) {
+                return true
+            }
+            val parsed = try {
+                URI(normalized)
+            } catch (_: Exception) {
+                return true
+            }
+            if (!parsed.scheme.equals("https", ignoreCase = true)) return true
+            if (parsed.rawUserInfo != null || parsed.userInfo != null) return true
+            val host = parsed.host?.lowercase().orEmpty()
+            if (host.isBlank() || (parsed.port != -1 && parsed.port != 443)) return true
+            return false
+        }
+
         /**
          * Verifies that the download URL points strictly to an official Google / Google AI Edge
          * LiteRT-LM HTTPS repository path (no third-party mirrors or arbitrary GCS buckets).
@@ -683,7 +777,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
         fun isOfficialGoogleModelUrl(url: String): Boolean {
             val normalized = url.trim()
             if (!normalized.startsWith("https://")) return false
-            if (normalized.contains("..") || normalized.contains("@") || normalized.contains("\\")) return false
+            if (hasUnsafeUrlCharactersOrAuthority(normalized)) return false
             return OFFICIAL_GOOGLE_URL_PREFIXES.any { prefix ->
                 normalized.startsWith(prefix, ignoreCase = false)
             }
@@ -692,14 +786,13 @@ class EmbeddingGemmaEngine(private val context: Context) {
         internal fun isAllowedModelRedirectUrl(url: String): Boolean {
             val normalized = url.trim()
             if (!normalized.startsWith("https://")) return false
-            if (normalized.contains("..") || normalized.contains("@") || normalized.contains("\\")) return false
+            if (hasUnsafeUrlCharactersOrAuthority(normalized)) return false
             val parsed = try {
                 URI(normalized)
             } catch (_: Exception) {
                 return false
             }
             val host = parsed.host?.lowercase().orEmpty()
-            if (host.isBlank() || parsed.port != -1 && parsed.port != 443) return false
             return host in ALLOWED_REDIRECT_EXACT_HOSTS
         }
 

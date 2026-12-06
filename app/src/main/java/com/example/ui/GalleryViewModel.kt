@@ -209,6 +209,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             preferencesRepository.ensureDeviceId()
             syncAutoSyncSchedule()
+            try {
+                embeddingEngine.prewarmIfReady()
+            } catch (_: Throwable) {
+            }
         }
         // Automatically refresh active search results whenever timeline finishes indexing new items
         viewModelScope.launch {
@@ -248,6 +252,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = false)
             if (activeIndexJob?.isActive == true) return@launch
             activeIndexJob = launch {
+                val currentJob = coroutineContext[Job]
                 try {
                     resumePendingAnalysisInternal()
                     if (!isLocalPaused() && prefs.connectedFolderUris.isNotEmpty()) {
@@ -257,7 +262,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         analyzer.backfillMissingEmbeddingsOnDevice(isPaused = ::isLocalPaused)
                     }
                 } finally {
-                    _ingestProgress.value = IngestProgressState()
+                    if (activeIndexJob === currentJob) {
+                        _ingestProgress.value = IngestProgressState()
+                    }
                 }
             }
         }
@@ -279,6 +286,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         lastAutoScanMs = nowMs
 
         activeIndexJob = viewModelScope.launch {
+            val currentJob = coroutineContext[Job]
             try {
                 // Always read real persisted DataStore preferences (never cold-start default emptySet!)
                 val prefs = preferencesRepository.preferences.first()
@@ -295,7 +303,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     analyzer.backfillMissingEmbeddingsOnDevice(isPaused = ::isLocalPaused)
                 }
             } finally {
-                _ingestProgress.value = IngestProgressState()
+                if (activeIndexJob === currentJob) {
+                    _ingestProgress.value = IngestProgressState()
+                }
             }
         }
     }
@@ -449,6 +459,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         activeIndexJob = viewModelScope.launch {
+            val currentJob = coroutineContext[Job]
             try {
                 LocalIndexWorker.enqueueImmediatePendingWork(getApplication(), isPaused = isLocalPaused())
                 _ingestProgress.value = IngestProgressState(
@@ -480,7 +491,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 emitSnackbar(msg)
                 LocalIndexWorker.scheduleOrCancel(getApplication(), prefs.operatingMode, isPaused = isLocalPaused())
             } finally {
-                _ingestProgress.value = IngestProgressState()
+                if (activeIndexJob === currentJob) {
+                    _ingestProgress.value = IngestProgressState()
+                }
             }
         }
     }
@@ -495,6 +508,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         com.example.media.SafFolderScanner.persistTreePermission(app, treeUri)
         activeIndexJob?.cancel()
         activeIndexJob = viewModelScope.launch {
+            val currentJob = coroutineContext[Job]
             try {
                 if (preferences.value.localIndexingPaused) {
                     preferencesRepository.setLocalIndexingPaused(false)
@@ -550,7 +564,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 emitSnackbar(msg)
                 LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = isLocalPaused())
             } finally {
-                _ingestProgress.value = IngestProgressState()
+                if (activeIndexJob === currentJob) {
+                    _ingestProgress.value = IngestProgressState()
+                }
             }
         }
     }
@@ -566,6 +582,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         if (activeIndexJob?.isActive == true) return
         activeIndexJob = viewModelScope.launch {
+            val currentJob = coroutineContext[Job]
             try {
                 if (preferences.value.localIndexingPaused) {
                     preferencesRepository.setLocalIndexingPaused(false)
@@ -577,7 +594,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 )
                 scanAndImportNewFolderEntries(silentIfEmpty = false)
             } finally {
-                _ingestProgress.value = IngestProgressState()
+                if (activeIndexJob === currentJob) {
+                    _ingestProgress.value = IngestProgressState()
+                }
             }
         }
     }
@@ -585,6 +604,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun analyzePendingOnDeviceNow() {
         if (activeIndexJob?.isActive == true) return
         activeIndexJob = viewModelScope.launch {
+            val currentJob = coroutineContext[Job]
             try {
                 if (preferences.value.localIndexingPaused) {
                     preferencesRepository.setLocalIndexingPaused(false)
@@ -602,7 +622,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
             } finally {
-                _ingestProgress.value = IngestProgressState()
+                if (activeIndexJob === currentJob) {
+                    _ingestProgress.value = IngestProgressState()
+                }
             }
         }
     }
@@ -845,8 +867,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun excludeAlbum(album: AlbumSummary, purgeDerivedData: Boolean = false) {
         viewModelScope.launch {
+            val deviceId = preferencesRepository.ensureDeviceId()
             repository.excludeAlbum(
-                deviceId = preferences.value.deviceId,
+                deviceId = deviceId,
                 volumeName = album.volumeName,
                 bucketId = album.bucketId,
                 albumName = album.albumName,
@@ -858,8 +881,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun reincludeAlbum(album: AlbumSummary) {
         viewModelScope.launch {
+            val deviceId = preferencesRepository.ensureDeviceId()
             repository.reincludeAlbum(
-                deviceId = preferences.value.deviceId,
+                deviceId = deviceId,
                 volumeName = album.volumeName,
                 bucketId = album.bucketId
             )
@@ -971,6 +995,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         )
         viewModelScope.launch {
             repository.savePairedPc(pc)
+            syncAutoSyncSchedule()
             _syncState.update { it.copy(postPairingConsentPc = pc) }
         }
         return true
@@ -1023,25 +1048,34 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun setPostPairingAutoSyncConsent(pc: PairedPcEntity, autoWhileCharging: Boolean) {
         viewModelScope.launch {
-            repository.savePairedPc(pc.copy(autoSyncWhileCharging = autoWhileCharging))
+            val latest = withContext(Dispatchers.IO) { repository.dao.getPairedPc(pc.pcId) }
+            if (latest == null) {
+                _syncState.update { it.copy(postPairingConsentPc = null) }
+                return@launch
+            }
+            repository.savePairedPc(latest.copy(autoSyncWhileCharging = autoWhileCharging))
             syncAutoSyncSchedule()
             _syncState.update { it.copy(postPairingConsentPc = null) }
             emitSnackbar(
-                if (autoWhileCharging) "Paired with ${pc.pcName} · Auto-sync while charging ON"
-                else "Paired with ${pc.pcName} · Manual sync only"
+                if (autoWhileCharging) "Paired with ${latest.pcName} · Auto-sync while charging ON"
+                else "Paired with ${latest.pcName} · Manual sync only"
             )
         }
     }
 
     fun updatePcAutoSync(pc: PairedPcEntity, enabled: Boolean) {
         viewModelScope.launch {
-            repository.savePairedPc(pc.copy(autoSyncWhileCharging = enabled))
+            val latest = withContext(Dispatchers.IO) { repository.dao.getPairedPc(pc.pcId) } ?: return@launch
+            repository.savePairedPc(latest.copy(autoSyncWhileCharging = enabled))
             syncAutoSyncSchedule()
         }
     }
 
     fun updatePcVideoMode(pc: PairedPcEntity, mode: String) {
-        viewModelScope.launch { repository.savePairedPc(pc.copy(videoUploadMode = mode)) }
+        viewModelScope.launch {
+            val latest = withContext(Dispatchers.IO) { repository.dao.getPairedPc(pc.pcId) } ?: return@launch
+            repository.savePairedPc(latest.copy(videoUploadMode = mode))
+        }
     }
 
     fun forgetPc(pcId: String) {
@@ -1076,9 +1110,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     proxyFailurePcId = null
                 )
             }
+            val deviceId = preferencesRepository.ensureDeviceId()
+            val latestPc = withContext(Dispatchers.IO) { repository.dao.getPairedPc(pc.pcId) } ?: pc
             val outcome = syncClient.syncWithPairedPc(
-                deviceId = preferences.value.deviceId,
-                pc = pc,
+                deviceId = deviceId,
+                pc = latestPc,
                 resolvedHostOverride = matchedHost,
                 allowOriginalForHashes = allowOriginalForHashes
             ) { progress ->
@@ -1116,7 +1152,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     // --- Backup & Restore ---
 
-    suspend fun exportBackupJson(): String = backupManager.exportBackupJson(preferences.value.deviceId)
+    suspend fun exportBackupJson(): String =
+        backupManager.exportBackupJson(preferencesRepository.ensureDeviceId())
 
     fun previewBackupRestore(rawJson: String) {
         viewModelScope.launch {
@@ -1163,6 +1200,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (activeIndexJob?.isActive == true || isLocalPaused()) return
         val prefs = preferences.value
         activeIndexJob = viewModelScope.launch {
+            val currentJob = coroutineContext[Job]
             try {
                 _ingestProgress.value = IngestProgressState(
                     isRunning = true,
@@ -1183,7 +1221,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     emitSnackbar("740M deep search ready for $totalUpgraded photos (PC HD preserved)")
                 }
             } finally {
-                _ingestProgress.value = IngestProgressState()
+                if (activeIndexJob === currentJob) {
+                    _ingestProgress.value = IngestProgressState()
+                }
             }
         }
     }

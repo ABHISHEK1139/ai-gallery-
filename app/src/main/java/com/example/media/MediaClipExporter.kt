@@ -19,6 +19,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 
 enum class VoiceAvailabilityState {
@@ -80,83 +81,103 @@ class MediaClipExporter(private val context: Context) {
     ): ClipExportResult = withContext(Dispatchers.Main) {
         val safeStart = startMs.coerceAtLeast(0L)
         val safeEnd = endMs.coerceIn(safeStart + 500L, safeStart + MAX_CLIP_DURATION_MS)
-        val outDir = File(context.cacheDir, "shared_clips").apply { mkdirs() }
-        // Clean older clip exports (> 24h or beyond last 4 files) to keep cache tidy
-        val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
-        outDir.listFiles()
-            ?.sortedByDescending { it.lastModified() }
-            ?.forEachIndexed { idx, file ->
-                if (idx >= 4 || file.lastModified() < cutoff) file.delete()
-            }
+        val outDir = withContext(Dispatchers.IO) {
+            File(context.cacheDir, "shared_clips").apply { mkdirs() }
+        }
         val outFile = File(outDir, "moment_${UUID.randomUUID()}.mp4")
+        activeExportPaths.add(outFile.absolutePath)
+        try {
+            // Clean older inactive clip exports on IO dispatcher (> 24h or beyond last 4 files)
+            withContext(Dispatchers.IO) {
+                val cutoff = System.currentTimeMillis() - 24L * 3600L * 1000L
+                outDir.listFiles()
+                    ?.filter { it.name.startsWith("moment_") && it.name.endsWith(".mp4") && it.absolutePath !in activeExportPaths }
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.forEachIndexed { idx, file ->
+                        if (idx >= 4 || file.lastModified() < cutoff) file.delete()
+                    }
+            }
 
-        val mediaItem = MediaItem.Builder()
-            .setUri(sourceUri)
-            .setClippingConfiguration(
-                MediaItem.ClippingConfiguration.Builder()
-                    .setStartPositionMs(safeStart)
-                    .setEndPositionMs(safeEnd)
-                    .build()
-            )
-            .build()
-        val editedItem = EditedMediaItem.Builder(mediaItem).build()
+            val mediaItem = MediaItem.Builder()
+                .setUri(sourceUri)
+                .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                        .setStartPositionMs(safeStart)
+                        .setEndPositionMs(safeEnd)
+                        .build()
+                )
+                .build()
+            val editedItem = EditedMediaItem.Builder(mediaItem).build()
 
-        suspendCancellableCoroutine { cont ->
-            val transformer = Transformer.Builder(context)
-                .addListener(object : Transformer.Listener {
-                    override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                        if (!cont.isActive) return
-                        try {
-                            val shareUri = FileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.fileprovider",
-                                outFile
-                            )
-                            cont.resume(
-                                ClipExportResult.Success(
-                                    exportedFile = outFile,
-                                    contentUri = shareUri,
-                                    durationMs = exportResult.durationMs.takeIf { it > 0 } ?: (safeEnd - safeStart)
+            suspendCancellableCoroutine { cont ->
+                val transformer = Transformer.Builder(context)
+                    .addListener(object : Transformer.Listener {
+                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                            if (!cont.isActive) {
+                                activeExportPaths.remove(outFile.absolutePath)
+                                return
+                            }
+                            try {
+                                val shareUri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    outFile
                                 )
-                            )
-                        } catch (e: Exception) {
+                                activeExportPaths.remove(outFile.absolutePath)
+                                cont.resume(
+                                    ClipExportResult.Success(
+                                        exportedFile = outFile,
+                                        contentUri = shareUri,
+                                        durationMs = exportResult.durationMs.takeIf { it > 0 } ?: (safeEnd - safeStart)
+                                    )
+                                )
+                            } catch (e: Exception) {
+                                activeExportPaths.remove(outFile.absolutePath)
+                                outFile.delete()
+                                cont.resume(
+                                    ClipExportResult.Failure(
+                                        e.localizedMessage ?: "Could not prepare exported clip for sharing."
+                                    )
+                                )
+                            }
+                        }
+
+                        override fun onError(
+                            composition: Composition,
+                            exportResult: ExportResult,
+                            exportException: ExportException
+                        ) {
+                            activeExportPaths.remove(outFile.absolutePath)
+                            if (!cont.isActive) return
                             outFile.delete()
                             cont.resume(
                                 ClipExportResult.Failure(
-                                    e.localizedMessage ?: "Could not prepare exported clip for sharing."
+                                    exportException.localizedMessage ?: "Could not trim this video clip."
                                 )
                             )
                         }
-                    }
+                    })
+                    .build()
 
-                    override fun onError(
-                        composition: Composition,
-                        exportResult: ExportResult,
-                        exportException: ExportException
-                    ) {
-                        if (!cont.isActive) return
-                        outFile.delete()
-                        cont.resume(
-                            ClipExportResult.Failure(
-                                exportException.localizedMessage ?: "Could not trim this video clip."
-                            )
-                        )
+                cont.invokeOnCancellation {
+                    activeExportPaths.remove(outFile.absolutePath)
+                    transformer.cancel()
+                    outFile.delete()
+                }
+                try {
+                    transformer.start(editedItem, outFile.absolutePath)
+                } catch (e: Exception) {
+                    activeExportPaths.remove(outFile.absolutePath)
+                    outFile.delete()
+                    if (cont.isActive) {
+                        cont.resume(ClipExportResult.Failure(e.localizedMessage ?: "Could not start clip export."))
                     }
-                })
-                .build()
-
-            cont.invokeOnCancellation {
-                transformer.cancel()
-                outFile.delete()
-            }
-            try {
-                transformer.start(editedItem, outFile.absolutePath)
-            } catch (e: Exception) {
-                outFile.delete()
-                if (cont.isActive) {
-                    cont.resume(ClipExportResult.Failure(e.localizedMessage ?: "Could not start clip export."))
                 }
             }
+        } catch (t: Throwable) {
+            activeExportPaths.remove(outFile.absolutePath)
+            outFile.delete()
+            throw t
         }
     }
 
@@ -170,5 +191,6 @@ class MediaClipExporter(private val context: Context) {
 
     companion object {
         private const val MAX_CLIP_DURATION_MS = 60_000L
+        private val activeExportPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
     }
 }

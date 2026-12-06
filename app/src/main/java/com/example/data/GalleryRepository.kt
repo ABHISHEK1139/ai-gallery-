@@ -8,13 +8,11 @@ import com.example.data.db.FaceEntity
 import com.example.data.db.FtsIndexManager
 import com.example.data.db.GalleryDao
 import com.example.data.db.GalleryDatabase
-import com.example.data.db.MediaCopyEntity
 import com.example.data.db.MediaItemEntity
 import com.example.data.db.MemoryNoteEntity
 import com.example.data.db.PairedPcEntity
 import com.example.data.db.PersonEditLogEntity
 import com.example.data.db.PersonEntity
-import com.example.data.db.PersonRefCropEntity
 import com.example.data.db.PersonRejectionEntity
 import com.example.data.db.PersonWithCount
 import com.example.data.db.ProcessingStatusEntity
@@ -24,6 +22,7 @@ import com.example.data.db.TimelineMediaItem
 import com.example.data.db.VideoSegmentEntity
 import com.example.domain.LibraryQualityCounts
 import com.example.domain.RelationshipRules
+import com.example.media.SafFolderScanner
 import com.example.search.QueryParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -242,7 +241,13 @@ class GalleryRepository(
                     excludedAt = now
                 )
             )
-            val mediaIds = dao.getMediaIdsInAlbum(volumeName, bucketId)
+            val legacyUnderscore = SafFolderScanner.deriveLegacyBucketId(albumName)
+            val legacySpace = "saf_${albumName.trim().lowercase(Locale.US)}"
+            val mediaIds = (
+                dao.getMediaIdsInAlbum(volumeName, bucketId) +
+                    dao.getMediaIdsInAlbum(volumeName, legacyUnderscore) +
+                    dao.getMediaIdsInAlbum(volumeName, legacySpace)
+                ).distinct()
             val db = database.openHelper.writableDatabase
             val affectedPersonIds = mutableSetOf<Long>()
 
@@ -306,8 +311,13 @@ class GalleryRepository(
     ) = withContext(Dispatchers.IO) {
         val now = nowUtcIso()
         database.withTransaction {
-            val albumNames = dao.getDistinctAlbumNamesForBucket(volumeName, bucketId)
-            val legacyBucketIds = albumNames.map { "saf_${it.trim().lowercase(Locale.US)}" }.distinct()
+            val albumNames = dao.getDistinctAlbumNamesForBucket(volumeName, bucketId).distinct()
+            val legacyBucketIds = albumNames.flatMap { name ->
+                listOf(
+                    SafFolderScanner.deriveLegacyBucketId(name),
+                    "saf_${name.trim().lowercase(Locale.US)}"
+                )
+            }.distinct()
             dao.removeExcludedAlbum(volumeName, bucketId)
             for (legacyId in legacyBucketIds) {
                 dao.removeExcludedAlbumByBucketOrLegacy(volumeName, bucketId, legacyId)
@@ -686,12 +696,45 @@ class GalleryRepository(
                     editSequence = nextEditSequenceSynced()
                 )
             )
-            face.personId?.let { replenishPersonCoverAndCrops(it, now) }
-            newPersonId?.let { replenishPersonCoverAndCrops(it, now) }
+            face.personId?.let { oldPersonId ->
+                replenishPersonCoverAndCrops(oldPersonId, now)
+                refreshPersonCentroidInTransaction(
+                    personId = oldPersonId,
+                    now = now,
+                    clearWhenNoEmbeddings = !face.embeddingJson.isNullOrBlank()
+                )
+            }
+            newPersonId?.let { targetPid ->
+                replenishPersonCoverAndCrops(targetPid, now)
+                refreshPersonCentroidInTransaction(
+                    personId = targetPid,
+                    now = now,
+                    clearWhenNoEmbeddings = false
+                )
+            }
             rebuildFtsInternal(face.mediaId)
             applied = true
         }
         if (applied) editUuid else ""
+    }
+
+    private suspend fun refreshPersonCentroidInTransaction(
+        personId: Long,
+        now: String,
+        clearWhenNoEmbeddings: Boolean
+    ) {
+        val faces = dao.getFacesForPerson(personId)
+        val updatedCentroid = computeCentroidFromFaces(faces)
+        val person = dao.getPersonById(personId) ?: return
+        if (updatedCentroid != null) {
+            if (person.mobileCentroidJson != updatedCentroid) {
+                dao.updatePerson(person.copy(mobileCentroidJson = updatedCentroid, updatedAt = now))
+            }
+        } else if (faces.isEmpty() || clearWhenNoEmbeddings) {
+            if (person.mobileCentroidJson != null) {
+                dao.updatePerson(person.copy(mobileCentroidJson = null, updatedAt = now))
+            }
+        }
     }
 
     suspend fun hidePerson(personId: Long, hide: Boolean = true): String = withContext(Dispatchers.IO) {
@@ -840,8 +883,22 @@ class GalleryRepository(
                                 )
                             }
                         }
-                        newPid?.let { replenishPersonCoverAndCrops(it, now) }
-                        oldPid?.let { replenishPersonCoverAndCrops(it, now) }
+                        newPid?.let {
+                            replenishPersonCoverAndCrops(it, now)
+                            refreshPersonCentroidInTransaction(
+                                personId = it,
+                                now = now,
+                                clearWhenNoEmbeddings = !face.embeddingJson.isNullOrBlank()
+                            )
+                        }
+                        oldPid?.let {
+                            replenishPersonCoverAndCrops(it, now)
+                            refreshPersonCentroidInTransaction(
+                                personId = it,
+                                now = now,
+                                clearWhenNoEmbeddings = false
+                            )
+                        }
                         rebuildFtsInternal(face.mediaId)
                         reverted = true
                     }
@@ -1090,7 +1147,16 @@ class GalleryRepository(
                 dao.upsertFaceCorrection(corr.copy(status = "needs_review", lastReconciledAt = now))
             }
         }
-        affectedPersonIds.forEach { replenishPersonCoverAndCrops(it, now) }
+        affectedPersonIds.forEach { pid ->
+            replenishPersonCoverAndCrops(pid, now)
+            computeCentroidFromFaces(dao.getFacesForPerson(pid))?.let { updatedCentroid ->
+                dao.getPersonById(pid)?.let { p ->
+                    if (p.mobileCentroidJson.isNullOrBlank()) {
+                        dao.updatePerson(p.copy(mobileCentroidJson = updatedCentroid, updatedAt = now))
+                    }
+                }
+            }
+        }
         rebuildFtsInternal(item.id)
     }
 

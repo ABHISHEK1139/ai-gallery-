@@ -16,6 +16,7 @@ import androidx.media3.transformer.Transformer
 import androidx.room.withTransaction
 import com.example.ai.EmbeddingGemmaEngine
 import com.example.data.GalleryRepository
+import com.example.media.SafFolderScanner
 import com.example.data.db.FaceCorrectionEntity
 import com.example.data.db.MediaCopyEntity
 import com.example.data.db.MediaEmbeddingEntity
@@ -56,6 +57,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -684,10 +686,12 @@ class PcSyncClient(
             } else {
                 val speech = statusesByStage["pc_speech"]
                 val emb = statusesByStage["pc_embedding"]
-                val speechDone = speech?.state == "done" || item.transcriptStatus in setOf("ready", "done", "silent")
+                val speechDone = speech?.state == "done" ||
+                    (speech == null && item.indexTier == "pc_hd" && item.transcriptStatus in setOf("ready", "done", "silent"))
                 val upgradedFromProxy = pc.videoUploadMode == "original" && speech?.inputKind == "proxy_720p"
                 val needsSpeech = speechAvailable && (!speechDone || upgradedFromProxy || (speech != null && speech.state != "done"))
-                val needsEmb = embedAvailable && item.transcriptStatus != "silent" &&
+                val speechCanProvideTranscript = speech?.state == "done" || speechAvailable
+                val needsEmb = embedAvailable && speechCanProvideTranscript && item.transcriptStatus != "silent" &&
                     emb?.state != "not_applicable" &&
                     (!hasCompatibleEmbedding || (emb != null && (emb.state != "done" || emb.producerVersion != expectedEmbedProducer)))
                 needsSpeech || needsEmb
@@ -705,9 +709,12 @@ class PcSyncClient(
         } else {
             val speech = statusesByStage["pc_speech"]
             val emb = statusesByStage["pc_embedding"]
-            val speechDone = speech?.state == "done" || item.transcriptStatus in setOf("ready", "done", "silent")
+            val speechDone = speech?.state == "done" ||
+                (speech == null && item.indexTier == "pc_hd" && item.transcriptStatus in setOf("ready", "done", "silent"))
             val upgradedFromProxy = pc.videoUploadMode == "original" && speech?.inputKind == "proxy_720p"
-            val needsTranscriptEmbed = embedAvailable && item.transcriptStatus != "silent" &&
+            val speechCanProvideTranscript = speech?.state == "done" || speechAvailable ||
+                (speech == null && item.indexTier == "pc_hd" && item.transcriptStatus in setOf("ready", "done"))
+            val needsTranscriptEmbed = embedAvailable && speechCanProvideTranscript && item.transcriptStatus != "silent" &&
                 emb?.state != "not_applicable" &&
                 (!hasCompatibleEmbedding || (emb != null && (emb.state != "done" || emb.producerVersion != expectedEmbedProducer)))
             (speechAvailable && (!speechDone || upgradedFromProxy || (speech != null && speech.state != "done"))) || needsTranscriptEmbed
@@ -738,7 +745,13 @@ class PcSyncClient(
             .map { it.volumeName to it.bucketId }
             .toSet()
         val allEligibleCopies = repository.dao.getAllActiveCopies()
-            .filter { (it.volumeName to it.bucketId) !in excludedKeys }
+            .filter { copy ->
+                val legacyUnderscore = SafFolderScanner.deriveLegacyBucketId(copy.album)
+                val legacySpace = "saf_${copy.album.trim().lowercase(Locale.US)}"
+                (copy.volumeName to copy.bucketId) !in excludedKeys &&
+                    (copy.volumeName to legacyUnderscore) !in excludedKeys &&
+                    (copy.volumeName to legacySpace) !in excludedKeys
+            }
         val scopedCopies = if (selectedAlbums == null) {
             allEligibleCopies
         } else {
@@ -816,7 +829,12 @@ class PcSyncClient(
      * Treats a missing/forgotten pairing row strictly as REVOKED (never falls back to stale state!).
      */
     internal suspend fun isCopyStillAuthorizedForPc(pcId: String, copy: MediaCopyEntity): Boolean {
-        if (repository.dao.isAlbumExcluded(copy.volumeName, copy.bucketId)) return false
+        val legacyUnderscore = SafFolderScanner.deriveLegacyBucketId(copy.album)
+        val legacySpace = "saf_${copy.album.trim().lowercase(Locale.US)}"
+        if (repository.dao.isAlbumExcluded(copy.volumeName, copy.bucketId) ||
+            repository.dao.isAlbumExcluded(copy.volumeName, legacyUnderscore) ||
+            repository.dao.isAlbumExcluded(copy.volumeName, legacySpace)
+        ) return false
         val latestPc = repository.dao.getPairedPc(pcId) ?: return false
         return when (val sel = parseSelectedAlbumsStrict(latestPc.selectedAlbumsJson)) {
             is AlbumSelectionSpec.AllEligible -> true
@@ -1045,6 +1063,16 @@ class PcSyncClient(
                 }
             }
 
+            // Validate live pairing & album selection strictly BEFORE probing PC with a new batchId
+            val freshPcBeforeHandshake = repository.dao.getPairedPc(pc.pcId)
+                ?: return SyncRunOutcome.Error("PC pairing was removed; sync stopped immediately.")
+            when (val preSel = parseSelectedAlbumsStrict(freshPcBeforeHandshake.selectedAlbumsJson)) {
+                is AlbumSelectionSpec.Malformed -> return SyncRunOutcome.Error(
+                    "Album sync selection is corrupted (${preSel.error}). Re-select albums in PC Sync settings."
+                )
+                else -> Unit
+            }
+
             var totalUpgradedAcrossBatches = 0
             var totalPartialAcrossBatches = 0
             var totalIncompleteAcrossBatches = 0
@@ -1082,6 +1110,21 @@ class PcSyncClient(
                         repository.dao.upsertSyncBatch(existingOpenBatch.copy(status = "acked"))
                     }
                     "queued", "processing", "ready" -> {
+                        // Enforce newly excluded/unselected album revocations BEFORE draining/committing an existing open batch
+                        val preDrainPc = repository.dao.getPairedPc(pc.pcId)
+                            ?: return SyncRunOutcome.Error("PC pairing was removed; sync stopped immediately.")
+                        val preDrainScope = try {
+                            buildAuthorizedScope(preDrainPc, availableModels)
+                        } catch (e: IllegalArgumentException) {
+                            return SyncRunOutcome.Error(e.localizedMessage ?: "Album sync selection is corrupted.")
+                        }
+                        if (openOffsets.isNotEmpty()) {
+                            val preDrainAuthLower = preDrainScope.authorizedFileHashes.map { it.lowercase() }.toSet()
+                            val preDrainRevoked = openOffsets.keys.filter { it.lowercase() !in preDrainAuthLower }
+                            if (preDrainRevoked.isNotEmpty()) {
+                                sendRevokeItems(client, baseUrl, pc.sessionToken, existingOpenBatch.batchId, preDrainRevoked)
+                            }
+                        }
                         // Drain this previously triggered batch completely BEFORE partitioning new uploads
                         val drainErr = pollCommitAndAckBatch(
                             client = client,
@@ -1274,30 +1317,41 @@ class PcSyncClient(
                         }
 
                         val existingServer = serverFileOffsets[item.fileHash.lowercase()]
+                        val allowOriginalForItem = allowOriginalForHashes.any { it.equals(item.fileHash, ignoreCase = true) }
+                        val wantOriginal = item.mediaType != "video" ||
+                            livePcBeforeFile.videoUploadMode == "original" ||
+                            allowOriginalForItem
+                        val localUploadForItem = if (existingServer != null && existingServer.inputKind.isNullOrBlank()) {
+                            repository.dao.getSyncUpload(deviceId, pc.pcId, workingBatchId, item.fileHash)
+                        } else {
+                            null
+                        }
                         if (existingServer != null && existingServer.complete) {
-                            val localUpload = repository.dao.getSyncUpload(deviceId, pc.pcId, workingBatchId, item.fileHash)
                             val recordedKind = existingServer.inputKind
                                 ?.takeIf { it == "original" || it == "proxy_720p" }
-                                ?: localUpload?.inputKind?.takeIf { it == "original" || it == "proxy_720p" }
+                                ?: localUploadForItem?.inputKind?.takeIf { it == "original" || it == "proxy_720p" }
                                 ?: if (item.mediaType == "video") "proxy_720p" else "original"
-                            inputKindByHash[item.fileHash] = recordedKind
-                            uploadedItemsInBatch.add(item to copy)
-                            deleteCachedProxyFile(workingBatchId, item.fileHash)
-                            onProgress(
-                                SyncProgressUpdate(
-                                    phaseLabel = "${batchPrefix}Already uploaded ${idx + 1} of $totalInBatch",
-                                    transferFraction = (idx + 1).toFloat() / totalInBatch.coerceAtLeast(1),
-                                    processingFraction = 0f,
-                                    completedItems = idx + 1,
-                                    totalItems = totalInBatch
+                            val serverSatisfiesDesiredQuality = recordedKind == "original" || !wantOriginal
+                            if (serverSatisfiesDesiredQuality) {
+                                inputKindByHash[item.fileHash] = recordedKind
+                                uploadedItemsInBatch.add(item to copy)
+                                deleteCachedProxyFile(workingBatchId, item.fileHash)
+                                onProgress(
+                                    SyncProgressUpdate(
+                                        phaseLabel = "${batchPrefix}Already uploaded ${idx + 1} of $totalInBatch",
+                                        transferFraction = (idx + 1).toFloat() / totalInBatch.coerceAtLeast(1),
+                                        processingFraction = 0f,
+                                        completedItems = idx + 1,
+                                        totalItems = totalInBatch
+                                    )
                                 )
-                            )
-                            continue
+                                continue
+                            }
                         }
 
                         val useProxy = item.mediaType == "video" &&
                             livePcBeforeFile.videoUploadMode == "proxy_720p" &&
-                            item.fileHash !in allowOriginalForHashes
+                            !allowOriginalForItem
 
                         onProgress(
                             SyncProgressUpdate(
@@ -1384,11 +1438,12 @@ class PcSyncClient(
 
                             // Validate cached server partial upload matches THIS payload's size, sha256, and inputKind;
                             // otherwise cleanly restart from byte 0 so regenerated proxies never hit HTTP 422!
+                            val recordedPartialKind = existingServer?.inputKind ?: localUploadForItem?.inputKind
                             val canResumeOffset = existingServer != null &&
                                 existingServer.bytesReceived in 1L until totalBytes &&
                                 (existingServer.totalBytes <= 0L || existingServer.totalBytes == totalBytes) &&
                                 (existingServer.expectedSha256.isNullOrBlank() || existingServer.expectedSha256.equals(payloadSha256, ignoreCase = true)) &&
-                                (existingServer.inputKind.isNullOrBlank() || existingServer.inputKind == actualInputKind)
+                                (recordedPartialKind.isNullOrBlank() || recordedPartialKind == actualInputKind)
                             val resumeOffset = if (canResumeOffset) existingServer!!.bytesReceived else 0L
 
                             val streamResult = streamFileInChunks(
@@ -1700,16 +1755,7 @@ class PcSyncClient(
 
         val offsets = mutableMapOf<String, ServerUploadStatus>()
         parseFileOffsetsInto(handshakeJson.optJSONObject("file_offsets"), offsets)
-        val availObj = handshakeJson.optJSONObject("available_models")
-        val availMap = if (availObj != null) {
-            val m = mutableMapOf<String, Boolean>()
-            val k = availObj.keys()
-            while (k.hasNext()) {
-                val key = k.next()
-                m[key] = availObj.optBoolean(key, false)
-            }
-            m
-        } else null
+        val availMap = parseAvailableModels(handshakeJson.opt("available_models"))
 
         return HandshakeOutcome.Ready(
             HandshakeInfo(
@@ -1721,6 +1767,42 @@ class PcSyncClient(
                 availableModels = availMap
             )
         )
+    }
+
+    internal fun parseAvailableModels(raw: Any?): Map<String, Boolean>? {
+        return when (raw) {
+            is JSONObject -> {
+                val m = mutableMapOf<String, Boolean>()
+                val k = raw.keys()
+                while (k.hasNext()) {
+                    val key = k.next()
+                    m[key] = raw.optBoolean(key, false)
+                }
+                m
+            }
+            is JSONArray -> {
+                val m = mutableMapOf(
+                    "embeddings" to false,
+                    "ocr" to false,
+                    "speech" to false
+                )
+                for (i in 0 until raw.length()) {
+                    val entry = raw.optString(i, "").trim().lowercase(Locale.US)
+                    if (entry.isBlank()) continue
+                    if ("embeddinggemma" in entry || "embedding" in entry) {
+                        m["embeddings"] = true
+                    }
+                    if ("paddleocr" in entry || "ocr" in entry) {
+                        m["ocr"] = true
+                    }
+                    if ("whisper" in entry || "speech" in entry) {
+                        m["speech"] = true
+                    }
+                }
+                m
+            }
+            else -> null
+        }
     }
 
     private suspend fun fetchServerBatchState(

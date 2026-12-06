@@ -1063,9 +1063,14 @@ fun SettingsScreen(
                                 }
 
                                 if (conflictState.showPcCompanionSection && pairedPcs.isNotEmpty()) {
-                                    pairedPcs.firstOrNull()?.let { pc ->
+                                    pairedPcs.forEach { pc ->
+                                        val modeTitle = if (pairedPcs.size > 1) {
+                                            "PC Video Transfer Mode (${pc.pcName})"
+                                        } else {
+                                            "PC Video Transfer Mode"
+                                        }
                                         Text(
-                                            text = "PC Video Transfer Mode",
+                                            text = modeTitle,
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -1157,6 +1162,10 @@ fun SettingsScreen(
                     Text("• Notes waiting for originals: ${restorePreview.notesWaitingForOriginals}")
                     Text("• Face corrections linked: ${restorePreview.correctionsLinkedCount}")
                     Text("• Face corrections waiting: ${restorePreview.correctionsWaitingForOriginals}")
+                    if (restorePreview.captionsLinkedCount > 0 || restorePreview.captionsWaitingForOriginals > 0) {
+                        Text("• Spoken captions linked: ${restorePreview.captionsLinkedCount}")
+                        Text("• Spoken captions waiting: ${restorePreview.captionsWaitingForOriginals}")
+                    }
                     Text(
                         text = "Newer local edits and cleared notes on this phone are always preserved.",
                         style = MaterialTheme.typography.bodySmall,
