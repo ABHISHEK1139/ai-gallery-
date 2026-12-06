@@ -8,6 +8,9 @@ import com.example.data.db.MediaItemEntity
 import com.example.data.db.PersonEntity
 import com.example.data.db.TimelineMediaItem
 import com.example.data.db.VideoSegmentEntity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class SearchEvidence(
     val heardQuote: String? = null,
@@ -16,7 +19,8 @@ data class SearchEvidence(
     val seenAtSec: Double? = null,
     val matchedPlace: String? = null,
     val matchedSolar: String? = null,
-    val matchedVisualOrNote: String? = null
+    val matchedVisualOrNote: String? = null,
+    val matchConfidencePct: Int? = null
 )
 
 data class SearchResultCard(
@@ -58,21 +62,21 @@ class HybridRanker(
         includeScreenshots: Boolean,
         droppedFilterKeys: Set<String> = emptySet(),
         queryVectorOverride: FloatArray? = null
-    ): SearchResponse {
+    ): SearchResponse = withContext(Dispatchers.IO) {
         val people = dao.getAllPeople()
         val places = dao.getDistinctPlaces()
         val parsed = queryParser.parse(rawQuery, people, places, droppedFilterKeys)
         val pendingCount = activeTimeline.count { it.item?.indexTier == "pending_pc_sync" }
 
         if (parsed.rawQuery.isBlank()) {
-            return SearchResponse(parsed, emptyList(), null, emptyList(), pendingCount)
+            return@withContext SearchResponse(parsed, emptyList(), null, emptyList(), pendingCount)
         }
 
         val activeByMediaId = activeTimeline
             .filter { it.item != null }
             .groupBy { it.item!!.id }
         if (activeByMediaId.isEmpty()) {
-            return SearchResponse(parsed, emptyList(), null, emptyList(), pendingCount)
+            return@withContext SearchResponse(parsed, emptyList(), null, emptyList(), pendingCount)
         }
 
         val peopleById = people.associateBy { it.id }
@@ -118,7 +122,11 @@ class HybridRanker(
         val vectorBestSegmentByMedia = mutableMapOf<Long, Long>()
 
         val queryVec = queryVectorOverride ?: if (embeddingEngine?.isModelReady() == true) {
-            embeddingEngine.embedSearchQuery(parsed.rawQuery)
+            try {
+                withTimeoutOrNull(2_500L) { embeddingEngine.embedSearchQuery(parsed.rawQuery) }
+            } catch (_: Throwable) {
+                null
+            }
         } else null
 
         if (queryVec != null && queryVec.isNotEmpty()) {
@@ -179,7 +187,7 @@ class HybridRanker(
             val monthMatches = parsed.monthFilter == null ||
                 dateRef.length >= 7 && dateRef.substring(5, 7).toIntOrNull() == parsed.monthFilter
 
-            // Compute direct text overlap fallback (includes OCR bills/signboards, mood tags, and Devanagari phrases)
+            // Compute direct text overlap fallback (includes OCR bills/signboards, mood tags, album, filename & Devanagari phrases)
             val combinedText = buildString {
                 append(item.visualLabels).append(' ')
                 append(item.moodTags).append(' ')
@@ -187,6 +195,8 @@ class HybridRanker(
                 append(item.caption.orEmpty()).append(' ')
                 append(representative.noteBody.orEmpty()).append(' ')
                 append(item.placeName.orEmpty()).append(' ')
+                append(representative.copy.album).append(' ')
+                append(representative.copy.displayName).append(' ')
                 segments.forEach { append(it.transcript.orEmpty()).append(' ') }
             }.lowercase()
             val directTermHits = parsed.semanticTerms.count { combinedText.contains(it.lowercase()) }
@@ -286,7 +296,8 @@ class HybridRanker(
                 seenAtSec = seenFaceInfo.second,
                 matchedPlace = item.placeName?.takeIf { it.isNotBlank() },
                 matchedSolar = item.solarPhase.takeIf { it != "unknown" },
-                matchedVisualOrNote = visualSnippet
+                matchedVisualOrNote = visualSnippet,
+                matchConfidencePct = if (vectorCosine >= minVectorCosine) (vectorCosine * 100).toInt() else null
             )
 
             val partialExplanation = if (isPartial) {
@@ -334,7 +345,7 @@ class HybridRanker(
             }
         } else emptyList()
 
-        return SearchResponse(
+        return@withContext SearchResponse(
             parsedQuery = parsed,
             results = collapsed,
             partialBanner = partialBanner,

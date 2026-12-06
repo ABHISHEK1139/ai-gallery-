@@ -27,6 +27,9 @@ class LocalIndexWorker(
     override suspend fun doWork(): Result {
         val prefsRepo = PreferencesRepository(applicationContext)
         val prefs = prefsRepo.preferences.first()
+        if (prefs.localIndexingPaused) {
+            return Result.success()
+        }
         val db = GalleryDatabase.create(applicationContext)
         val embeddingEngine = com.example.ai.EmbeddingGemmaEngine(applicationContext)
         return try {
@@ -49,9 +52,34 @@ class LocalIndexWorker(
 
     companion object {
         private const val UNIQUE_WORK_NAME = "ai_gallery_local_index_charging"
+        private const val IMMEDIATE_WORK_NAME = "ai_gallery_local_index_immediate"
 
-        fun scheduleOrCancel(context: Context, @Suppress("UNUSED_PARAMETER") mode: OperatingMode) {
+        fun enqueueImmediatePendingWork(context: Context, isPaused: Boolean = false) {
             val wm = WorkManager.getInstance(context)
+            if (isPaused) {
+                wm.cancelUniqueWork(IMMEDIATE_WORK_NAME)
+                return
+            }
+            val constraints = Constraints.Builder()
+                .setRequiresBatteryNotLow(true)
+                .build()
+            val req = OneTimeWorkRequestBuilder<LocalIndexWorker>()
+                .setConstraints(constraints)
+                .build()
+            wm.enqueueUniqueWork(IMMEDIATE_WORK_NAME, ExistingWorkPolicy.KEEP, req)
+        }
+
+        fun scheduleOrCancel(
+            context: Context,
+            @Suppress("UNUSED_PARAMETER") mode: OperatingMode,
+            isPaused: Boolean = false
+        ) {
+            val wm = WorkManager.getInstance(context)
+            if (isPaused) {
+                wm.cancelUniqueWork(UNIQUE_WORK_NAME)
+                wm.cancelUniqueWork(IMMEDIATE_WORK_NAME)
+                return
+            }
             val constraints = Constraints.Builder()
                 .setRequiresCharging(true)
                 .setRequiresBatteryNotLow(true)

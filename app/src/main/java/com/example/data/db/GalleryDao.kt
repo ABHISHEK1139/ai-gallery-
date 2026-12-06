@@ -18,7 +18,8 @@ data class PersonWithCount(
     @Embedded val person: PersonEntity,
     val photoCount: Int,
     val coverUri: String?,
-    val coverBboxJson: String?
+    val coverBboxJson: String?,
+    val coverCropPath: String? = null
 )
 
 data class AlbumSummary(
@@ -58,6 +59,36 @@ interface GalleryDao {
 
     @Query("SELECT * FROM media_items WHERE index_tier = 'pending_pc_sync'")
     suspend fun getPendingMediaItems(): List<MediaItemEntity>
+
+    /**
+     * Finds all eligible items that still need on-device visual/face/FTS analysis — including items
+     * marked pending OR any mobile_draft items interrupted before their visual stage finished.
+     */
+    @Query(
+        """
+        SELECT mi.* FROM media_items mi
+        WHERE mi.index_tier != 'excluded'
+          AND mi.index_tier != 'pc_hd'
+          AND EXISTS (
+              SELECT 1 FROM media_copies mc
+              WHERE mc.media_id = mi.id
+                AND mc.accessible = 1
+                AND mc.copy_removal_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM excluded_albums ea
+                    WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+                )
+          )
+          AND (
+              mi.index_tier = 'pending_pc_sync'
+              OR NOT EXISTS (
+                  SELECT 1 FROM processing_status ps
+                  WHERE ps.media_id = mi.id AND ps.stage = 'visual' AND ps.state = 'done'
+              )
+          )
+        """
+    )
+    suspend fun getItemsNeedingLocalAnalysis(): List<MediaItemEntity>
 
     @Query(
         """
@@ -235,6 +266,66 @@ interface GalleryDao {
         FROM media_copies mc
         LEFT JOIN media_items mi ON mc.media_id = mi.id
         LEFT JOIN memory_notes mn ON mi.file_hash = mn.file_hash
+        WHERE mc.accessible = 1
+          AND mc.copy_removal_state = 'active'
+          AND NOT EXISTS (
+              SELECT 1 FROM excluded_albums ea
+              WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+          )
+        ORDER BY COALESCE(mi.captured_at_utc, mi.capture_date_only, '') DESC, mc.modified_epoch DESC
+        """
+    )
+    suspend fun getActiveTimelineSnapshot(): List<TimelineMediaItem>
+
+    @Query(
+        """
+        SELECT
+            mc.mobile_uri AS copy_mobile_uri,
+            mc.media_id AS copy_media_id,
+            mc.source_kind AS copy_source_kind,
+            mc.mediastore_id AS copy_mediastore_id,
+            mc.volume_name AS copy_volume_name,
+            mc.bucket_id AS copy_bucket_id,
+            mc.size_bytes AS copy_size_bytes,
+            mc.modified_epoch AS copy_modified_epoch,
+            mc.generation_modified AS copy_generation_modified,
+            mc.album AS copy_album,
+            mc.display_name AS copy_display_name,
+            mc.accessible AS copy_accessible,
+            mc.copy_removal_state AS copy_copy_removal_state,
+            mc.removed_at_utc AS copy_removed_at_utc,
+            mi.id AS item_id,
+            mi.file_hash AS item_file_hash,
+            mi.photo_phash AS item_photo_phash,
+            mi.capture_time_raw AS item_capture_time_raw,
+            mi.capture_date_only AS item_capture_date_only,
+            mi.capture_time_source AS item_capture_time_source,
+            mi.media_type AS item_media_type,
+            mi.width AS item_width,
+            mi.height AS item_height,
+            mi.duration_sec AS item_duration_sec,
+            mi.captured_at_utc AS item_captured_at_utc,
+            mi.lat AS item_lat,
+            mi.lon AS item_lon,
+            mi.place_name AS item_place_name,
+            mi.place_admin AS item_place_admin,
+            mi.place_country AS item_place_country,
+            mi.solar_phase AS item_solar_phase,
+            mi.solar_elevation AS item_solar_elevation,
+            mi.solar_source AS item_solar_source,
+            mi.is_screenshot AS item_is_screenshot,
+            mi.burst_group_id AS item_burst_group_id,
+            mi.visual_labels AS item_visual_labels,
+            mi.ocr_text AS item_ocr_text,
+            mi.mood_tags AS item_mood_tags,
+            mi.caption AS item_caption,
+            mi.transcript_status AS item_transcript_status,
+            mi.index_tier AS item_index_tier,
+            mi.updated_at AS item_updated_at,
+            mn.body AS noteBody
+        FROM media_copies mc
+        LEFT JOIN media_items mi ON mc.media_id = mi.id
+        LEFT JOIN memory_notes mn ON mi.file_hash = mn.file_hash
         WHERE mc.copy_removal_state != 'active'
         ORDER BY mc.removed_at_utc DESC
         """
@@ -326,7 +417,10 @@ interface GalleryDao {
                       WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
                   )
                 LIMIT 1) AS coverUri,
-               (SELECT cf.bbox_norm_json FROM faces cf WHERE cf.id = p.cover_face_id LIMIT 1) AS coverBboxJson
+               (SELECT cf.bbox_norm_json FROM faces cf WHERE cf.id = p.cover_face_id LIMIT 1) AS coverBboxJson,
+               (SELECT prc.crop_path FROM person_ref_crops prc
+                WHERE prc.person_id = p.id
+                ORDER BY prc.id DESC LIMIT 1) AS coverCropPath
         FROM people p
         LEFT JOIN faces f ON f.person_id = p.id
             AND EXISTS (

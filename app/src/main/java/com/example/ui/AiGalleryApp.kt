@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -53,6 +55,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,7 +68,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
@@ -148,6 +155,26 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
         showAddMediaSheet = true
     }
 
+    // Automatically scan connected gallery folders (DCIM/Camera/Pictures) when returning to the app
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.autoRefreshConnectedFoldersIfNeeded()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(Unit) {
+        viewModel.autoRefreshConnectedFoldersIfNeeded()
+    }
+    LaunchedEffect(preferences.connectedFolderUris) {
+        if (preferences.connectedFolderUris.isNotEmpty() && !preferences.localIndexingPaused) {
+            viewModel.autoRefreshConnectedFoldersIfNeeded()
+        }
+    }
+
     // Global 10-second UNDO Snackbar collector
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { event ->
@@ -179,8 +206,12 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                     TopAppBar(
                         title = {
                             Text(
-                                text = if (timeline.isNotEmpty()) "AI Gallery (${timeline.size})" else "AI Gallery",
-                                style = MaterialTheme.typography.titleLarge
+                                text = "AI Gallery",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
                             )
                         },
                         actions = {
@@ -309,7 +340,9 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             },
                             onDismissFaceNudge = { pid -> viewModel.dismissPersonNudge(pid) },
                             onDismissTryCard = { viewModel.dismissTryAlbumCard() },
-                            onAnalyzePendingNow = { viewModel.analyzePendingOnDeviceNow() }
+                            onAnalyzePendingNow = { viewModel.analyzePendingOnDeviceNow() },
+                            onPauseLocalIndexing = { viewModel.pauseLocalIndexing() },
+                            onResumeLocalIndexing = { viewModel.resumeLocalIndexing() }
                         )
                     }
 
@@ -326,7 +359,8 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             onOpenResult = { id, ts ->
                                 val tArg = ts?.toString() ?: "-1"
                                 navController.navigate("viewer/$id?t=$tArg")
-                            }
+                            },
+                            onResumeIndexing = { viewModel.resumeLocalIndexing() }
                         )
                     }
 
@@ -451,11 +485,13 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             embeddingModelStatus = embeddingModelStatus,
                             pairedPcs = pairedPcs,
                             syncState = syncState,
+                            isLocalIndexingRunning = ingestProgress.isRunning,
                             restorePreview = restorePreview,
                             onBack = { navController.popBackStack() },
                             onSelectMode = { viewModel.setOperatingMode(it) },
                             onDismissModeTransitionNotice = { viewModel.dismissModeTransitionNotice() },
                             onToggleEasyView = { viewModel.toggleEasyView() },
+                            onTogglePauseLocalIndexing = { viewModel.toggleLocalIndexingPaused() },
                             onToggleVisual = { viewModel.setOnDeviceVisualEnabled(it) },
                             onToggleFaces = { viewModel.setOnDeviceFacesEnabled(it) },
                             onAnalyzePendingNow = { viewModel.analyzePendingOnDeviceNow() },
@@ -515,7 +551,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
-                // Option 1: Whole Gallery Folder (Camera, Pictures, WhatsApp, DCIM)
+                // Option 1: Auto-Sync Whole Gallery Folder (pre-navigates directly to DCIM on Android 8+)
                 Surface(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(18.dp),
@@ -523,7 +559,10 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                         .fillMaxWidth()
                         .clickable {
                             showAddMediaSheet = false
-                            folderPickerLauncher.launch(null)
+                            val dcimHint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Uri.parse("content://com.android.externalstorage.documents/document/primary%3ADCIM")
+                            } else null
+                            folderPickerLauncher.launch(dcimHint)
                         }
                         .testTag("add_gallery_folder_option")
                 ) {
@@ -534,19 +573,19 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                     ) {
                         Icon(
                             imageVector = Icons.Filled.CreateNewFolder,
-                            contentDescription = "Add Gallery Folder",
+                            contentDescription = "Auto-sync Gallery Folder",
                             tint = MaterialTheme.colorScheme.onPrimaryContainer,
                             modifier = Modifier.size(28.dp)
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Select Gallery Folder (Recommended)",
+                                text = "Auto-Sync Gallery Folder (Recommended)",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                             Text(
-                                text = "Import a whole folder like Camera, Pictures, WhatsApp, or DCIM in one tap (includes subfolders).",
+                                text = "Allow DCIM, Camera, Pictures, or WhatsApp once — new photos & videos appear here automatically.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
                             )

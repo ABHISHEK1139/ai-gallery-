@@ -30,10 +30,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Face
-import androidx.compose.material.icons.filled.NightsStay
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -88,6 +87,8 @@ fun PhotosScreen(
     onDismissFaceNudge: (personId: Long) -> Unit,
     onDismissTryCard: () -> Unit,
     onAnalyzePendingNow: () -> Unit,
+    onPauseLocalIndexing: () -> Unit = {},
+    onResumeLocalIndexing: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -133,7 +134,7 @@ fun PhotosScreen(
         horizontalArrangement = Arrangement.spacedBy(if (preferences.easyViewEnabled) 10.dp else 4.dp),
         verticalArrangement = Arrangement.spacedBy(if (preferences.easyViewEnabled) 10.dp else 4.dp)
     ) {
-        // 1. Live ingestion / indexing progress bar
+        // 1. Live ingestion / indexing progress bar with inline Pause button
         if (ingestProgress.isRunning) {
             item(span = { GridItemSpan(columns) }) {
                 Card(
@@ -141,26 +142,87 @@ fun PhotosScreen(
                     shape = RoundedCornerShape(16.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = ingestProgress.statusText.ifBlank { "Organizing photos..." },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (ingestProgress.total > 0) {
+                                    Text(
+                                        text = "${ingestProgress.done} of ${ingestProgress.total}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            TextButton(
+                                onClick = onPauseLocalIndexing,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.testTag("pause_local_indexing_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Pause,
+                                    contentDescription = "Pause local indexing",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Pause", maxLines = 1, softWrap = false)
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        if (ingestProgress.total > 0) {
+                            val progress = (ingestProgress.done.toFloat() / ingestProgress.total.toFloat())
+                                .coerceIn(0f, 1f)
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
+            }
+        } else if (preferences.localIndexingPaused && (pendingCount > 0 || preferences.connectedFolderUris.isNotEmpty())) {
+            // Calm non-flashing paused bar with 1-tap Resume
+            item(span = { GridItemSpan(columns) }) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
                         Text(
-                            text = ingestProgress.statusText.ifBlank { "Organizing photos..." },
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                            text = "Local indexing paused",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
                         )
-                        Spacer(Modifier.height(8.dp))
-                        val progress = if (ingestProgress.total > 0) {
-                            ingestProgress.done.toFloat() / ingestProgress.total.toFloat()
-                        } else 0f
-                        LinearProgressIndicator(
-                            progress = { progress },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "${ingestProgress.done} of ${ingestProgress.total} items",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
+                        FilledTonalButton(
+                            onClick = onResumeLocalIndexing,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            modifier = Modifier.testTag("resume_local_indexing_button")
+                        ) {
+                            Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Resume", maxLines = 1, softWrap = false)
+                        }
                     }
                 }
             }
@@ -171,13 +233,13 @@ fun PhotosScreen(
             item(span = { GridItemSpan(columns) }) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -189,19 +251,23 @@ fun PhotosScreen(
                             )
                             val subtitle = when {
                                 pickerGrantCount > 4500 -> "Near 5,000 item limit"
-                                pendingCount > 0 -> "$pendingCount organizing..."
+                                preferences.localIndexingPaused -> "Paused · Offline gallery"
+                                preferences.connectedFolderUris.isNotEmpty() ->
+                                    "Auto-syncing ${preferences.connectedFolderUris.size} folder(s) · Private"
                                 else -> "Private & offline"
                             }
                             Text(
                                 text = subtitle,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                         Spacer(Modifier.width(8.dp))
                         FilledTonalButton(
                             onClick = onAddPhotosClick,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                             modifier = Modifier.testTag("add_photos_scope_button")
                         ) {
                             Icon(
@@ -217,8 +283,8 @@ fun PhotosScreen(
             }
         }
 
-        // 3. Pending action chip for Phone-Only / Hybrid if items are waiting
-        if (pendingCount > 0 && preferences.operatingMode != OperatingMode.PC_ASSISTED && !ingestProgress.isRunning) {
+        // 3. Pending action chip (strictly hidden while importing or paused so layout NEVER jumps!)
+        if (pendingCount > 0 && preferences.operatingMode != OperatingMode.PC_ASSISTED && !ingestProgress.isRunning && !preferences.localIndexingPaused) {
             item(span = { GridItemSpan(columns) }) {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
@@ -227,12 +293,12 @@ fun PhotosScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "$pendingCount new items ready for offline analysis",
+                            text = "$pendingCount items waiting for offline search",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onTertiaryContainer,
                             modifier = Modifier.weight(1f)
@@ -241,7 +307,7 @@ fun PhotosScreen(
                             onClick = onAnalyzePendingNow,
                             modifier = Modifier.testTag("analyze_pending_now_button")
                         ) {
-                            Text("Analyze Now")
+                            Text("Analyze Now", maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -290,6 +356,7 @@ fun PhotosScreen(
                 TimelineThumbnailCard(
                     entry = entry,
                     easyView = preferences.easyViewEnabled,
+                    showPendingBadge = preferences.operatingMode == OperatingMode.PC_ASSISTED && !ingestProgress.isRunning,
                     imageLoader = videoImageLoader,
                     onClick = { entry.item?.id?.let(onOpenMedia) }
                 )
@@ -442,18 +509,22 @@ private fun LazyFaceNudgeCard(
             .fillMaxWidth()
             .testTag("lazy_face_nudge_card")
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                val cropFile = remember(candidate.coverCropPath) {
+                    candidate.coverCropPath?.let { java.io.File(it) }?.takeIf { it.exists() }
+                }
                 Box(
                     modifier = Modifier
-                        .size(48.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.primaryContainer),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (candidate.coverUri != null) {
+                    val avatarModel: Any? = cropFile ?: candidate.coverUri?.let { Uri.parse(it) }
+                    if (avatarModel != null) {
                         AsyncImage(
-                            model = Uri.parse(candidate.coverUri),
+                            model = avatarModel,
                             contentDescription = "Face preview",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
@@ -466,21 +537,23 @@ private fun LazyFaceNudgeCard(
                         )
                     }
                 }
-                Spacer(Modifier.width(12.dp))
+                Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Seen in ${candidate.photoCount} photos — Who is this?",
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "One tap lets you search by name or relationship.",
+                        text = "Name once to search by person.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
                     )
                 }
             }
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(6.dp))
             val quickChips = listOf(
                 "me" to "Me",
                 "sister" to "Sister",
@@ -549,6 +622,7 @@ private fun LazyFaceNudgeCard(
 private fun TimelineThumbnailCard(
     entry: TimelineMediaItem,
     easyView: Boolean,
+    showPendingBadge: Boolean,
     imageLoader: ImageLoader,
     onClick: () -> Unit
 ) {
@@ -609,33 +683,8 @@ private fun TimelineThumbnailCard(
                     }
                 }
 
-                // Solar phase badge (Night / Day)
-                val solar = item?.solarPhase
-                if (solar == "night" || solar == "twilight" || solar == "golden_hour") {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.82f),
-                        shape = CircleShape,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (solar == "night" || solar == "twilight") {
-                                Icons.Filled.NightsStay
-                            } else {
-                                Icons.Filled.WbSunny
-                            },
-                            contentDescription = if (solar == "night") "Night photo" else "Golden hour photo",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .padding(4.dp)
-                                .size(14.dp)
-                        )
-                    }
-                }
-
-                // Clear pending smart search badge in PC-Assisted mode
-                if (isPending) {
+                // Subtle pending badge only in PC-First mode when idle (solar day/night icons intentionally omitted for clean gallery photos)
+                if (isPending && showPendingBadge) {
                     Surface(
                         color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.92f),
                         shape = RoundedCornerShape(8.dp),
@@ -649,7 +698,7 @@ private fun TimelineThumbnailCard(
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Schedule,
-                                contentDescription = "Pending smart search",
+                                contentDescription = "Waiting for PC smart search",
                                 tint = MaterialTheme.colorScheme.onTertiaryContainer,
                                 modifier = Modifier.size(12.dp)
                             )

@@ -38,7 +38,10 @@ import com.example.sync.PcSyncClient
 import com.example.sync.PinCertificateProbe
 import com.example.sync.SyncProgressUpdate
 import com.example.sync.SyncRunOutcome
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,6 +53,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SnackbarEvent(
     val message: String,
@@ -186,11 +190,168 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     private var syncJob: Job? = null
     private var discoveryJob: Job? = null
+    private var activeIndexJob: Job? = null
+    private var searchJob: Job? = null
+    private var lastAutoScanMs: Long = 0L
 
     init {
         viewModelScope.launch {
             preferencesRepository.ensureDeviceId()
         }
+        // Automatically refresh active search results whenever timeline finishes indexing new items
+        viewModelScope.launch {
+            timeline.collect { items ->
+                if (items.isNotEmpty() && _searchState.value.query.isNotBlank()) {
+                    runSearch(debounceMs = 250L)
+                }
+            }
+        }
+    }
+
+    private fun isLocalPaused(): Boolean = preferences.value.localIndexingPaused
+
+    fun pauseLocalIndexing() {
+        activeIndexJob?.cancel()
+        activeIndexJob = null
+        _ingestProgress.value = IngestProgressState()
+        viewModelScope.launch {
+            preferencesRepository.setLocalIndexingPaused(true)
+            LocalIndexWorker.scheduleOrCancel(getApplication(), preferences.value.operatingMode, isPaused = true)
+            emitSnackbar("Local indexing paused — resume anytime")
+        }
+    }
+
+    fun resumeLocalIndexing() {
+        viewModelScope.launch {
+            preferencesRepository.setLocalIndexingPaused(false)
+            val prefs = preferences.value
+            val app = getApplication<Application>()
+            LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = false)
+            if (activeIndexJob?.isActive == true) return@launch
+            activeIndexJob = launch {
+                try {
+                    resumePendingAnalysisInternal()
+                    if (!isLocalPaused() && prefs.connectedFolderUris.isNotEmpty()) {
+                        scanAndImportNewFolderEntries(silentIfEmpty = true)
+                    }
+                    if (!isLocalPaused() && embeddingEngine.isModelReady()) {
+                        analyzer.backfillMissingEmbeddingsOnDevice(isPaused = ::isLocalPaused)
+                    }
+                } finally {
+                    _ingestProgress.value = IngestProgressState()
+                }
+            }
+        }
+    }
+
+    fun toggleLocalIndexingPaused() {
+        if (preferences.value.localIndexingPaused) resumeLocalIndexing() else pauseLocalIndexing()
+    }
+
+    /**
+     * Automatically resumes any half-analyzed items (e.g. if the user closed/locked their phone mid-analysis)
+     * AND silently checks connected gallery folders for newly captured photos & videos on app launch/resume.
+     * Shows zero UI or progress banners when everything is already up to date.
+     */
+    fun autoRefreshConnectedFoldersIfNeeded() {
+        val prefs = preferences.value
+        if (prefs.localIndexingPaused) return
+        if (activeIndexJob?.isActive == true) return
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastAutoScanMs < 10_000L) return
+        lastAutoScanMs = nowMs
+
+        activeIndexJob = viewModelScope.launch {
+            try {
+                // 1. Always resume any interrupted or half-analyzed items first!
+                resumePendingAnalysisInternal()
+                // 2. Then check connected gallery folders for newly added photos & videos
+                if (!isLocalPaused() && prefs.connectedFolderUris.isNotEmpty()) {
+                    scanAndImportNewFolderEntries(silentIfEmpty = true)
+                }
+                // 3. Backfill optional EmbeddingGemma vectors silently if pack is installed
+                if (!isLocalPaused() && embeddingEngine.isModelReady()) {
+                    analyzer.backfillMissingEmbeddingsOnDevice(isPaused = ::isLocalPaused)
+                }
+            } finally {
+                _ingestProgress.value = IngestProgressState()
+            }
+        }
+    }
+
+    private suspend fun resumePendingAnalysisInternal(): Int {
+        val prefs = preferences.value
+        val app = getApplication<Application>()
+        val pending = withContext(Dispatchers.IO) { repository.dao.getItemsNeedingLocalAnalysis() }
+        if (pending.isEmpty()) return 0
+
+        // Also schedule WorkManager immediate continuation so locking the phone again keeps finishing in background
+        LocalIndexWorker.enqueueImmediatePendingWork(app, isPaused = false)
+
+        _ingestProgress.value = IngestProgressState(
+            isRunning = true,
+            done = 0,
+            total = pending.size,
+            statusText = "Organizing ${pending.size} photos..."
+        )
+        val analyzed = analyzer.analyzePendingOnDevice(
+            enableVisual = prefs.onDeviceVisualEnabled,
+            enableFaces = prefs.onDeviceFacesEnabled,
+            isPaused = ::isLocalPaused
+        ) { done, total ->
+            _ingestProgress.update { it.copy(done = done, total = total) }
+        }
+        return analyzed
+    }
+
+    private suspend fun scanAndImportNewFolderEntries(silentIfEmpty: Boolean): Int {
+        val app = getApplication<Application>()
+        val prefs = preferences.value
+        val folders = prefs.connectedFolderUris
+        if (folders.isEmpty()) return 0
+
+        val discovered = mutableListOf<com.example.media.SafMediaEntry>()
+        for (uriStr in folders) {
+            if (isLocalPaused()) return 0
+            try {
+                val scan = com.example.media.SafFolderScanner.scanFolderTree(app, Uri.parse(uriStr))
+                discovered.addAll(scan.entries)
+            } catch (_: Exception) {
+            }
+        }
+
+        val newEntries = withContext(Dispatchers.IO) {
+            discovered.filter { entry ->
+                repository.dao.getMediaCopyByUri(entry.uri.toString()) == null
+            }
+        }
+
+        if (newEntries.isEmpty()) {
+            if (!silentIfEmpty) emitSnackbar("All connected folders are up to date")
+            return 0
+        }
+
+        LocalIndexWorker.enqueueImmediatePendingWork(app, isPaused = isLocalPaused())
+        _ingestProgress.value = IngestProgressState(
+            isRunning = true,
+            done = 0,
+            total = newEntries.size,
+            statusText = "Adding ${newEntries.size} new photos & videos..."
+        )
+        val summary = analyzer.ingestSafFolderEntries(
+            entries = newEntries,
+            operatingMode = prefs.operatingMode,
+            enableVisual = prefs.onDeviceVisualEnabled,
+            enableFaces = prefs.onDeviceFacesEnabled,
+            isPaused = ::isLocalPaused
+        ) { done, total ->
+            _ingestProgress.update { it.copy(done = done, total = total) }
+        }
+        if (summary.importedCount > 0) {
+            emitSnackbar("Added ${summary.importedCount} new photos & videos")
+        }
+        LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = isLocalPaused())
+        return summary.importedCount
     }
 
     // --- Media Import & On-Device Analysis ---
@@ -200,89 +361,116 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val prefs = preferences.value
         val currentPickerCount = pickerGrantCount.value
         if (currentPickerCount + uris.size > 4800) {
-            emitSnackbar("Approaching Android's 5,000 selected-item limit. Consider pairing a Home PC or organizing smaller albums.")
+            emitSnackbar("Approaching Android's 5,000 selected-item limit. Consider connecting a Gallery Folder instead.")
         }
-        viewModelScope.launch {
-            _ingestProgress.value = IngestProgressState(
-                isRunning = true,
-                done = 0,
-                total = uris.size,
-                statusText = if (prefs.operatingMode == OperatingMode.PC_ASSISTED) {
-                    "Adding to timeline..."
-                } else {
-                    "Analyzing photos on this phone..."
+        if (activeIndexJob?.isActive == true) {
+            emitSnackbar("Please wait for current import to finish or tap Pause first.")
+            return
+        }
+        activeIndexJob = viewModelScope.launch {
+            try {
+                LocalIndexWorker.enqueueImmediatePendingWork(getApplication(), isPaused = isLocalPaused())
+                _ingestProgress.value = IngestProgressState(
+                    isRunning = true,
+                    done = 0,
+                    total = uris.size,
+                    statusText = if (prefs.localIndexingPaused) {
+                        "Adding photos (AI paused)..."
+                    } else {
+                        "Organizing photos on this phone..."
+                    }
+                )
+                val summary = analyzer.ingestSelectedUris(
+                    uris = uris,
+                    albumName = albumName,
+                    operatingMode = prefs.operatingMode,
+                    enableVisual = prefs.onDeviceVisualEnabled,
+                    enableFaces = prefs.onDeviceFacesEnabled,
+                    isPaused = ::isLocalPaused
+                ) { done, total ->
+                    _ingestProgress.update { it.copy(done = done, total = total) }
                 }
-            )
-            val summary = analyzer.ingestSelectedUris(
-                uris = uris,
-                albumName = albumName,
-                operatingMode = prefs.operatingMode,
-                enableVisual = prefs.onDeviceVisualEnabled,
-                enableFaces = prefs.onDeviceFacesEnabled
-            ) { done, total ->
-                _ingestProgress.update { it.copy(done = done, total = total) }
+                val msg = when {
+                    summary.analyzedOnDeviceCount > 0 ->
+                        "Added ${summary.importedCount} items · Ready to search offline"
+                    else ->
+                        "Added ${summary.importedCount} items"
+                }
+                emitSnackbar(msg)
+                LocalIndexWorker.scheduleOrCancel(getApplication(), prefs.operatingMode, isPaused = isLocalPaused())
+            } finally {
+                _ingestProgress.value = IngestProgressState()
             }
-            _ingestProgress.value = IngestProgressState()
-            val msg = when {
-                summary.analyzedOnDeviceCount > 0 ->
-                    "Added ${summary.importedCount} items · ${summary.analyzedOnDeviceCount} ready to search offline"
-                else ->
-                    "Added ${summary.importedCount} items · Waiting for PC smart search"
-            }
-            emitSnackbar(msg)
-            LocalIndexWorker.scheduleOrCancel(getApplication(), prefs.operatingMode)
         }
     }
 
     /**
-     * Connects a whole gallery folder (e.g. Camera, Pictures, WhatsApp Images, or DCIM) via
+     * Connects a whole gallery folder (e.g. DCIM, Camera, Pictures, or WhatsApp Images) via
      * Android's zero-permission SAF folder picker, recursively importing all photos & videos
      * inside and preserving real subfolder album names.
      */
     fun importGalleryFolder(treeUri: Uri) {
         val app = getApplication<Application>()
-        val prefs = preferences.value
         com.example.media.SafFolderScanner.persistTreePermission(app, treeUri)
-        viewModelScope.launch {
-            preferencesRepository.addConnectedFolderUri(treeUri.toString())
-            val folderName = com.example.media.SafFolderScanner.resolveFolderLabel(app, treeUri)
-            _ingestProgress.value = IngestProgressState(
-                isRunning = true,
-                done = 0,
-                total = 0,
-                statusText = "Scanning \"$folderName\" folder..."
-            )
-            val scan = com.example.media.SafFolderScanner.scanFolderTree(app, treeUri)
-            if (scan.entries.isEmpty()) {
+        activeIndexJob?.cancel()
+        activeIndexJob = viewModelScope.launch {
+            try {
+                if (preferences.value.localIndexingPaused) {
+                    preferencesRepository.setLocalIndexingPaused(false)
+                }
+                val prefs = preferences.value
+                preferencesRepository.addConnectedFolderUri(treeUri.toString())
+                lastAutoScanMs = System.currentTimeMillis()
+                val folderName = com.example.media.SafFolderScanner.resolveFolderLabel(app, treeUri)
+                _ingestProgress.value = IngestProgressState(
+                    isRunning = true,
+                    done = 0,
+                    total = 0,
+                    statusText = "Scanning \"$folderName\"..."
+                )
+                val scan = com.example.media.SafFolderScanner.scanFolderTree(app, treeUri)
+                if (scan.entries.isEmpty()) {
+                    emitSnackbar("No photos or videos found in \"${scan.rootFolderName}\".")
+                    return@launch
+                }
+                val newEntries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    scan.entries.filter { entry ->
+                        repository.dao.getMediaCopyByUri(entry.uri.toString()) == null
+                    }
+                }
+                if (newEntries.isEmpty()) {
+                    emitSnackbar("\"${scan.rootFolderName}\" is already connected & up to date (${scan.entries.size} items)")
+                    return@launch
+                }
+                LocalIndexWorker.enqueueImmediatePendingWork(app, isPaused = isLocalPaused())
+                _ingestProgress.value = IngestProgressState(
+                    isRunning = true,
+                    done = 0,
+                    total = newEntries.size,
+                    statusText = "Organizing \"${scan.rootFolderName}\"..."
+                )
+                val summary = analyzer.ingestSafFolderEntries(
+                    entries = newEntries,
+                    operatingMode = prefs.operatingMode,
+                    enableVisual = prefs.onDeviceVisualEnabled,
+                    enableFaces = prefs.onDeviceFacesEnabled,
+                    isPaused = ::isLocalPaused
+                ) { done, total ->
+                    _ingestProgress.update { it.copy(done = done, total = total) }
+                }
+                val msg = when {
+                    isLocalPaused() ->
+                        "Paused after ${summary.importedCount} items — tap Resume anytime"
+                    summary.importedCount == 0 ->
+                        "\"${scan.rootFolderName}\" is already up to date"
+                    else ->
+                        "Added ${summary.importedCount} items from \"${scan.rootFolderName}\" · Auto-sync active"
+                }
+                emitSnackbar(msg)
+                LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = isLocalPaused())
+            } finally {
                 _ingestProgress.value = IngestProgressState()
-                emitSnackbar("No photos or videos found in \"${scan.rootFolderName}\".")
-                return@launch
             }
-            _ingestProgress.value = IngestProgressState(
-                isRunning = true,
-                done = 0,
-                total = scan.entries.size,
-                statusText = "Importing \"${scan.rootFolderName}\" (${scan.entries.size} files)..."
-            )
-            val summary = analyzer.ingestSafFolderEntries(
-                entries = scan.entries,
-                operatingMode = prefs.operatingMode,
-                enableVisual = prefs.onDeviceVisualEnabled,
-                enableFaces = prefs.onDeviceFacesEnabled
-            ) { done, total ->
-                _ingestProgress.update { it.copy(done = done, total = total) }
-            }
-            _ingestProgress.value = IngestProgressState()
-            val msg = when {
-                summary.importedCount == 0 ->
-                    "\"${scan.rootFolderName}\" is already up to date (${scan.entries.size} items)"
-                summary.analyzedOnDeviceCount > 0 ->
-                    "Added ${summary.importedCount} items from \"${scan.rootFolderName}\" · Ready to search"
-                else ->
-                    "Added ${summary.importedCount} items from \"${scan.rootFolderName}\""
-            }
-            emitSnackbar(msg)
-            LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode)
         }
     }
 
@@ -290,70 +478,46 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * Re-scans all previously connected gallery folders for newly captured photos & videos.
      */
     fun rescanConnectedFolders() {
-        val app = getApplication<Application>()
         val prefs = preferences.value
-        val folders = prefs.connectedFolderUris
-        if (folders.isEmpty()) {
+        if (prefs.connectedFolderUris.isEmpty()) {
             emitSnackbar("No gallery folders connected yet.")
             return
         }
-        viewModelScope.launch {
-            var totalNew = 0
-            val allEntries = mutableListOf<com.example.media.SafMediaEntry>()
-            _ingestProgress.value = IngestProgressState(
-                isRunning = true,
-                statusText = "Checking ${folders.size} connected folder(s) for new photos..."
-            )
-            for (uriStr in folders) {
-                try {
-                    val scan = com.example.media.SafFolderScanner.scanFolderTree(app, Uri.parse(uriStr))
-                    allEntries.addAll(scan.entries)
-                } catch (_: Exception) {
+        if (activeIndexJob?.isActive == true) return
+        activeIndexJob = viewModelScope.launch {
+            try {
+                if (preferences.value.localIndexingPaused) {
+                    preferencesRepository.setLocalIndexingPaused(false)
                 }
-            }
-            if (allEntries.isNotEmpty()) {
+                lastAutoScanMs = System.currentTimeMillis()
                 _ingestProgress.value = IngestProgressState(
                     isRunning = true,
-                    done = 0,
-                    total = allEntries.size,
-                    statusText = "Updating gallery folders..."
+                    statusText = "Checking ${prefs.connectedFolderUris.size} folder(s)..."
                 )
-                val summary = analyzer.ingestSafFolderEntries(
-                    entries = allEntries,
-                    operatingMode = prefs.operatingMode,
-                    enableVisual = prefs.onDeviceVisualEnabled,
-                    enableFaces = prefs.onDeviceFacesEnabled
-                ) { done, total ->
-                    _ingestProgress.update { it.copy(done = done, total = total) }
-                }
-                totalNew = summary.importedCount
+                scanAndImportNewFolderEntries(silentIfEmpty = false)
+            } finally {
+                _ingestProgress.value = IngestProgressState()
             }
-            _ingestProgress.value = IngestProgressState()
-            emitSnackbar(
-                if (totalNew > 0) "Added $totalNew new photos & videos from your folders"
-                else "All connected folders are up to date"
-            )
         }
     }
 
     fun analyzePendingOnDeviceNow() {
-        val prefs = preferences.value
-        viewModelScope.launch {
-            _ingestProgress.value = IngestProgressState(
-                isRunning = true,
-                statusText = "Analyzing pending photos offline..."
-            )
-            val count = analyzer.analyzePendingOnDevice(
-                enableVisual = prefs.onDeviceVisualEnabled,
-                enableFaces = prefs.onDeviceFacesEnabled
-            ) { done, total ->
-                _ingestProgress.update { it.copy(done = done, total = total) }
+        if (activeIndexJob?.isActive == true) return
+        activeIndexJob = viewModelScope.launch {
+            try {
+                if (preferences.value.localIndexingPaused) {
+                    preferencesRepository.setLocalIndexingPaused(false)
+                }
+                val count = resumePendingAnalysisInternal()
+                if (!isLocalPaused()) {
+                    emitSnackbar(
+                        if (count > 0) "Finished offline analysis for $count items."
+                        else "All eligible photos are already up to date."
+                    )
+                }
+            } finally {
+                _ingestProgress.value = IngestProgressState()
             }
-            _ingestProgress.value = IngestProgressState()
-            emitSnackbar(
-                if (count > 0) "Finished offline analysis for $count items."
-                else "All eligible photos are already up to date."
-            )
         }
     }
 
@@ -371,47 +535,67 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 droppedFilterKeys = emptySet()
             )
         }
-        runSearch()
+        runSearch(debounceMs = if (fromVoice) 0L else 140L)
     }
 
     fun applySuggestionReplacement(originalToken: String, replacement: String) {
         val current = _searchState.value.query
         val updated = current.replace(originalToken, replacement, ignoreCase = true)
         _searchState.update { it.copy(query = updated, droppedFilterKeys = emptySet()) }
-        runSearch()
+        runSearch(debounceMs = 0L)
     }
 
     fun dropFilter(filterKey: String) {
         _searchState.update { it.copy(droppedFilterKeys = it.droppedFilterKeys + filterKey) }
-        runSearch()
+        runSearch(debounceMs = 0L)
     }
 
     fun toggleIncludeScreenshots() {
         _searchState.update { it.copy(includeScreenshots = !it.includeScreenshots) }
-        runSearch()
+        runSearch(debounceMs = 0L)
     }
 
     fun clearSearch() {
+        searchJob?.cancel()
         _searchState.update {
-            it.copy(query = "", voiceTranscriptRaw = null, droppedFilterKeys = emptySet(), response = null)
+            it.copy(query = "", voiceTranscriptRaw = null, droppedFilterKeys = emptySet(), response = null, isSearching = false)
         }
     }
 
-    private fun runSearch() {
+    private fun runSearch(debounceMs: Long = 0L) {
         val state = _searchState.value
+        searchJob?.cancel()
         if (state.query.isBlank()) {
             _searchState.update { it.copy(response = null, isSearching = false) }
             return
         }
-        viewModelScope.launch {
+        searchJob = viewModelScope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            val snapshotState = _searchState.value
+            if (snapshotState.query.isBlank()) {
+                _searchState.update { it.copy(response = null, isSearching = false) }
+                return@launch
+            }
             _searchState.update { it.copy(isSearching = true) }
-            val result = ranker.search(
-                rawQuery = state.query,
-                activeTimeline = timeline.value,
-                includeScreenshots = state.includeScreenshots,
-                droppedFilterKeys = state.droppedFilterKeys
-            )
-            _searchState.update { it.copy(isSearching = false, response = result) }
+            try {
+                val activeList = timeline.value.ifEmpty {
+                    withContext(Dispatchers.IO) { repository.dao.getActiveTimelineSnapshot() }
+                }
+                val result = ranker.search(
+                    rawQuery = snapshotState.query,
+                    activeTimeline = activeList,
+                    includeScreenshots = snapshotState.includeScreenshots,
+                    droppedFilterKeys = snapshotState.droppedFilterKeys
+                )
+                // Only apply result if the query hasn't changed while searching
+                if (_searchState.value.query == snapshotState.query) {
+                    _searchState.update { it.copy(isSearching = false, response = result) }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _searchState.update { it.copy(isSearching = false) }
+            }
         }
     }
 
@@ -600,12 +784,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             preferencesRepository.setOperatingMode(mode)
-            LocalIndexWorker.scheduleOrCancel(getApplication(), mode)
+            LocalIndexWorker.scheduleOrCancel(getApplication(), mode, isPaused = isLocalPaused())
             if (previous != mode) {
                 _modeTransitionNotice.value = plan.bannerMessage
                 emitSnackbar("Switched to ${mode.title}")
             }
-            if (plan.shouldTriggerLocalPendingIndex) {
+            if (plan.shouldTriggerLocalPendingIndex && !isLocalPaused()) {
                 analyzePendingOnDeviceNow()
             }
         }
@@ -808,23 +992,30 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun backfillAndAnalyzeAfterPackReady() {
+        if (activeIndexJob?.isActive == true || isLocalPaused()) return
         val prefs = preferences.value
-        viewModelScope.launch {
-            _ingestProgress.value = IngestProgressState(
-                isRunning = true,
-                statusText = "Adding 740M deep search vectors (keeping PC HD untouched)..."
-            )
-            val pendingCount = analyzer.analyzePendingOnDevice(
-                enableVisual = prefs.onDeviceVisualEnabled,
-                enableFaces = prefs.onDeviceFacesEnabled
-            )
-            val backfilledCount = analyzer.backfillMissingEmbeddingsOnDevice { done, total ->
-                _ingestProgress.update { it.copy(done = done, total = total) }
-            }
-            _ingestProgress.value = IngestProgressState()
-            val totalUpgraded = pendingCount + backfilledCount
-            if (totalUpgraded > 0) {
-                emitSnackbar("740M deep search ready for $totalUpgraded photos (PC HD items preserved)")
+        activeIndexJob = viewModelScope.launch {
+            try {
+                _ingestProgress.value = IngestProgressState(
+                    isRunning = true,
+                    statusText = "Adding 740M deep search vectors..."
+                )
+                val pendingCount = analyzer.analyzePendingOnDevice(
+                    enableVisual = prefs.onDeviceVisualEnabled,
+                    enableFaces = prefs.onDeviceFacesEnabled,
+                    isPaused = ::isLocalPaused
+                )
+                val backfilledCount = analyzer.backfillMissingEmbeddingsOnDevice(
+                    isPaused = ::isLocalPaused
+                ) { done, total ->
+                    _ingestProgress.update { it.copy(done = done, total = total) }
+                }
+                val totalUpgraded = pendingCount + backfilledCount
+                if (totalUpgraded > 0) {
+                    emitSnackbar("740M deep search ready for $totalUpgraded photos (PC HD preserved)")
+                }
+            } finally {
+                _ingestProgress.value = IngestProgressState()
             }
         }
     }

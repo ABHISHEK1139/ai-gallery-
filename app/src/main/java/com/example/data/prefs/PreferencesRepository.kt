@@ -54,7 +54,8 @@ data class UserPreferences(
     val onDeviceFacesEnabled: Boolean = true,
     val onDeviceVoicePackPreferred: Boolean = true,
     val dismissedTryAlbumCard: Boolean = false,
-    val connectedFolderUris: Set<String> = emptySet()
+    val connectedFolderUris: Set<String> = emptySet(),
+    val localIndexingPaused: Boolean = false
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -70,6 +71,7 @@ class PreferencesRepository(private val context: Context) {
         val VOICE_PACK = booleanPreferencesKey("on_device_voice_preferred")
         val DISMISSED_TRY_CARD = booleanPreferencesKey("dismissed_try_album_card")
         val CONNECTED_FOLDER_URIS = stringSetPreferencesKey("connected_folder_uris")
+        val LOCAL_INDEXING_PAUSED = booleanPreferencesKey("local_indexing_paused")
     }
 
     val preferences: Flow<UserPreferences> = context.galleryDataStore.data.map { prefs ->
@@ -83,7 +85,8 @@ class PreferencesRepository(private val context: Context) {
             onDeviceFacesEnabled = prefs[Keys.FACES_PACK] ?: true,
             onDeviceVoicePackPreferred = prefs[Keys.VOICE_PACK] ?: true,
             dismissedTryAlbumCard = prefs[Keys.DISMISSED_TRY_CARD] ?: false,
-            connectedFolderUris = prefs[Keys.CONNECTED_FOLDER_URIS] ?: emptySet()
+            connectedFolderUris = prefs[Keys.CONNECTED_FOLDER_URIS] ?: emptySet(),
+            localIndexingPaused = prefs[Keys.LOCAL_INDEXING_PAUSED] ?: false
         )
     }
 
@@ -148,5 +151,9 @@ class PreferencesRepository(private val context: Context) {
             val current = prefs[Keys.CONNECTED_FOLDER_URIS] ?: emptySet()
             prefs[Keys.CONNECTED_FOLDER_URIS] = current - uriString
         }
+    }
+
+    suspend fun setLocalIndexingPaused(paused: Boolean) {
+        context.galleryDataStore.edit { it[Keys.LOCAL_INDEXING_PAUSED] = paused }
     }
 }

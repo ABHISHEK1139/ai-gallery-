@@ -262,9 +262,13 @@ private fun PersonAvatarTile(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            if (personWithCount.coverUri != null) {
+            val cropFile = remember(personWithCount.coverCropPath) {
+                personWithCount.coverCropPath?.let { java.io.File(it) }?.takeIf { it.exists() }
+            }
+            val avatarModel: Any? = cropFile ?: personWithCount.coverUri?.let { Uri.parse(it) }
+            if (avatarModel != null) {
                 AsyncImage(
-                    model = Uri.parse(personWithCount.coverUri),
+                    model = avatarModel,
                     contentDescription = p.displayName ?: "Unnamed person",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()

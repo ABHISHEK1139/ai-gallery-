@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PauseCircle
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -137,11 +138,13 @@ fun SettingsScreen(
     embeddingModelStatus: EmbeddingModelStatus,
     pairedPcs: List<PairedPcEntity>,
     syncState: SyncUiState,
+    isLocalIndexingRunning: Boolean = false,
     restorePreview: RestorePreview?,
     onBack: () -> Unit,
     onSelectMode: (OperatingMode) -> Unit,
     onDismissModeTransitionNotice: () -> Unit = {},
     onToggleEasyView: () -> Unit,
+    onTogglePauseLocalIndexing: () -> Unit = {},
     onToggleVisual: (Boolean) -> Unit,
     onToggleFaces: (Boolean) -> Unit,
     onAnalyzePendingNow: () -> Unit,
@@ -521,14 +524,14 @@ fun SettingsScreen(
                             }
                         }
 
-                        if (qualityCounts.pendingCount > 0) {
+                        if (qualityCounts.pendingCount > 0 && !isLocalIndexingRunning && !preferences.localIndexingPaused) {
                             FilledTonalButton(
                                 onClick = onAnalyzePendingNow,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Icon(Icons.Filled.PlayArrow, null, Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Analyze ${qualityCounts.pendingCount} Waiting Items")
+                                Text("Analyze ${qualityCounts.pendingCount} Waiting Items", maxLines = 1, softWrap = false)
                             }
                         }
 
@@ -782,6 +785,48 @@ fun SettingsScreen(
                                 checked = preferences.easyViewEnabled,
                                 onCheckedChange = { onToggleEasyView() },
                                 modifier = Modifier.testTag("settings_easy_view_switch")
+                            )
+                        }
+
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 18.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                        )
+
+                        // Pause Local Indexing toggle (saves battery & keeps phone smooth while in active use)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onTogglePauseLocalIndexing() }
+                                .padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            SettingsIconBadge(
+                                icon = Icons.Filled.PauseCircle,
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                iconTint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Pause Local Indexing",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (preferences.localIndexingPaused) {
+                                        "Paused — turn off to resume organizing photos"
+                                    } else {
+                                        "Pause phone AI work while using your phone"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = preferences.localIndexingPaused,
+                                onCheckedChange = { onTogglePauseLocalIndexing() },
+                                modifier = Modifier.testTag("settings_pause_local_indexing_switch")
                             )
                         }
 

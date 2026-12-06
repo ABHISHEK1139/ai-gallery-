@@ -46,6 +46,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -85,6 +86,7 @@ fun SearchScreen(
     onClearQuery: () -> Unit,
     onRefreshVoiceCapability: () -> Unit,
     onOpenResult: (mediaId: Long, timestampSec: Double?) -> Unit,
+    onResumeIndexing: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -124,22 +126,30 @@ fun SearchScreen(
 
     var expandedBurstMediaId by remember { mutableStateOf<Long?>(null) }
 
+    val voiceEnabled = searchState.voiceCapability.state != VoiceAvailabilityState.UNAVAILABLE
+    val showBottomVoiceCta = searchState.query.isBlank()
+
     Box(modifier = modifier.fillMaxSize()) {
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
-            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 92.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(
+                start = 12.dp,
+                end = 12.dp,
+                top = 8.dp,
+                bottom = if (showBottomVoiceCta) 84.dp else 16.dp
+            ),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("search_results_grid")
         ) {
-            // 1. Search Input Bar (Always editable — never silently overwritten)
+            // 1. Search Input Bar (Always editable — inline mic + clear so results are 100% unobstructed)
             item(span = { GridItemSpan(2) }) {
                 OutlinedTextField(
                     value = searchState.query,
                     onValueChange = { onQueryChange(it, false) },
-                    placeholder = { Text("Ask: \"didi on a boat\" or \"raat mein Ayodhya\"...") },
+                    placeholder = { Text("Ask: \"didi on a boat\" or \"night\"...") },
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Filled.Search,
@@ -147,15 +157,29 @@ fun SearchScreen(
                         )
                     },
                     trailingIcon = {
-                        if (searchState.query.isNotEmpty()) {
-                            IconButton(
-                                onClick = onClearQuery,
-                                modifier = Modifier.testTag("clear_search_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = stringResource(R.string.cd_clear_query)
-                                )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (searchState.query.isNotEmpty()) {
+                                IconButton(
+                                    onClick = onClearQuery,
+                                    modifier = Modifier.testTag("clear_search_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = stringResource(R.string.cd_clear_query)
+                                    )
+                                }
+                            }
+                            if (voiceEnabled && !showBottomVoiceCta) {
+                                IconButton(
+                                    onClick = launchVoiceSearch,
+                                    modifier = Modifier.testTag("inline_voice_search_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Mic,
+                                        contentDescription = stringResource(R.string.cd_voice_search),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
                             }
                         }
                     },
@@ -165,6 +189,12 @@ fun SearchScreen(
                         .fillMaxWidth()
                         .testTag("search_query_input")
                 )
+            }
+
+            if (searchState.isSearching) {
+                item(span = { GridItemSpan(2) }) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
             }
 
             // 2. Starter Chips when query is empty
@@ -316,6 +346,12 @@ fun SearchScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (resp.pendingIndexCount > 0) {
+                                    Spacer(Modifier.height(10.dp))
+                                    Button(onClick = onResumeIndexing) {
+                                        Text("Resume Organizing (${resp.pendingIndexCount} left)")
+                                    }
+                                }
                                 if (resp.weakRemovalSuggestions.isNotEmpty()) {
                                     Spacer(Modifier.height(10.dp))
                                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -365,28 +401,29 @@ fun SearchScreen(
             }
         }
 
-        // Thumb-zone 56dp labeled Voice Search button (accessible for seniors & one-hand use)
-        val voiceEnabled = searchState.voiceCapability.state != VoiceAvailabilityState.UNAVAILABLE
-        Button(
-            onClick = launchVoiceSearch,
-            enabled = voiceEnabled,
-            shape = RoundedCornerShape(28.dp),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 14.dp, start = 20.dp, end = 20.dp)
-                .fillMaxWidth()
-                .height(56.dp)
-                .testTag("voice_search_button")
-        ) {
-            Icon(
-                imageVector = if (voiceEnabled) Icons.Filled.Mic else Icons.Filled.MicOff,
-                contentDescription = stringResource(R.string.cd_voice_search)
-            )
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = if (voiceEnabled) "Tap to Speak Search" else "Voice Unavailable — Type Above",
-                style = MaterialTheme.typography.titleSmall
-            )
+        // Thumb-zone 56dp labeled Voice Search button shown on empty search home (never blocks results!)
+        if (showBottomVoiceCta) {
+            Button(
+                onClick = launchVoiceSearch,
+                enabled = voiceEnabled,
+                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 14.dp, start = 20.dp, end = 20.dp)
+                    .fillMaxWidth()
+                    .height(54.dp)
+                    .testTag("voice_search_button")
+            ) {
+                Icon(
+                    imageVector = if (voiceEnabled) Icons.Filled.Mic else Icons.Filled.MicOff,
+                    contentDescription = stringResource(R.string.cd_voice_search)
+                )
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = if (voiceEnabled) "Tap to Speak Search" else "Voice Unavailable — Type Above",
+                    style = MaterialTheme.typography.titleSmall
+                )
+            }
         }
     }
 }
@@ -401,10 +438,19 @@ private fun SearchResultItemCard(
 ) {
     val item = card.timelineItem.item
     val isVideo = item?.mediaType == "video"
+    val confidencePct = card.evidence.matchConfidencePct
+    // Keep footer super clean: skip verbose "Smart match (76%)" because the compact % pill sits cleanly on the photo!
+    val descriptiveSnippet = card.evidence.matchedVisualOrNote
+        ?.takeUnless { it.startsWith("Smart match", ignoreCase = true) }
+    val hasFooterContent = !card.evidence.heardQuote.isNullOrBlank() ||
+        card.evidence.seenPeopleLabels.isNotEmpty() ||
+        !card.evidence.matchedPlace.isNullOrBlank() ||
+        !descriptiveSnippet.isNullOrBlank() ||
+        (burstExpanded && card.burstSiblings.isNotEmpty())
 
     Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onOpen)
@@ -414,8 +460,8 @@ private fun SearchResultItemCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(1.1f)
-                    .background(MaterialTheme.colorScheme.surface)
+                    .aspectRatio(1f)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 AsyncImage(
                     model = ImageRequest.Builder(LocalContext.current)
@@ -427,9 +473,29 @@ private fun SearchResultItemCard(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+
+                // Compact translucent match confidence pill overlaid on corner (takes zero extra height!)
+                if (confidencePct != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.58f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                    ) {
+                        Text(
+                            text = "$confidencePct%",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+
                 if (isVideo) {
                     Surface(
-                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.72f),
+                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.70f),
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -437,13 +503,13 @@ private fun SearchResultItemCard(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.PlayArrow,
                                 contentDescription = "Jump to video moment",
                                 tint = MaterialTheme.colorScheme.inverseOnSurface,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(13.dp)
                             )
                             Text(
                                 text = formatDurationSec(card.bestTimestampSec ?: item?.durationSec ?: 0.0),
@@ -455,88 +521,82 @@ private fun SearchResultItemCard(
                 }
                 if (card.burstCount > 1) {
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
+                        shape = RoundedCornerShape(8.dp),
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(6.dp)
                             .clickable(onClick = onToggleBurst)
                     ) {
                         Text(
-                            text = "${card.burstCount} similar",
+                            text = "+${card.burstCount - 1}",
                             style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
                 }
             }
 
-            Column(
-                modifier = Modifier.padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                // Separate HEARD evidence line (never attributes speaker without independent proof!)
-                if (!card.evidence.heardQuote.isNullOrBlank()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Filled.RecordVoiceOver,
-                            contentDescription = "Heard in video",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        val timeText = card.evidence.heardAtSec?.let { " · ${formatDurationSec(it)}" }.orEmpty()
+            if (hasFooterContent) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    // Separate HEARD evidence line (never attributes speaker without independent proof!)
+                    if (!card.evidence.heardQuote.isNullOrBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.RecordVoiceOver,
+                                contentDescription = "Heard in video",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            val timeText = card.evidence.heardAtSec?.let { " · ${formatDurationSec(it)}" }.orEmpty()
+                            Text(
+                                text = "\"${card.evidence.heardQuote}\"$timeText",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    // Compact single-line people + place summary
+                    val peopleAndPlace = buildList {
+                        if (card.evidence.seenPeopleLabels.isNotEmpty()) {
+                            add(card.evidence.seenPeopleLabels.joinToString(", "))
+                        }
+                        card.evidence.matchedPlace?.let { add(it) }
+                    }.joinToString(" · ")
+                    if (peopleAndPlace.isNotBlank()) {
                         Text(
-                            text = "Heard \"${card.evidence.heardQuote}\"$timeText",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 2,
+                            text = peopleAndPlace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                }
-                // Separate SEEN people evidence line
-                if (card.evidence.seenPeopleLabels.isNotEmpty()) {
-                    val seenAt = card.evidence.seenAtSec?.let { " at ${formatDurationSec(it)}" }.orEmpty()
-                    Text(
-                        text = "${card.evidence.seenPeopleLabels.joinToString(", ")} seen$seenAt",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                // Place + Solar evidence
-                val metaParts = buildList {
-                    card.evidence.matchedPlace?.let { add(it) }
-                    card.evidence.matchedSolar?.let { add(it.replace('_', ' ').replaceFirstChar { c -> c.uppercase() }) }
-                }
-                if (metaParts.isNotEmpty()) {
-                    Text(
-                        text = metaParts.joinToString(" · "),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                // Visual / Memory note evidence
-                card.evidence.matchedVisualOrNote?.let { snippet ->
-                    Text(
-                        text = snippet,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                if (burstExpanded && card.burstSiblings.isNotEmpty()) {
-                    Text(
-                        text = "+ ${card.burstSiblings.size} burst shots in same moment",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.tertiary
-                    )
+                    // Meaningful visual/OCR/note snippet
+                    if (!descriptiveSnippet.isNullOrBlank()) {
+                        Text(
+                            text = descriptiveSnippet,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (burstExpanded && card.burstSiblings.isNotEmpty()) {
+                        Text(
+                            text = "+${card.burstSiblings.size} similar shots",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                    }
                 }
             }
         }

@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
@@ -52,6 +53,7 @@ data class EmbeddingModelStatus(
 class EmbeddingGemmaEngine(private val context: Context) {
 
     private val engineMutex = Mutex()
+    private val inferenceMutex = Mutex()
     private var activeEngine: EmbeddingEngine? = null
     private var activeBackendName: String = "Not loaded"
 
@@ -246,19 +248,24 @@ class EmbeddingGemmaEngine(private val context: Context) {
 
     /**
      * Embeds a user search query using EmbeddingGemma 2's asymmetric query task prefix.
+     * Protected by inferenceMutex + a 2.5s timeout so search NEVER stalls even if background indexing is active.
      */
     suspend fun embedSearchQuery(rawQuery: String, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
         withContext(Dispatchers.IO) {
             val cleaned = rawQuery.trim()
             if (cleaned.isEmpty()) return@withContext null
-            val engine = getOrInitEngine() ?: return@withContext null
-            try {
-                val prefixed = formatSearchQueryPrompt(cleaned)
-                val raw = engine.computeEmbedding(listOf(InputData.Text(prefixed))).embedding
-                truncateAndNormalize(raw, mrlDims)
-            } catch (e: Throwable) {
-                Log.w(TAG, "Query embedding failed", e)
-                null
+            withTimeoutOrNull(2_500L) {
+                val engine = getOrInitEngine() ?: return@withTimeoutOrNull null
+                inferenceMutex.withLock {
+                    try {
+                        val prefixed = formatSearchQueryPrompt(cleaned)
+                        val raw = engine.computeEmbedding(listOf(InputData.Text(prefixed))).embedding
+                        truncateAndNormalize(raw, mrlDims)
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "Query embedding failed", e)
+                        null
+                    }
+                }
             }
         }
 
@@ -274,13 +281,15 @@ class EmbeddingGemmaEngine(private val context: Context) {
         val cleaned = content.trim()
         if (cleaned.isEmpty()) return@withContext null
         val engine = getOrInitEngine() ?: return@withContext null
-        try {
-            val formatted = formatDocumentPrompt(title, cleaned)
-            val raw = engine.computeEmbedding(listOf(InputData.Text(formatted))).embedding
-            truncateAndNormalize(raw, mrlDims)
-        } catch (e: Throwable) {
-            Log.w(TAG, "Text document embedding failed", e)
-            null
+        inferenceMutex.withLock {
+            try {
+                val formatted = formatDocumentPrompt(title, cleaned)
+                val raw = engine.computeEmbedding(listOf(InputData.Text(formatted))).embedding
+                truncateAndNormalize(raw, mrlDims)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Text document embedding failed", e)
+                null
+            }
         }
     }
 
@@ -291,13 +300,15 @@ class EmbeddingGemmaEngine(private val context: Context) {
     suspend fun embedImage(bitmap: Bitmap, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
         withContext(Dispatchers.IO) {
             val engine = getOrInitEngine() ?: return@withContext null
-            try {
-                val jpegBytes = encodeBitmapForVision(bitmap, maxDim = 512)
-                val raw = engine.computeEmbedding(listOf(InputData.Image(jpegBytes))).embedding
-                truncateAndNormalize(raw, mrlDims)
-            } catch (e: Throwable) {
-                Log.w(TAG, "Image embedding failed", e)
-                null
+            val jpegBytes = encodeBitmapForVision(bitmap, maxDim = 512)
+            inferenceMutex.withLock {
+                try {
+                    val raw = engine.computeEmbedding(listOf(InputData.Image(jpegBytes))).embedding
+                    truncateAndNormalize(raw, mrlDims)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Image embedding failed", e)
+                    null
+                }
             }
         }
 
@@ -309,12 +320,14 @@ class EmbeddingGemmaEngine(private val context: Context) {
         withContext(Dispatchers.IO) {
             if (wavBytes.isEmpty()) return@withContext null
             val engine = getOrInitEngine() ?: return@withContext null
-            try {
-                val raw = engine.computeEmbedding(listOf(InputData.Audio(wavBytes))).embedding
-                truncateAndNormalize(raw, mrlDims)
-            } catch (e: Throwable) {
-                Log.w(TAG, "Audio embedding failed", e)
-                null
+            inferenceMutex.withLock {
+                try {
+                    val raw = engine.computeEmbedding(listOf(InputData.Audio(wavBytes))).embedding
+                    truncateAndNormalize(raw, mrlDims)
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Audio embedding failed", e)
+                    null
+                }
             }
         }
 

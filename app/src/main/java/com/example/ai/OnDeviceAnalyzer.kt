@@ -31,8 +31,10 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.devanagari.DevanagariTextRecognizerOptions
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import org.json.JSONArray
 import java.io.File
 import java.io.FileOutputStream
@@ -101,14 +103,13 @@ class OnDeviceAnalyzer(
         operatingMode: OperatingMode,
         enableVisual: Boolean,
         enableFaces: Boolean,
+        isPaused: () -> Boolean = { false },
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): IngestionSummary = withContext(Dispatchers.IO) {
         var imported = 0
-        var analyzed = 0
-        var pendingPc = 0
-        var facesFound = 0
-
-        uris.forEachIndexed { idx, uri ->
+        // Phase 1: Durable fast registration of all picked URIs into Room so closing the phone never loses items
+        uris.forEach { uri ->
+            yield()
             try {
                 try {
                     context.contentResolver.takePersistableUriPermission(
@@ -118,7 +119,6 @@ class OnDeviceAnalyzer(
                 } catch (_: SecurityException) {
                     // Picker URIs on some Android builds remain readable for session even if persistable flag isn't set
                 }
-
                 val res = ingestSingleUri(
                     uri = uri,
                     albumName = albumName,
@@ -126,40 +126,49 @@ class OnDeviceAnalyzer(
                     sourceKind = "picker_grant",
                     operatingMode = operatingMode,
                     enableVisual = enableVisual,
-                    enableFaces = enableFaces
+                    enableFaces = enableFaces,
+                    deferAiAnalysis = true
                 )
                 if (res.imported) imported++
-                if (res.analyzedOnDevice) analyzed++ else pendingPc++
-                facesFound += res.facesDetected
             } catch (_: Exception) {
                 // Skip unreadable URI cleanly without aborting batch
             }
-            onProgress(idx + 1, uris.size)
         }
 
-        IngestionSummary(imported, analyzed, pendingPc, facesFound)
+        // Phase 2: Analyze registered items smoothly offline unless paused
+        val analyzed = if (!isPaused()) {
+            analyzePendingOnDevice(
+                enableVisual = enableVisual,
+                enableFaces = enableFaces,
+                isPaused = isPaused,
+                onProgress = onProgress
+            )
+        } else 0
+
+        val remainingPending = (imported - analyzed).coerceAtLeast(0)
+        IngestionSummary(imported, analyzed, remainingPending, 0)
     }
 
     /**
      * Ingests photos & videos discovered inside a user-selected Android SAF gallery folder
      * (e.g. Camera, Pictures, WhatsApp Images, or DCIM), preserving each subfolder's real
      * album name and skipping already-imported URIs for fast incremental rescans.
+     * Uses two-phase durable registration so closing the phone mid-analysis automatically resumes!
      */
     suspend fun ingestSafFolderEntries(
         entries: List<com.example.media.SafMediaEntry>,
         operatingMode: OperatingMode,
         enableVisual: Boolean,
         enableFaces: Boolean,
+        isPaused: () -> Boolean = { false },
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): IngestionSummary = withContext(Dispatchers.IO) {
         var imported = 0
-        var analyzed = 0
-        var pendingPc = 0
-        var facesFound = 0
 
-        entries.forEachIndexed { idx, entry ->
+        // Phase 1: Fast durable registration into SQLite so gallery populates immediately & survives lock/kill
+        entries.forEach { entry ->
+            yield()
             try {
-                // Fast skip if this exact SAF document URI is already in the library
                 val existingCopy = repository.dao.getMediaCopyByUri(entry.uri.toString())
                 if (existingCopy == null) {
                     val res = ingestSingleUri(
@@ -169,44 +178,60 @@ class OnDeviceAnalyzer(
                         sourceKind = "saf_tree",
                         operatingMode = operatingMode,
                         enableVisual = enableVisual,
-                        enableFaces = enableFaces
+                        enableFaces = enableFaces,
+                        deferAiAnalysis = true
                     )
                     if (res.imported) imported++
-                    if (res.analyzedOnDevice) analyzed++ else pendingPc++
-                    facesFound += res.facesDetected
                 }
             } catch (_: Exception) {
                 // Skip unreadable file cleanly without aborting folder import
             }
-            onProgress(idx + 1, entries.size)
         }
 
-        IngestionSummary(imported, analyzed, pendingPc, facesFound)
+        // Phase 2: Smooth resumable on-device AI analysis
+        val analyzed = if (!isPaused()) {
+            analyzePendingOnDevice(
+                enableVisual = enableVisual,
+                enableFaces = enableFaces,
+                isPaused = isPaused,
+                onProgress = onProgress
+            )
+        } else 0
+
+        val remainingPending = (imported - analyzed).coerceAtLeast(0)
+        IngestionSummary(imported, analyzed, remainingPending, 0)
     }
 
     /**
-     * Re-runs on-device visual + face analysis on any pending items (e.g. after switching to Phone-Only
-     * or tapping "Analyze Pending Now"). Checks thermal headroom on API 29+ before each item.
+     * Runs on-device visual + OCR + face + vector analysis on any pending or interrupted items
+     * (including items left half-analyzed when the phone was locked/closed).
+     * Checks pause state and thermal headroom before each item.
      */
     suspend fun analyzePendingOnDevice(
         enableVisual: Boolean = true,
         enableFaces: Boolean = true,
+        isPaused: () -> Boolean = { false },
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Int = withContext(Dispatchers.IO) {
-        val pending = repository.dao.getPendingMediaItems()
+        val pending = repository.dao.getItemsNeedingLocalAnalysis()
+        if (pending.isEmpty()) return@withContext 0
         var count = 0
         pending.forEachIndexed { idx, item ->
-            if (isThermallyThrottled()) return@withContext count
-            val eligibleCopy = repository.dao.getCopiesForMedia(item.id)
-                .firstOrNull { it.accessible && it.copyRemovalState == "active" }
-                ?: return@forEachIndexed
-            if (repository.dao.isAlbumExcluded(eligibleCopy.volumeName, eligibleCopy.bucketId)) {
-                return@forEachIndexed
+            yield()
+            if (isPaused() || isThermallyThrottled()) return@withContext count
+            try {
+                val eligibleCopy = repository.dao.getCopiesForMedia(item.id)
+                    .firstOrNull { it.accessible && it.copyRemovalState == "active" }
+                if (eligibleCopy != null && !repository.dao.isAlbumExcluded(eligibleCopy.volumeName, eligibleCopy.bucketId)) {
+                    val uri = Uri.parse(eligibleCopy.mobileUri)
+                    runOnDeviceAnalysisForItem(item, uri, enableVisual, enableFaces)
+                    count++
+                }
+            } catch (_: Exception) {
+                // Never let one corrupt/unreadable media file stall the rest of the gallery queue
             }
-            val uri = Uri.parse(eligibleCopy.mobileUri)
-            runOnDeviceAnalysisForItem(item, uri, enableVisual, enableFaces)
-            count++
             onProgress(idx + 1, pending.size)
+            delay(35L)
         }
         count
     }
@@ -217,6 +242,7 @@ class OnDeviceAnalyzer(
      * existing captions, OCR, faces, or PC HD fields.
      */
     suspend fun backfillMissingEmbeddingsOnDevice(
+        isPaused: () -> Boolean = { false },
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Int = withContext(Dispatchers.IO) {
         val engine = embeddingEngine ?: return@withContext 0
@@ -226,7 +252,8 @@ class OnDeviceAnalyzer(
         var updated = 0
         val now = repository.nowUtcIso()
         candidates.forEachIndexed { idx, item ->
-            if (isThermallyThrottled()) return@withContext updated
+            yield()
+            if (isPaused() || isThermallyThrottled()) return@withContext updated
             val eligibleCopy = repository.dao.getCopiesForMedia(item.id)
                 .firstOrNull { it.accessible && it.copyRemovalState == "active" }
                 ?: return@forEachIndexed
@@ -259,6 +286,7 @@ class OnDeviceAnalyzer(
                 bmp?.recycle()
             }
             onProgress(idx + 1, candidates.size)
+            delay(40L)
         }
         updated
     }
@@ -276,7 +304,8 @@ class OnDeviceAnalyzer(
         sourceKind: String = "picker_grant",
         operatingMode: OperatingMode,
         enableVisual: Boolean,
-        enableFaces: Boolean
+        enableFaces: Boolean,
+        deferAiAnalysis: Boolean = false
     ): SingleIngestResult {
         val resolver = context.contentResolver
         val mime = resolver.getType(uri).orEmpty()
@@ -371,8 +400,10 @@ class OnDeviceAnalyzer(
             inferNearbyOrAlbumPlace(captureUtc, albumName)
         } else null
 
-        // Compute perceptual dHash for images (used for burst collapse & edit-copy suggestions)
-        val decodedBitmap = if (!isVideo) decodeScaledBitmap(uri, 720) else extractVideoFrame(uri, 0L)
+        // Skip heavy bitmap decoding during Phase 1 fast registration; Phase 2 decodes & hashes cleanly
+        val decodedBitmap = if (!deferAiAnalysis) {
+            if (!isVideo) decodeScaledBitmap(uri, 720) else extractVideoFrame(uri, 0L)
+        } else null
         if (decodedBitmap != null) {
             if (width == 0) width = decodedBitmap.width
             if (height == 0) height = decodedBitmap.height
@@ -386,9 +417,10 @@ class OnDeviceAnalyzer(
             findMatchingBurstGroup(photoPhash)
         } else null
 
-        // Core on-device AI (OCR, Scenes, Faces & Smiles, Old-Camera Fallbacks) ALWAYS runs on phone
-        // irrespective of operating mode; optional EmbeddingGemma 2 740M runs whenever installed.
-        val shouldAnalyzeLocally = !isExcluded
+        // Always persist initial index_tier='pending_pc_sync' until ML Kit + FTS actually commit,
+        // so locking/closing the phone mid-import NEVER leaves an unsearchable half-analyzed item.
+        val shouldAnalyzeLocally = !isExcluded && !deferAiAnalysis
+        val initialIndexTier = if (isExcluded) "excluded" else "pending_pc_sync"
 
         var mediaId = 0L
         repository.database.withTransaction {
@@ -419,7 +451,7 @@ class OnDeviceAnalyzer(
                         transcriptStatus = if (isVideo) {
                             if (operatingMode == OperatingMode.PC_ASSISTED) "pending" else "unavailable"
                         } else "na",
-                        indexTier = if (isExcluded) "excluded" else "pending_pc_sync",
+                        indexTier = initialIndexTier,
                         updatedAt = now
                     )
                 )
@@ -512,7 +544,35 @@ class OnDeviceAnalyzer(
                 }
             }
 
-            if (framesToAnalyze.isEmpty()) return@withContext 0
+            if (framesToAnalyze.isEmpty()) {
+                // Mark unreadable/unsupported media done so it does not stall the pending queue forever
+                repository.database.withTransaction {
+                    val cur = repository.dao.getMediaItemById(item.id)
+                    if (cur != null && cur.indexTier == "pending_pc_sync") {
+                        repository.dao.updateMediaItem(cur.copy(indexTier = "mobile_draft", updatedAt = now))
+                    }
+                    repository.dao.upsertProcessingStatus(
+                        ProcessingStatusEntity(
+                            mediaId = item.id,
+                            stage = "visual",
+                            state = "done",
+                            producerVersion = "mlkit_labeler_v1",
+                            settingsDigest = "unreadable_skip",
+                            reason = "Could not decode preview frame",
+                            updatedAt = now
+                        )
+                    )
+                }
+                repository.rebuildFtsForMedia(item.id)
+                return@withContext 0
+            }
+
+            val computedPhash = if (!isVideo && item.photoPhash == null) {
+                computeDHash64(framesToAnalyze.first().second)
+            } else item.photoPhash
+            val computedBurstId = if (!isVideo && item.burstGroupId == null && computedPhash != null) {
+                findMatchingBurstGroup(computedPhash)
+            } else item.burstGroupId
 
             val discoveredLabels = linkedSetOf<String>()
             val discoveredMoods = linkedSetOf<String>()
@@ -649,6 +709,8 @@ class OnDeviceAnalyzer(
                 // PC-authored labels, OCR, moods, captions, faces, or higher-dim vectors.
                 repository.dao.updateMediaItem(
                     existingItem.copy(
+                        photoPhash = existingItem.photoPhash ?: computedPhash,
+                        burstGroupId = existingItem.burstGroupId ?: computedBurstId,
                         visualLabels = if (isAlreadyPcHd && existingItem.visualLabels.isNotBlank()) {
                             existingItem.visualLabels
                         } else if (labelCsv.isNotBlank()) labelCsv else existingItem.visualLabels,
@@ -913,12 +975,21 @@ class OnDeviceAnalyzer(
 
     private fun cropSafeFace(src: Bitmap, x1: Float, y1: Float, x2: Float, y2: Float): Bitmap? {
         return try {
-            val left = (x1 * src.width).toInt().coerceIn(0, src.width - 1)
-            val top = (y1 * src.height).toInt().coerceIn(0, src.height - 1)
-            val w = ((x2 - x1) * src.width).toInt().coerceIn(1, src.width - left)
-            val h = ((y2 - y1) * src.height).toInt().coerceIn(1, src.height - top)
+            val boxW = (x2 - x1).coerceAtLeast(0.02f)
+            val boxH = (y2 - y1).coerceAtLeast(0.02f)
+            val padX = boxW * 0.28f
+            val padTop = boxH * 0.34f
+            val padBottom = boxH * 0.22f
+            val expX1 = (x1 - padX).coerceIn(0f, 1f)
+            val expY1 = (y1 - padTop).coerceIn(0f, 1f)
+            val expX2 = (x2 + padX).coerceIn(0f, 1f)
+            val expY2 = (y2 + padBottom).coerceIn(0f, 1f)
+            val left = (expX1 * src.width).toInt().coerceIn(0, src.width - 1)
+            val top = (expY1 * src.height).toInt().coerceIn(0, src.height - 1)
+            val w = ((expX2 - expX1) * src.width).toInt().coerceIn(1, src.width - left)
+            val h = ((expY2 - expY1) * src.height).toInt().coerceIn(1, src.height - top)
             val cropped = Bitmap.createBitmap(src, left, top, w, h)
-            val scaled = Bitmap.createScaledBitmap(cropped, 112, 112, true)
+            val scaled = Bitmap.createScaledBitmap(cropped, 160, 160, true)
             if (scaled !== cropped) cropped.recycle()
             scaled
         } catch (_: Exception) {
