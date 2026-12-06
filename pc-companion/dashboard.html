@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI Gallery — Family Home PC Companion</title>
+<style>
+  :root {
+    --bg: #0b1120;
+    --card: #162033;
+    --card-soft: #0f172a;
+    --border: #25334d;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent2: #6366f1;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+  }
+  * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top right, #172554 0%, var(--bg) 54%);
+    color: var(--text);
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 28px 20px 64px; }
+  .hero {
+    display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; align-items: center;
+    background: linear-gradient(135deg, rgba(56,189,248,0.14), rgba(99,102,241,0.14));
+    border: 1px solid var(--border); border-radius: 22px; padding: 22px 24px; margin-bottom: 22px;
+  }
+  .hero h1 { margin: 0 0 6px; font-size: 24px; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); font-size: 13.5px; margin: 0; line-height: 1.45; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .pill {
+    font-size: 12px; padding: 5px 11px; border-radius: 999px;
+    background: rgba(15,23,42,0.75); border: 1px solid var(--border); color: var(--text);
+  }
+  .pill.green { border-color: rgba(52,211,153,0.4); color: var(--green); }
+  .grid { display: grid; grid-template-columns: 1.28fr 1fr; gap: 18px; }
+  @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 20px; padding: 20px; }
+  .card h2 { margin: 0 0 6px; font-size: 17px; }
+  .stack { display: flex; flex-direction: column; gap: 18px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  input {
+    flex: 1; min-width: 180px; background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px; font-size: 14px; outline: none;
+  }
+  input:focus { border-color: var(--accent); }
+  button {
+    background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #0b1120; font-weight: 700;
+    border: none; border-radius: 12px; padding: 9px 14px; cursor: pointer; font-size: 13px; white-space: nowrap;
+  }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border); font-weight: 600; }
+  button.danger { background: rgba(248,113,113,0.14); color: var(--red); border: 1px solid rgba(248,113,113,0.35); }
+  .member {
+    background: rgba(15,23,42,0.68); border: 1px solid var(--border); border-radius: 16px;
+    padding: 14px; margin-top: 12px;
+  }
+  .member-top { display: flex; justify-content: space-between; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .member-name { font-weight: 700; font-size: 15px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .badge { font-size: 11px; padding: 3px 9px; border-radius: 999px; font-weight: 600; }
+  .badge.ok { background: rgba(52,211,153,0.16); color: var(--green); }
+  .badge.paused { background: rgba(251,191,36,0.16); color: var(--amber); }
+  .qr-box {
+    display: grid; grid-template-columns: 140px 1fr; gap: 14px; align-items: center;
+    margin-top: 12px; padding: 12px; border-radius: 14px; background: var(--card-soft); border: 1px solid var(--border);
+  }
+  @media (max-width: 520px) { .qr-box { grid-template-columns: 1fr; } }
+  .qr-img-wrap {
+    width: 136px; height: 136px; background: #ffffff; border-radius: 10px; padding: 6px;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .qr-img-wrap img { width: 100%; height: 100%; object-fit: contain; }
+  .code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 13px; color: var(--accent); }
+  .pin-code { font-size: 20px; font-weight: 700; margin: 2px 0 8px; }
+  .model-row {
+    display: flex; justify-content: space-between; gap: 10px; align-items: center;
+    padding: 10px 0; border-bottom: 1px solid rgba(37,51,77,0.6); font-size: 13px;
+  }
+  .model-row:last-child { border-bottom: none; }
+  .bar-bg { height: 8px; border-radius: 999px; background: var(--card-soft); overflow: hidden; margin-top: 8px; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--green)); transition: width 0.3s; }
+  .notice {
+    margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+    background: rgba(56,189,248,0.12); border: 1px solid rgba(56,189,248,0.3); font-size: 12.5px; color: var(--accent);
+  }
+  .notice.error {
+    background: rgba(248,113,113,0.12); border-color: rgba(248,113,113,0.4); color: var(--red);
+  }
+  .meta-line { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .toast {
+    position: fixed; bottom: 20px; right: 20px; background: var(--card); border: 1px solid var(--accent);
+    color: var(--text); padding: 10px 14px; border-radius: 12px; font-size: 13px; display: none;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <h1>AI Gallery · Family Home PC</h1>
+      <p class="sub">100% local Wi-Fi upgrade server · Isolated per-phone privacy · Auto-wiping temp sandboxes.</p>
+      <div class="pills" id="hostPills"></div>
+    </div>
+    <div>
+      <div class="pill green" id="accelPill">Detecting Hardware...</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Family Phones (Isolated Profiles)</h2>
+      <p class="sub" style="margin-bottom:14px">Add separate phones for yourself, sister, or mom. Each phone gets its own private QR/PIN &amp; temp folder that auto-wipes immediately after sync.</p>
+      <div class="row">
+        <input id="newMemberName" placeholder="e.g. Sister's Phone or Mom's Phone" maxlength="40" />
+        <button id="addMemberBtn" type="button">+ Add Phone</button>
+      </div>
+      <div id="membersList"></div>
+    </div>
+
+    <div class="stack">
+      <div class="card">
+        <div class="member-top">
+          <h2>AI Engines (Auto-Managed)</h2>
+          <div class="row">
+            <button id="installRecBtn" type="button">Install Recommended (~4 GB)</button>
+            <button id="clearCacheBtn" class="ghost" type="button">Clear Cache</button>
+          </div>
+        </div>
+        <p class="sub" style="margin-top:4px">Pick only what you want—this PC app downloads and sets them up automatically.</p>
+        <div class="meta-line" id="cacheMeta"></div>
+        <div id="installerBanner"></div>
+        <div id="modelsList" style="margin-top:8px"></div>
+      </div>
+
+      <div class="card">
+        <h2>Live Upgrade Queue</h2>
+        <p class="sub">Multiple family phones queue safely one-by-one.</p>
+        <div id="queueList" style="margin-top:12px"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const openQrIds = new Set();
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.style.display = 'none'; }, 2400);
+}
+
+function toggleQr(id) {
+  if (openQrIds.has(id)) openQrIds.delete(id); else openQrIds.add(id);
+  refresh();
+}
+
+async function addMember() {
+  const inp = document.getElementById('newMemberName');
+  const label = inp.value.trim();
+  if (!label) return;
+  const res = await fetch('/api/members', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ label })
+  });
+  if (res.ok) {
+    const created = await res.json();
+    inp.value = '';
+    if (created.member_id) openQrIds.add(created.member_id);
+    showToast('Added ' + (created.label || 'phone'));
+    refresh();
+  }
+}
+
+async function toggleMember(id, enabled) {
+  await fetch('/api/members/' + encodeURIComponent(id) + '/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled })
+  });
+  refresh();
+}
+
+async function revokeMember(id, label) {
+  if (!confirm('Revoke pairing for "' + label + '"?')) return;
+  await fetch('/api/members/' + encodeURIComponent(id), { method: 'DELETE' });
+  openQrIds.delete(id);
+  showToast('Revoked ' + label);
+  refresh();
+}
+
+async function installModels(keys) {
+  await fetch('/api/models/install', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ keys })
+  });
+  refresh();
+}
+
+async function clearModelCache() {
+  if (!confirm('Clear cached AI model downloads from this PC?')) return;
+  const res = await fetch('/api/cache/clear', { method: 'POST' });
+  if (res.ok) {
+    showToast('Model cache cleared');
+    refresh();
+  }
+}
+
+function renderHostPills(data) {
+  const container = document.getElementById('hostPills');
+  container.replaceChildren(
+    el('span', 'pill', 'Host: ' + data.hostname),
+    el('span', 'pill', 'Wi-Fi IP: ' + data.lan_ip + ':' + data.port),
+    el('span', 'pill', 'Mode: ' + (data.installer.build_mode || 'PC')),
+    el('span', 'pill green', 'Auto-Wipe Temp: ON')
+  );
+}
+
+function renderMembers(members) {
+  const list = document.getElementById('membersList');
+  const nodes = members.map((m) => {
+    const showQr = openQrIds.has(m.member_id) || members.length === 1;
+    const card = el('div', 'member');
+
+    const top = el('div', 'member-top');
+    const left = el('div');
+    const nameRow = el('div', 'member-name', m.label);
+    const badge = el('span', 'badge ' + (m.enabled ? 'ok' : 'paused'), m.enabled ? 'Active' : 'Paused');
+    nameRow.appendChild(badge);
+
+    const stats = el(
+      'div',
+      'meta-line',
+      'Upgraded: ' + m.total_upgraded_items + ' items · Temp on PC: ' + m.temp_mb + ' MB'
+    );
+    left.append(nameRow, stats);
+
+    const actions = el('div', 'row');
+    const qrBtn = el('button', 'ghost', showQr ? 'Hide QR' : 'Pair QR/PIN');
+    qrBtn.type = 'button';
+    qrBtn.addEventListener('click', () => toggleQr(m.member_id));
+
+    const toggleBtn = el('button', 'ghost', m.enabled ? 'Pause' : 'Resume');
+    toggleBtn.type = 'button';
+    toggleBtn.addEventListener('click', () => toggleMember(m.member_id, !m.enabled));
+
+    const revokeBtn = el('button', 'danger', 'Revoke');
+    revokeBtn.type = 'button';
+    revokeBtn.addEventListener('click', () => revokeMember(m.member_id, m.label));
+
+    actions.append(qrBtn, toggleBtn, revokeBtn);
+    top.append(left, actions);
+    card.appendChild(top);
+
+    if (showQr) {
+      const qrBox = el('div', 'qr-box');
+      const qrWrap = el('div', 'qr-img-wrap');
+      if (m.qr_data_uri && m.qr_data_uri.startsWith('data:image/svg+xml;base64,')) {
+        const img = document.createElement('img');
+        img.src = m.qr_data_uri;
+        img.alt = 'Pairing QR code for ' + m.label;
+        qrWrap.appendChild(img);
+      } else {
+        qrWrap.appendChild(el('span', 'meta-line', 'Use PIN or Copy'));
+      }
+
+      const qrInfo = el('div');
+      qrInfo.appendChild(el('div', 'meta-line', '6-Digit PIN (' + m.label + ')'));
+      qrInfo.appendChild(el('div', 'code pin-code', m.pin));
+
+      const sasLine = el('div', 'meta-line', 'SAS Code: ');
+      sasLine.appendChild(el('strong', 'code', m.sas_code));
+      qrInfo.appendChild(sasLine);
+
+      const copyWrap = el('div');
+      copyWrap.style.marginTop = '10px';
+      const copyBtn = el('button', 'ghost', 'Copy QR Payload');
+      copyBtn.type = 'button';
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard.writeText(m.qr_payload);
+        showToast('Copied pairing code for ' + m.label);
+      });
+      copyWrap.appendChild(copyBtn);
+      qrInfo.appendChild(copyWrap);
+
+      qrBox.append(qrWrap, qrInfo);
+      card.appendChild(qrBox);
+    }
+    return card;
+  });
+  list.replaceChildren(...nodes);
+}
+
+function renderInstaller(inst) {
+  document.getElementById('installRecBtn').disabled = Boolean(inst.active_install);
+  document.getElementById('clearCacheBtn').disabled = Boolean(inst.active_install);
+  document.getElementById('cacheMeta').textContent =
+    'Model cache: ' + inst.cache_mb + ' MB · Free disk: ' + inst.free_disk_gb + ' GB';
+
+  const banner = document.getElementById('installerBanner');
+  if (inst.active_install) {
+    banner.replaceChildren(el('div', 'notice', inst.status_message));
+  } else if (inst.last_error) {
+    banner.replaceChildren(el('div', 'notice error', inst.last_error));
+  } else {
+    banner.replaceChildren();
+  }
+
+  const list = document.getElementById('modelsList');
+  const rows = inst.modules.map((mod) => {
+    const row = el('div', 'model-row');
+    const info = el('div');
+    const titleLine = el('div');
+    titleLine.appendChild(el('strong', '', mod.title));
+    titleLine.appendChild(el('span', 'sub', ' (~' + mod.size_gb + ' GB)'));
+    info.appendChild(titleLine);
+    info.appendChild(el('div', 'meta-line', mod.role));
+    row.appendChild(info);
+
+    if (mod.installed) {
+      row.appendChild(el('span', 'badge ok', 'Ready'));
+    } else if (mod.installing) {
+      row.appendChild(el('span', 'badge paused', 'Installing...'));
+    } else {
+      const btn = el('button', 'ghost', 'Install');
+      btn.type = 'button';
+      btn.disabled = Boolean(inst.active_install);
+      btn.addEventListener('click', () => installModels([mod.key]));
+      row.appendChild(btn);
+    }
+    return row;
+  });
+  list.replaceChildren(...rows);
+}
+
+function renderQueue(batches) {
+  const list = document.getElementById('queueList');
+  if (!batches.length) {
+    list.replaceChildren(el('div', 'sub', 'Idle — waiting for a family phone on local Wi-Fi.'));
+    return;
+  }
+  const nodes = batches.map((b) => {
+    const card = el('div', 'member');
+    const top = el('div', 'member-top');
+    top.appendChild(el('strong', '', b.member_label));
+    top.appendChild(el('span', 'badge ok', b.state + ' · ' + b.processed + '/' + b.total));
+    const barBg = el('div', 'bar-bg');
+    const barFill = el('div', 'bar-fill');
+    barFill.style.width = Math.round((b.progress || 0) * 100) + '%';
+    barBg.appendChild(barFill);
+    card.append(top, barBg);
+    return card;
+  });
+  list.replaceChildren(...nodes);
+}
+
+async function refresh() {
+  try {
+    const res = await fetch('/api/dashboard');
+    if (!res.ok) return;
+    const data = await res.json();
+    document.getElementById('accelPill').textContent =
+      'Engine: ' + data.accelerator + ' · ' + data.installer.free_disk_gb + ' GB free';
+    renderHostPills(data);
+    renderMembers(data.members || []);
+    renderInstaller(data.installer);
+    renderQueue(data.batches || []);
+  } catch (err) {
+    // Retry on next poll tick
+  }
+}
+
+document.getElementById('addMemberBtn').addEventListener('click', addMember);
+document.getElementById('newMemberName').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') addMember();
+});
+document.getElementById('installRecBtn').addEventListener('click', () => {
+  installModels(['embeddings', 'whisper', 'faces', 'ocr']);
+});
+document.getElementById('clearCacheBtn').addEventListener('click', clearModelCache);
+
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>

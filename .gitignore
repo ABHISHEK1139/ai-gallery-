@@ -16,3 +16,8 @@
 local.properties
 .env
 debug.keystore
+pc-companion/.build-venv/
+pc-companion/build/
+pc-companion/dist/
+pc-companion/__pycache__/
+

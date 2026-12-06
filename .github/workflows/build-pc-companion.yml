@@ -1,0 +1,64 @@
+name: Build PC Companion
+
+on:
+  push:
+    paths:
+      - "pc-companion/**"
+      - ".github/workflows/build-pc-companion.yml"
+  pull_request:
+    paths:
+      - "pc-companion/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-pc:
+    name: Build ${{ matrix.platform }} PC Executable
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+            artifact_path: pc-companion/dist/AI-Gallery-PC-Companion.exe
+          - platform: macos
+            os: macos-latest
+            artifact_path: pc-companion/dist/AI-Gallery-PC-Companion
+          - platform: linux
+            os: ubuntu-latest
+            artifact_path: pc-companion/dist/AI-Gallery-PC-Companion
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: pc-companion/requirements.txt
+
+      - name: Install PC Companion dependencies
+        working-directory: pc-companion
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check PC Companion
+        working-directory: pc-companion
+        run: python -m py_compile app.py
+
+      - name: Build standalone PC executable
+        working-directory: pc-companion
+        run: pyinstaller --noconfirm --clean ai_gallery_pc.spec
+
+      - name: Upload PC Companion build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Gallery-PC-Companion-${{ matrix.platform }}
+          path: ${{ matrix.artifact_path }}
+          if-no-files-found: error
