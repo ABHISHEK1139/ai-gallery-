@@ -156,6 +156,9 @@ fun SettingsScreen(
     onRemoveEmbeddingModel: () -> Unit,
     onOpenPairPc: () -> Unit,
     onTriggerSync: (PairedPcEntity) -> Unit,
+    onRetryProxyTransfer: (PairedPcEntity) -> Unit = onTriggerSync,
+    onSendOriginalForProxyFailures: (PairedPcEntity, Set<String>) -> Unit = { _, _ -> },
+    onDismissProxyFailures: () -> Unit = {},
     onPauseSync: () -> Unit,
     onUpdateAutoSync: (PairedPcEntity, Boolean) -> Unit,
     onUpdateVideoMode: (PairedPcEntity, String) -> Unit,
@@ -704,6 +707,59 @@ fun SettingsScreen(
                                         }
                                     }
 
+                                    if (syncState.proxyFailures.isNotEmpty() && syncState.proxyFailurePcId == pc.pcId) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.errorContainer,
+                                            shape = RoundedCornerShape(14.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = "720p smaller transfer failed for ${syncState.proxyFailures.size} video(s)",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Text(
+                                                    text = syncState.proxyFailures.take(2).joinToString(", ") { it.displayName } +
+                                                        " — paused instead of uploading full originals automatically.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                                ResponsiveActionPair(
+                                                    first = { m ->
+                                                        Button(
+                                                            onClick = { onRetryProxyTransfer(pc) },
+                                                            modifier = m.testTag("retry_proxy_transfer_button")
+                                                        ) {
+                                                            Text("Retry smaller transfer", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        }
+                                                    },
+                                                    second = { m ->
+                                                        OutlinedButton(
+                                                            onClick = {
+                                                                val hashes = syncState.proxyFailures.map { it.fileHash }.toSet()
+                                                                onSendOriginalForProxyFailures(pc, hashes)
+                                                            },
+                                                            modifier = m.testTag("send_original_override_button")
+                                                        ) {
+                                                            Text("Send original", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        }
+                                                    }
+                                                )
+                                                TextButton(
+                                                    onClick = onDismissProxyFailures,
+                                                    modifier = Modifier.align(Alignment.End)
+                                                ) {
+                                                    Text("Dismiss")
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     ResponsiveActionPair(
                                         first = { btnMod ->
                                             Button(
@@ -1033,10 +1089,9 @@ fun SettingsScreen(
                                             AiRoleRow("Optional Pack (~485 MB)", "EmbeddingGemma 2 740M (LiteRT-LM) for offline cross-language semantic search.")
                                         }
                                         1 -> {
-                                            AiRoleRow("google/embeddinggemma-2", "Shared 768d vector space matching phone.")
-                                            AiRoleRow("Gemma 4 Vision", "Rich scene descriptions & event context.")
-                                            AiRoleRow("Faster-Whisper Large v3 Turbo", "Timestamped Hindi/Hinglish/English video subtitles.")
-                                            AiRoleRow("InsightFace Buffalo_L + PaddleOCR", "HD 512d face recognition & curved-sign/bill OCR.")
+                                            AiRoleRow("google/embeddinggemma-2", "Shared multimodal vector space matching Android's revision.")
+                                            AiRoleRow("Faster-Whisper (Large-v3-Turbo GPU / Small CPU)", "Timestamped Hindi, Hinglish & English video subtitles.")
+                                            AiRoleRow("PaddleOCR (English + Hindi)", "Local bill, receipt, and signboard text extraction.")
                                         }
                                         else -> {
                                             AiRoleRow("Local Wi-Fi Only", "mDNS discovery + TLS SHA-256 pinning. Zero cloud.")

@@ -14,6 +14,7 @@ data class SafMediaEntry(
     val mimeType: String,
     val albumName: String,
     val bucketId: String,
+    val legacyBucketId: String = SafFolderScanner.deriveLegacyBucketId(albumName),
     val sizeBytes: Long = 0L,
     val lastModifiedMs: Long = 0L
 )
@@ -22,8 +23,17 @@ data class SafFolderScanResult(
     val rootFolderName: String,
     val treeUri: Uri,
     val entries: List<SafMediaEntry>,
-    val scanSucceeded: Boolean = true
-)
+    val scanSucceeded: Boolean = true,
+    val hadTraversalErrors: Boolean = false,
+    val depthTruncated: Boolean = false
+) {
+    /**
+     * True only when the entire tree was scanned without root/subfolder errors or depth truncation.
+     * Deletion reconciliation MUST check [isComplete] so partial scans never hide valid media (R07).
+     */
+    val isComplete: Boolean
+        get() = scanSucceeded && !hadTraversalErrors && !depthTruncated
+}
 
 /**
  * Zero-permission Storage Access Framework (SAF) folder scanner.
@@ -42,9 +52,15 @@ object SafFolderScanner {
                 treeUri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
-        } catch (_: SecurityException) {
-            // Some OEM document providers keep read access for the session without persistable flag
+        } catch (_: Exception) {
+            // Some OEM document providers throw SecurityException or IllegalArgumentException
         }
+    }
+
+    /** Legacy v1/v2 SAF bucket ID format retained for matching previously excluded folders (R04). */
+    fun deriveLegacyBucketId(albumName: String): String {
+        val sanitized = albumName.lowercase().replace(Regex("[^a-z0-9]+"), "_")
+        return "saf_$sanitized"
     }
 
     /**
@@ -97,7 +113,9 @@ object SafFolderScanner {
                 rootFolderName = resolveFolderLabel(context, treeUri),
                 treeUri = treeUri,
                 entries = emptyList(),
-                scanSucceeded = false
+                scanSucceeded = false,
+                hadTraversalErrors = true,
+                depthTruncated = false
             )
         }
         val rootName = resolveFolderLabel(context, treeUri)
@@ -106,12 +124,19 @@ object SafFolderScanner {
         val treeUriStr = treeUri.toString()
         val authority = treeUri.authority
         var rootQuerySucceeded = false
+        var hadTraversalErrors = false
+        var depthTruncated = false
 
         fun walk(dirDocId: String, currentAlbumName: String, depth: Int) {
-            if (depth > maxDepth || !visitedDirs.add(dirDocId)) return
+            if (depth > maxDepth) {
+                depthTruncated = true
+                return
+            }
+            if (!visitedDirs.add(dirDocId)) return
             val childrenUri = try {
                 DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirDocId)
             } catch (_: Exception) {
+                hadTraversalErrors = true
                 return
             }
             val projection = arrayOf(
@@ -122,20 +147,25 @@ object SafFolderScanner {
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED
             )
             try {
-                context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val cursor = context.contentResolver.query(childrenUri, projection, null, null, null)
+                if (cursor == null) {
+                    hadTraversalErrors = true
+                    return
+                }
+                cursor.use { c ->
                     if (depth == 0) rootQuerySucceeded = true
-                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                    val modIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                    val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-                    while (cursor.moveToNext()) {
-                        val childId = if (idIdx >= 0) cursor.getString(idIdx) else null
-                        val childName = (if (nameIdx >= 0) cursor.getString(nameIdx) else null).orEmpty()
-                        val childMime = (if (mimeIdx >= 0) cursor.getString(mimeIdx) else null).orEmpty()
-                        val childSize = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
-                        val childMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                    while (c.moveToNext()) {
+                        val childId = if (idIdx >= 0) c.getString(idIdx) else null
+                        val childName = (if (nameIdx >= 0) c.getString(nameIdx) else null).orEmpty()
+                        val childMime = (if (mimeIdx >= 0) c.getString(mimeIdx) else null).orEmpty()
+                        val childSize = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                        val childMod = if (modIdx >= 0 && !c.isNull(modIdx)) c.getLong(modIdx) else 0L
                         if (childId.isNullOrBlank()) continue
                         if (childName.startsWith(".")) continue // Skip hidden .thumbnails / .trashed folders
 
@@ -146,6 +176,7 @@ object SafFolderScanner {
                             val docUri = try {
                                 DocumentsContract.buildDocumentUriUsingTree(treeUri, childId)
                             } catch (_: Exception) {
+                                hadTraversalErrors = true
                                 continue
                             }
                             val cleanAlbum = currentAlbumName.ifBlank { rootName }
@@ -157,6 +188,7 @@ object SafFolderScanner {
                                     mimeType = childMime,
                                     albumName = cleanAlbum,
                                     bucketId = bucket,
+                                    legacyBucketId = deriveLegacyBucketId(cleanAlbum),
                                     sizeBytes = childSize,
                                     lastModifiedMs = childMod
                                 )
@@ -165,7 +197,8 @@ object SafFolderScanner {
                     }
                 }
             } catch (_: Exception) {
-                // Skip unreadable subfolder gracefully without aborting scan
+                // Record error so incomplete scan never triggers deletion reconciliation (R07)
+                hadTraversalErrors = true
             }
         }
 
@@ -174,7 +207,9 @@ object SafFolderScanner {
             rootFolderName = rootName,
             treeUri = treeUri,
             entries = results,
-            scanSucceeded = rootQuerySucceeded
+            scanSucceeded = rootQuerySucceeded,
+            hadTraversalErrors = hadTraversalErrors,
+            depthTruncated = depthTruncated
         )
     }
 

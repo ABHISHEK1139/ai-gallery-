@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.location.Geocoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -191,6 +190,7 @@ class OnDeviceAnalyzer(
                     uri = entry.uri,
                     albumName = entry.albumName,
                     bucketId = entry.bucketId,
+                    legacyBucketId = entry.legacyBucketId,
                     sourceKind = "saf_tree",
                     operatingMode = operatingMode,
                     enableVisual = enableVisual,
@@ -303,6 +303,7 @@ class OnDeviceAnalyzer(
                                 segmentId = null,
                                 modality = if (isVideo) "video_frame" else "image",
                                 modelId = EmbeddingGemmaEngine.MODEL_ID,
+                                modelRevision = EmbeddingGemmaEngine.MODEL_REVISION,
                                 dims = vec.size,
                                 vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(vec),
                                 updatedAt = now
@@ -333,6 +334,7 @@ class OnDeviceAnalyzer(
         uri: Uri,
         albumName: String,
         bucketId: String,
+        legacyBucketId: String? = null,
         sourceKind: String = "picker_grant",
         operatingMode: OperatingMode,
         enableVisual: Boolean,
@@ -350,7 +352,22 @@ class OnDeviceAnalyzer(
         val fileHash = computeSha256(uri) ?: return SingleIngestResult(false, false, 0)
         val now = repository.nowUtcIso()
 
-        val isExcluded = repository.dao.isAlbumExcluded("external_primary", bucketId)
+        // R04: Honor both new hashed SAF bucket IDs AND legacy saf_<album> exclusions on upgrade!
+        val matchedExclusion = repository.dao.findExcludedAlbumByBucketOrLegacy(
+            volumeName = "external_primary",
+            bucketId = bucketId,
+            legacyBucketId = legacyBucketId ?: bucketId
+        )
+        if (matchedExclusion != null && matchedExclusion.bucketId != bucketId) {
+            repository.dao.upsertExcludedAlbum(
+                matchedExclusion.copy(bucketId = bucketId, excludedAt = now)
+            )
+        }
+        val isExcluded = matchedExclusion != null
+        val existingCopyBeforeIngest = repository.dao.getMediaCopyByUri(uri.toString())
+        val preservedRemovalState = existingCopyBeforeIngest?.copyRemovalState ?: "active"
+        val preservedRemovedAt = existingCopyBeforeIngest?.removedAtUtc
+        val isUserRemovedCopy = preservedRemovalState != "active"
         val isScreenshot = displayName.contains("screenshot", ignoreCase = true) ||
             albumName.contains("screenshot", ignoreCase = true)
 
@@ -463,122 +480,127 @@ class OnDeviceAnalyzer(
             inferNearbyOrAlbumPlace(captureUtc, albumName)
         }
 
-        val decodedBitmap = if (!deferAiAnalysis) {
+        val decodedBitmap = if (!deferAiAnalysis && !isExcluded && !isUserRemovedCopy) {
             if (!isVideo) decodeScaledBitmap(uri, 720) else extractVideoFrame(uri, 0L)
         } else null
-        if (decodedBitmap != null) {
-            if (width == 0) width = decodedBitmap.width
-            if (height == 0) height = decodedBitmap.height
-            if (!isVideo) {
-                photoPhash = computeDHash64(decodedBitmap)
+        try {
+            if (decodedBitmap != null) {
+                if (width == 0) width = decodedBitmap.width
+                if (height == 0) height = decodedBitmap.height
+                if (!isVideo) {
+                    photoPhash = computeDHash64(decodedBitmap)
+                }
             }
-        }
 
-        // F33: Temporally bounded burst grouping
-        val burstGroupId = if (!isVideo && photoPhash != null) {
-            findMatchingBurstGroup(photoPhash, captureUtc, captureDateOnly)
-        } else null
+            // F33: Temporally bounded burst grouping
+            val burstGroupId = if (!isVideo && photoPhash != null) {
+                findMatchingBurstGroup(photoPhash, captureUtc, captureDateOnly)
+            } else null
 
-        val shouldAnalyzeLocally = !isExcluded && !deferAiAnalysis
-        val initialIndexTier = if (isExcluded) "excluded" else "pending_pc_sync"
+            val shouldAnalyzeLocally = !isExcluded && !isUserRemovedCopy && !deferAiAnalysis
+            val initialIndexTier = if (isExcluded) "excluded" else "pending_pc_sync"
 
-        var mediaId = 0L
-        repository.database.withTransaction {
-            val existing = repository.dao.getMediaItemByHash(fileHash)
-            mediaId = if (existing != null) {
-                // F21: Revive a previously excluded item if a new eligible non-excluded copy appears!
-                if (existing.indexTier == "excluded" && !isExcluded) {
-                    repository.dao.updateMediaItem(
-                        existing.copy(
-                            indexTier = "pending_pc_sync",
-                            placeName = existing.placeName ?: resolvedPlaceName,
+            var mediaId = 0L
+            repository.database.withTransaction {
+                val existing = repository.dao.getMediaItemByHash(fileHash)
+                mediaId = if (existing != null) {
+                    // F21: Revive a previously excluded item if a new eligible active copy appears!
+                    if (existing.indexTier == "excluded" && !isExcluded && !isUserRemovedCopy) {
+                        repository.dao.updateMediaItem(
+                            existing.copy(
+                                indexTier = "pending_pc_sync",
+                                placeName = existing.placeName ?: resolvedPlaceName,
+                                updatedAt = now
+                            )
+                        )
+                    } else if (existing.placeName.isNullOrBlank() && !resolvedPlaceName.isNullOrBlank()) {
+                        repository.dao.updateMediaItem(existing.copy(placeName = resolvedPlaceName, updatedAt = now))
+                    }
+                    existing.id
+                } else {
+                    repository.dao.insertMediaItem(
+                        MediaItemEntity(
+                            fileHash = fileHash,
+                            photoPhash = photoPhash,
+                            captureTimeRaw = captureRaw,
+                            captureDateOnly = captureDateOnly,
+                            captureTimeSource = captureSource,
+                            mediaType = if (isVideo) "video" else "image",
+                            width = width,
+                            height = height,
+                            durationSec = durationSec,
+                            capturedAtUtc = captureUtc,
+                            lat = lat,
+                            lon = lon,
+                            placeName = resolvedPlaceName,
+                            solarPhase = solar.phase,
+                            solarElevation = solar.elevationDeg,
+                            solarSource = solar.source.takeIf { it != "unknown" },
+                            isScreenshot = isScreenshot,
+                            burstGroupId = burstGroupId,
+                            transcriptStatus = if (isVideo) {
+                                if (operatingMode == OperatingMode.PC_ASSISTED) "pending" else "unavailable"
+                            } else "na",
+                            indexTier = initialIndexTier,
                             updatedAt = now
                         )
                     )
-                } else if (existing.placeName.isNullOrBlank() && !resolvedPlaceName.isNullOrBlank()) {
-                    repository.dao.updateMediaItem(existing.copy(placeName = resolvedPlaceName, updatedAt = now))
                 }
-                existing.id
-            } else {
-                repository.dao.insertMediaItem(
-                    MediaItemEntity(
-                        fileHash = fileHash,
-                        photoPhash = photoPhash,
-                        captureTimeRaw = captureRaw,
-                        captureDateOnly = captureDateOnly,
-                        captureTimeSource = captureSource,
-                        mediaType = if (isVideo) "video" else "image",
-                        width = width,
-                        height = height,
-                        durationSec = durationSec,
-                        capturedAtUtc = captureUtc,
-                        lat = lat,
-                        lon = lon,
-                        placeName = resolvedPlaceName,
-                        solarPhase = solar.phase,
-                        solarElevation = solar.elevationDeg,
-                        solarSource = solar.source.takeIf { it != "unknown" },
-                        isScreenshot = isScreenshot,
-                        burstGroupId = burstGroupId,
-                        transcriptStatus = if (isVideo) {
-                            if (operatingMode == OperatingMode.PC_ASSISTED) "pending" else "unavailable"
-                        } else "na",
-                        indexTier = initialIndexTier,
+
+                // R08: Preserve copyRemovalState/removedAtUtc on refresh so removed copies are never silently resurrected
+                repository.dao.upsertMediaCopy(
+                    MediaCopyEntity(
+                        mobileUri = uri.toString(),
+                        mediaId = mediaId,
+                        sourceKind = sourceKind,
+                        volumeName = "external_primary",
+                        bucketId = bucketId,
+                        sizeBytes = sizeBytes,
+                        modifiedEpoch = modifiedEpochOverride ?: (System.currentTimeMillis() / 1000L),
+                        album = albumName,
+                        displayName = displayName,
+                        accessible = true,
+                        copyRemovalState = preservedRemovalState,
+                        removedAtUtc = preservedRemovedAt
+                    )
+                )
+                repository.dao.upsertProcessingStatus(
+                    ProcessingStatusEntity(
+                        mediaId = mediaId,
+                        stage = "metadata",
+                        state = "done",
+                        producerVersion = "android_meta_v2",
+                        settingsDigest = "exif+noaa+wa_date_only+geo",
+                        reason = if (lat == null) "GPS missing" else null,
                         updatedAt = now
                     )
                 )
             }
 
-            repository.dao.upsertMediaCopy(
-                MediaCopyEntity(
-                    mobileUri = uri.toString(),
-                    mediaId = mediaId,
-                    sourceKind = sourceKind,
-                    volumeName = "external_primary",
-                    bucketId = bucketId,
-                    sizeBytes = sizeBytes,
-                    modifiedEpoch = modifiedEpochOverride ?: (System.currentTimeMillis() / 1000L),
-                    album = albumName,
-                    displayName = displayName,
-                    accessible = true,
-                    copyRemovalState = "active"
-                )
-            )
-            repository.dao.upsertProcessingStatus(
-                ProcessingStatusEntity(
-                    mediaId = mediaId,
-                    stage = "metadata",
-                    state = "done",
-                    producerVersion = "android_meta_v2",
-                    settingsDigest = "exif+noaa+wa_date_only+geo",
-                    reason = if (lat == null) "GPS missing" else null,
-                    updatedAt = now
-                )
-            )
-        }
-
-        var facesDetected = 0
-        if (shouldAnalyzeLocally) {
-            val freshItem = repository.dao.getMediaItemById(mediaId)
-            if (freshItem != null) {
-                facesDetected = runOnDeviceAnalysisForItem(
-                    item = freshItem,
-                    uri = uri,
-                    enableVisual = enableVisual,
-                    enableFaces = enableFaces,
-                    preDecodedBitmap = decodedBitmap
-                )
+            var facesDetected = 0
+            if (shouldAnalyzeLocally) {
+                val freshItem = repository.dao.getMediaItemById(mediaId)
+                if (freshItem != null) {
+                    facesDetected = runOnDeviceAnalysisForItem(
+                        item = freshItem,
+                        uri = uri,
+                        enableVisual = enableVisual,
+                        enableFaces = enableFaces,
+                        preDecodedBitmap = decodedBitmap
+                    )
+                }
+            } else {
+                repository.rebuildFtsForMedia(mediaId)
             }
-        } else {
-            repository.rebuildFtsForMedia(mediaId)
-        }
 
-        decodedBitmap?.recycle()
-        return SingleIngestResult(
-            imported = true,
-            analyzedOnDevice = shouldAnalyzeLocally,
-            facesDetected = facesDetected
-        )
+            return SingleIngestResult(
+                imported = !isUserRemovedCopy,
+                analyzedOnDevice = shouldAnalyzeLocally,
+                facesDetected = facesDetected
+            )
+        } finally {
+            decodedBitmap?.recycle()
+        }
     }
 
     /**
@@ -724,20 +746,26 @@ class OnDeviceAnalyzer(
             }
 
             if (!decodedAnyFrame) {
+                // R23 / AI-NEW-M2: Never falsely promote unreadable media to mobile_draft/done!
+                // Record failed_retryable up to 3 attempts, then failed_permanent so poison items don't loop.
                 analysisMutex.withLock {
                     repository.database.withTransaction {
-                        val cur = repository.dao.getMediaItemById(item.id)
-                        if (cur != null && cur.indexTier == "pending_pc_sync") {
-                            repository.dao.updateMediaItem(cur.copy(indexTier = "mobile_draft", updatedAt = now))
-                        }
+                        val priorVisual = repository.dao.getProcessingStatusForMedia(item.id)
+                            .firstOrNull { it.stage == "visual" }
+                        val prevAttempts = priorVisual?.settingsDigest
+                            ?.removePrefix("decode_fail_")
+                            ?.toIntOrNull()
+                            ?: 0
+                        val nextAttempts = prevAttempts + 1
+                        val failState = if (nextAttempts >= 3) "failed_permanent" else "failed_retryable"
                         repository.dao.upsertProcessingStatus(
                             ProcessingStatusEntity(
                                 mediaId = item.id,
                                 stage = "visual",
-                                state = "done",
+                                state = failState,
                                 producerVersion = "mlkit_labeler_v1",
-                                settingsDigest = "unreadable_skip",
-                                reason = "Could not decode preview frame",
+                                settingsDigest = "decode_fail_$nextAttempts",
+                                reason = "Could not decode preview frame (attempt $nextAttempts/3)",
                                 updatedAt = now
                             )
                         )
@@ -771,7 +799,7 @@ class OnDeviceAnalyzer(
                     val existingItem = repository.dao.getMediaItemById(item.id) ?: return@withTransaction
                     if (existingItem.indexTier == "excluded") return@withTransaction
 
-                    val isAlreadyPcHd = existingItem.indexTier == "pc_hd"
+                    val isAlreadyPcTier = existingItem.indexTier == "pc_hd" || existingItem.indexTier == "pc_partial"
                     val labelCsv = discoveredLabels.joinToString(", ")
                     val moodCsv = discoveredMoods.joinToString(", ")
                     val fallbackSolar = visualSolarFallback
@@ -786,13 +814,13 @@ class OnDeviceAnalyzer(
                         existingItem.copy(
                             photoPhash = existingItem.photoPhash ?: computedPhash,
                             burstGroupId = existingItem.burstGroupId ?: computedBurstId,
-                            visualLabels = if (isAlreadyPcHd && existingItem.visualLabels.isNotBlank()) {
+                            visualLabels = if (isAlreadyPcTier && existingItem.visualLabels.isNotBlank()) {
                                 existingItem.visualLabels
                             } else if (labelCsv.isNotBlank()) labelCsv else existingItem.visualLabels,
-                            ocrText = if (isAlreadyPcHd && existingItem.ocrText.isNotBlank()) {
+                            ocrText = if (isAlreadyPcTier && existingItem.ocrText.isNotBlank()) {
                                 existingItem.ocrText
                             } else if (ocrCombined.isNotBlank()) ocrCombined else existingItem.ocrText,
-                            moodTags = if (isAlreadyPcHd && existingItem.moodTags.isNotBlank()) {
+                            moodTags = if (isAlreadyPcTier && existingItem.moodTags.isNotBlank()) {
                                 existingItem.moodTags
                             } else if (moodCsv.isNotBlank()) moodCsv else existingItem.moodTags,
                             captureDateOnly = existingItem.captureDateOnly ?: ocrDateFallback?.captureDateOnly,
@@ -802,25 +830,30 @@ class OnDeviceAnalyzer(
                             } else existingItem.captureTimeSource,
                             solarPhase = updatedSolarPhase,
                             solarSource = updatedSolarSource,
-                            indexTier = if (isAlreadyPcHd) "pc_hd" else "mobile_draft",
+                            indexTier = if (isAlreadyPcTier) existingItem.indexTier else "mobile_draft",
                             updatedAt = now
                         )
                     )
 
                     val existingEmbeddings = repository.dao.getEmbeddingsForMedia(item.id)
-                    val maxExistingDims = existingEmbeddings.maxOfOrNull { it.dims } ?: 0
-                    if (frameEmbeddings.isNotEmpty() && !(isAlreadyPcHd && maxExistingDims >= frameEmbeddings.first().second.size)) {
+                    val maxExistingCompatibleDims = existingEmbeddings
+                        .filter { EmbeddingGemmaEngine.isCompatibleModel(it.modelId, it.modelRevision) }
+                        .maxOfOrNull { it.dims } ?: 0
+                    if (frameEmbeddings.isNotEmpty() && !(isAlreadyPcTier && maxExistingCompatibleDims >= frameEmbeddings.first().second.size)) {
                         for ((sec, vec) in frameEmbeddings) {
+                            // R20: Reuse existing keyframe near timestamp instead of creating duplicate segments
                             val segId = if (isVideo) {
-                                repository.dao.insertVideoSegment(
-                                    VideoSegmentEntity(
-                                        mediaId = item.id,
-                                        segmentType = "keyframe",
-                                        startSec = sec,
-                                        endSec = sec + 1.0,
-                                        visualLabels = labelCsv.ifBlank { null }
+                                repository.dao.findKeyframeNearTime(item.id, sec)?.id
+                                    ?: repository.dao.insertVideoSegment(
+                                        VideoSegmentEntity(
+                                            mediaId = item.id,
+                                            segmentType = "keyframe",
+                                            startSec = sec,
+                                            endSec = sec + 1.0,
+                                            visualLabels = labelCsv.ifBlank { null },
+                                            source = "machine"
+                                        )
                                     )
-                                )
                             } else null
                             repository.dao.upsertEmbedding(
                                 MediaEmbeddingEntity(
@@ -828,6 +861,7 @@ class OnDeviceAnalyzer(
                                     segmentId = segId,
                                     modality = if (isVideo) "video_frame" else "image",
                                     modelId = EmbeddingGemmaEngine.MODEL_ID,
+                                    modelRevision = EmbeddingGemmaEngine.MODEL_REVISION,
                                     dims = vec.size,
                                     vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(vec),
                                     updatedAt = now
@@ -835,13 +869,19 @@ class OnDeviceAnalyzer(
                             )
                         }
                     }
-                    if (textEmbedding != null && existingEmbeddings.none { it.modality == "text" && it.dims >= textEmbedding.size }) {
+                    if (textEmbedding != null && existingEmbeddings.none {
+                            it.modality == "text" &&
+                                EmbeddingGemmaEngine.isCompatibleModel(it.modelId, it.modelRevision) &&
+                                it.dims >= textEmbedding.size
+                        }
+                    ) {
                         repository.dao.upsertEmbedding(
                             MediaEmbeddingEntity(
                                 mediaId = item.id,
                                 segmentId = null,
                                 modality = "text",
                                 modelId = EmbeddingGemmaEngine.MODEL_ID,
+                                modelRevision = EmbeddingGemmaEngine.MODEL_REVISION,
                                 dims = textEmbedding.size,
                                 vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(textEmbedding),
                                 updatedAt = now
@@ -849,26 +889,46 @@ class OnDeviceAnalyzer(
                         )
                     }
 
-                    if (enableVisual && !isAlreadyPcHd) {
+                    if (!isAlreadyPcTier) {
                         repository.dao.upsertProcessingStatus(
                             ProcessingStatusEntity(
                                 mediaId = item.id,
                                 stage = "visual",
-                                state = "done",
+                                state = if (enableVisual) "done" else "skipped",
                                 producerVersion = "mlkit_labeler_v1",
-                                settingsDigest = "conf_0.58",
-                                reason = if (labelCsv.isBlank()) "No high-confidence scene labels" else null,
+                                settingsDigest = if (enableVisual) "conf_0.58" else "disabled",
+                                reason = if (!enableVisual) "Visual analysis disabled"
+                                    else if (labelCsv.isBlank()) "No high-confidence scene labels" else null,
                                 updatedAt = now
                             )
                         )
                     }
 
-                    if (enableFaces && !isAlreadyPcHd) {
-                        // F19: Replace only unlocked faces so re-runs never duplicate rows while locked faces stay intact!
+                    val priorStatuses = repository.dao.getProcessingStatusForMedia(item.id)
+                    val localFaceAlreadyDone = priorStatuses.any {
+                        (it.stage == "local_face" || it.stage == "faces") && it.state == "done"
+                    }
+                    if (enableFaces && (!isAlreadyPcTier || !localFaceAlreadyDone)) {
+                        // R21: Clean up stale ref crop files belonging to unlocked faces before replacing them
+                        val existingFaces = repository.dao.getFacesForMedia(item.id)
+                        val unlockedUuids = existingFaces.filter { !it.manualLock }.map { it.faceUuid }.toSet()
+                        if (unlockedUuids.isNotEmpty()) {
+                            val staleCrops = repository.dao.getRefCropsForMedia(item.id)
+                                .filter { it.sourceFaceUuid in unlockedUuids }
+                            for (crop in staleCrops) {
+                                try { File(crop.cropPath).delete() } catch (_: Exception) {}
+                                repository.dao.deleteRefCropById(crop.id)
+                            }
+                        }
                         repository.dao.deleteUnlockedFacesForMedia(item.id)
                         val remainingFaces = repository.dao.getFacesForMedia(item.id)
-                        val lockedBoxes = remainingFaces.filter { it.manualLock }.mapNotNull {
-                            GalleryRepository.parseBbox(it.bboxNormJson)
+                        val segStartById = if (isVideo) {
+                            repository.dao.getSegmentsForMedia(item.id).associate { it.id to it.startSec }
+                        } else emptyMap()
+                        val lockedEntries = remainingFaces.filter { it.manualLock }.mapNotNull { face ->
+                            val box = GalleryRepository.parseBbox(face.bboxNormJson) ?: return@mapNotNull null
+                            val ts = face.segmentId?.let { segStartById[it] }
+                            box to ts
                         }
                         val allPeople = repository.dao.getAllPeople().toMutableList()
                         val rejections = repository.dao.getAllPersonRejections()
@@ -877,27 +937,39 @@ class OnDeviceAnalyzer(
                         }.toMutableSet()
 
                         for (spec in detectedFaceSpecs) {
-                            val overlapsLocked = lockedBoxes.any { GalleryRepository.computeIoU(it, spec.bboxNorm) >= 0.45f }
+                            // R21: On videos, compare locked-face IoU ONLY within +/- 1.0s of the same timestamp
+                            val overlapsLocked = lockedEntries.any { (lockedBox, lockedTimeSec) ->
+                                val sameTimeWindow = !isVideo || lockedTimeSec == null ||
+                                    abs(lockedTimeSec - spec.timestampSec) <= 1.0
+                                sameTimeWindow && GalleryRepository.computeIoU(lockedBox, spec.bboxNorm) >= 0.45f
+                            }
                             if (overlapsLocked) continue
 
+                            // R20: Reuse existing keyframe near timestamp instead of duplicating video segments
                             val segmentId = if (isVideo) {
-                                repository.dao.insertVideoSegment(
-                                    VideoSegmentEntity(
-                                        mediaId = item.id,
-                                        segmentType = "keyframe",
-                                        startSec = spec.timestampSec,
-                                        endSec = spec.timestampSec + 1.0,
-                                        visualLabels = labelCsv.ifBlank { null }
+                                repository.dao.findKeyframeNearTime(item.id, spec.timestampSec)?.id
+                                    ?: repository.dao.insertVideoSegment(
+                                        VideoSegmentEntity(
+                                            mediaId = item.id,
+                                            segmentType = "keyframe",
+                                            startSec = spec.timestampSec,
+                                            endSec = spec.timestampSec + 1.0,
+                                            visualLabels = labelCsv.ifBlank { null },
+                                            source = "machine"
+                                        )
                                     )
+                            } else null
+
+                            val validDesc = spec.descriptor.takeIf { isValidFaceDescriptor(it) }
+                            val matchedPerson = if (validDesc != null) {
+                                findBestMatchingPerson(
+                                    descriptor = validDesc,
+                                    people = allPeople,
+                                    rejections = rejections,
+                                    coOccurringUuids = assignedInThisMedia
                                 )
                             } else null
 
-                            val matchedPerson = findBestMatchingPerson(
-                                descriptor = spec.descriptor,
-                                people = allPeople,
-                                rejections = rejections,
-                                coOccurringUuids = assignedInThisMedia
-                            )
                             val assignedPersonId = if (matchedPerson != null) {
                                 assignedInThisMedia.add(matchedPerson.personUuid)
                                 matchedPerson.id
@@ -908,7 +980,8 @@ class OnDeviceAnalyzer(
                                         personUuid = newUuid,
                                         editRevision = 0,
                                         displayName = null,
-                                        mobileCentroidJson = floatArrayToJson(spec.descriptor),
+                                        // AI-NEW-H2: Never store an all-zero descriptor as a person's centroid
+                                        mobileCentroidJson = validDesc?.let { floatArrayToJson(it) },
                                         updatedAt = now
                                     )
                                 )
@@ -930,9 +1003,17 @@ class OnDeviceAnalyzer(
                                     confidence = 0.85f,
                                     qualityScore = spec.qualityScore,
                                     manualLock = false,
-                                    faceDescriptorJson = floatArrayToJson(spec.descriptor)
+                                    faceDescriptorJson = validDesc?.let { floatArrayToJson(it) }
                                 )
                             )
+
+                            // AI-NEW-H2: Maintain L2-normalized running average centroid from valid non-zero faces
+                            if (matchedPerson != null && validDesc != null) {
+                                updatePersonCentroidRunningAverage(assignedPersonId, now)?.let { refreshed ->
+                                    val idx = allPeople.indexOfFirst { it.id == refreshed.id }
+                                    if (idx >= 0) allPeople[idx] = refreshed
+                                }
+                            }
 
                             val refCrops = repository.dao.getRefCropsForPerson(assignedPersonId)
                             if (refCrops.size < 3 && spec.cropBitmap != null) {
@@ -952,11 +1033,23 @@ class OnDeviceAnalyzer(
                         repository.dao.upsertProcessingStatus(
                             ProcessingStatusEntity(
                                 mediaId = item.id,
-                                stage = "faces",
+                                stage = "local_face",
                                 state = "done",
                                 producerVersion = "mlkit_face_v2",
                                 settingsDigest = "min_0.08_grad_geom_0.93",
                                 reason = if (detectedFaceSpecs.isEmpty()) "No faces detected" else null,
+                                updatedAt = now
+                            )
+                        )
+                    } else if (!enableFaces) {
+                        repository.dao.upsertProcessingStatus(
+                            ProcessingStatusEntity(
+                                mediaId = item.id,
+                                stage = "local_face",
+                                state = "skipped",
+                                producerVersion = "mlkit_face_v2",
+                                settingsDigest = "disabled",
+                                reason = "Face analysis disabled",
                                 updatedAt = now
                             )
                         )
@@ -980,12 +1073,47 @@ class OnDeviceAnalyzer(
         val cropBitmap: Bitmap?
     )
 
+    private suspend fun updatePersonCentroidRunningAverage(
+        personId: Long,
+        nowUtc: String
+    ): PersonEntity? {
+        val person = repository.dao.getPersonById(personId) ?: return null
+        val descriptors = repository.dao.getFacesForPerson(personId)
+            .mapNotNull { jsonToFloatArray(it.faceDescriptorJson) }
+            .filter { isValidFaceDescriptor(it) }
+        if (descriptors.isEmpty()) return person
+        val dims = descriptors.first().size
+        val sum = FloatArray(dims)
+        var count = 0
+        for (vec in descriptors) {
+            if (vec.size != dims) continue
+            for (i in 0 until dims) sum[i] += vec[i]
+            count++
+        }
+        if (count == 0) return person
+        var normSq = 0f
+        for (i in 0 until dims) {
+            sum[i] /= count.toFloat()
+            normSq += sum[i] * sum[i]
+        }
+        val norm = sqrt(normSq)
+        if (norm <= 1e-6f) return person
+        for (i in 0 until dims) sum[i] /= norm
+        val updated = person.copy(
+            mobileCentroidJson = floatArrayToJson(sum),
+            updatedAt = nowUtc
+        )
+        repository.dao.updatePerson(updated)
+        return updated
+    }
+
     private fun findBestMatchingPerson(
         descriptor: FloatArray,
         people: List<PersonEntity>,
         rejections: List<PersonRejectionEntity>,
         coOccurringUuids: Set<String>
     ): PersonEntity? {
+        if (!isValidFaceDescriptor(descriptor)) return null
         var best: PersonEntity? = null
         var bestSim = -1f
         var secondBestSim = -1f
@@ -1000,6 +1128,7 @@ class OnDeviceAnalyzer(
             if (rejectedAgainstCo) continue
 
             val centroid = jsonToFloatArray(p.mobileCentroidJson) ?: continue
+            if (!isValidFaceDescriptor(centroid)) continue
             val sim = cosineSimilarity(descriptor, centroid)
             if (sim > bestSim) {
                 secondBestSim = bestSim
@@ -1022,10 +1151,9 @@ class OnDeviceAnalyzer(
     }
 
     /**
-     * Offline-first GPS reverse geocoder (Audit1 #19): checks built-in major Indian & global city
-     * coordinates within 45 km with zero network dependency, falling back to platform Geocoder if present.
+     * Strictly offline GPS reverse geocoder (Other Issue C): matches against the bundled city
+     * gazetteer within 45 km with ZERO network calls (no platform Geocoder fallback).
      */
-    @Suppress("DEPRECATION")
     private fun resolvePlaceFromCoordsOffline(lat: Double, lon: Double): String? {
         if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
         var bestCity: String? = null
@@ -1037,21 +1165,14 @@ class OnDeviceAnalyzer(
                 bestCity = city.name
             }
         }
-        if (bestCity != null) return bestCity
-        return try {
-            if (Geocoder.isPresent()) {
-                val geocoder = Geocoder(context, Locale.getDefault())
-                val list = geocoder.getFromLocation(lat, lon, 1)
-                val addr = list?.firstOrNull()
-                addr?.locality?.takeIf { it.isNotBlank() }
-                    ?: addr?.subAdminArea?.takeIf { it.isNotBlank() }
-                    ?: addr?.adminArea?.takeIf { it.isNotBlank() }
-            } else null
-        } catch (_: Exception) {
-            null
-        }
+        return bestCity
     }
 
+    /**
+     * Infers place from a temporally close geotagged photo (<= 2h), or from the album name ONLY
+     * when the album name explicitly matches a known geographic place in the offline gazetteer
+     * (AI-NEW-M4: prevents albums like "Wedding" or "Receipts" from polluting place names).
+     */
     private suspend fun inferNearbyOrAlbumPlace(captureUtc: String?, albumName: String): String? {
         if (!captureUtc.isNullOrBlank()) {
             val targetEpoch = parseUtcIsoToEpochSec(captureUtc)
@@ -1067,16 +1188,7 @@ class OnDeviceAnalyzer(
                 if (nearby != null) return nearby.second
             }
         }
-        val genericAlbums = setOf(
-            "camera", "selected photos", "screenshots", "whatsapp images", "whatsapp video",
-            "download", "downloads", "dcim", "pictures", "videos", "movies", "recents"
-        )
-        val cleanAlbum = albumName.trim()
-        if (cleanAlbum.isNotBlank() && cleanAlbum.lowercase() !in genericAlbums) {
-            val stripped = cleanAlbum.replace(Regex("""\b(19|20)\d{2}\b"""), "").trim()
-            if (stripped.length >= 3) return stripped
-        }
-        return null
+        return matchKnownPlaceFromAlbumName(albumName)
     }
 
     private fun parseUtcIsoToEpochSec(iso: String?): Long? {
@@ -1122,7 +1234,8 @@ class OnDeviceAnalyzer(
     }
 
     private fun saveFaceCrop(faceUuid: String, crop: Bitmap): File {
-        val dir = File(context.cacheDir, "thumbnails").apply { mkdirs() }
+        // AI-NEW-M1: Store face ref crops under durable filesDir rather than evictable cacheDir
+        val dir = File(context.filesDir, "face_crops").apply { mkdirs() }
         val outFile = File(dir, "face_$faceUuid.jpg")
         FileOutputStream(outFile).use { fos ->
             crop.compress(Bitmap.CompressFormat.JPEG, 82, fos)
@@ -1157,6 +1270,7 @@ class OnDeviceAnalyzer(
     /**
      * Compact 72-d face descriptor combining an 8x8 luminance gradient map (64 dims, lighting-invariant)
      * plus 8 normalized ML Kit facial landmark geometry ratios (eye distance, nose offset, mouth width).
+     * Returns an empty FloatArray when cropping fails so callers never store an all-zero centroid.
      */
     private fun computeCompactFaceDescriptor(
         src: Bitmap,
@@ -1166,7 +1280,7 @@ class OnDeviceAnalyzer(
         y2: Float,
         face: Face? = null
     ): FloatArray {
-        val crop = cropSafeFace(src, x1, y1, x2, y2) ?: return FloatArray(72) { 0f }
+        val crop = cropSafeFace(src, x1, y1, x2, y2) ?: return FloatArray(0)
         val small = Bitmap.createScaledBitmap(crop, 9, 9, true)
         val lum = Array(9) { y ->
             FloatArray(9) { x -> luminance(small.getPixel(x, y)) / 255f }
@@ -1343,6 +1457,8 @@ class OnDeviceAnalyzer(
             OfflineCity("Ayodhya", 26.7922, 82.1998),
             OfflineCity("Varanasi", 25.3176, 82.9739),
             OfflineCity("New Delhi", 28.6139, 77.2090),
+            OfflineCity("Noida", 28.5355, 77.3910),
+            OfflineCity("Gurugram", 28.4595, 77.0266),
             OfflineCity("Mumbai", 19.0760, 72.8777),
             OfflineCity("Bengaluru", 12.9716, 77.5946),
             OfflineCity("Jaipur", 26.9124, 75.7873),
@@ -1353,27 +1469,115 @@ class OnDeviceAnalyzer(
             OfflineCity("Hyderabad", 17.3850, 78.4867),
             OfflineCity("Pune", 18.5204, 73.8567),
             OfflineCity("Lucknow", 26.8467, 80.9462),
+            OfflineCity("Kanpur", 26.4499, 80.3319),
+            OfflineCity("Patna", 25.5941, 85.1376),
+            OfflineCity("Bhopal", 23.2599, 77.4126),
+            OfflineCity("Indore", 22.7196, 75.8577),
+            OfflineCity("Nagpur", 21.1458, 79.0882),
+            OfflineCity("Surat", 21.1702, 72.8311),
+            OfflineCity("Vadodara", 22.3072, 73.1812),
+            OfflineCity("Mysuru", 12.2958, 76.6394),
+            OfflineCity("Coimbatore", 11.0168, 76.9558),
+            OfflineCity("Madurai", 9.9252, 78.1198),
+            OfflineCity("Visakhapatnam", 17.6868, 83.2185),
+            OfflineCity("Bhubaneswar", 20.2961, 85.8245),
+            OfflineCity("Puri", 19.8135, 85.8312),
+            OfflineCity("Guwahati", 26.1445, 91.7362),
+            OfflineCity("Dehradun", 30.3165, 78.0322),
+            OfflineCity("Mussoorie", 30.4598, 78.0644),
+            OfflineCity("Nainital", 29.3919, 79.4542),
             OfflineCity("Rishikesh", 30.0869, 78.2676),
             OfflineCity("Shimla", 31.1048, 77.1734),
             OfflineCity("Manali", 32.2432, 77.1892),
+            OfflineCity("Dharamshala", 32.2190, 76.3234),
+            OfflineCity("Leh", 34.1526, 77.5771),
             OfflineCity("Udaipur", 24.5854, 73.7125),
+            OfflineCity("Jodhpur", 26.2389, 73.0243),
+            OfflineCity("Jaisalmer", 26.9157, 70.9083),
             OfflineCity("Amritsar", 31.6340, 74.8723),
             OfflineCity("Kochi", 9.9312, 76.2673),
+            OfflineCity("Munnar", 10.0889, 77.0595),
+            OfflineCity("Ooty", 11.4102, 76.6950),
             OfflineCity("Ahmedabad", 23.0225, 72.5714),
             OfflineCity("Chandigarh", 30.7333, 76.7794),
             OfflineCity("Prayagraj", 25.4358, 81.8463),
             OfflineCity("Haridwar", 29.9457, 78.1642),
+            OfflineCity("Mathura", 27.4924, 77.6737),
+            OfflineCity("Vrindavan", 27.5650, 77.6593),
             OfflineCity("Darjeeling", 27.0410, 88.2663),
+            OfflineCity("Gangtok", 27.3389, 88.6065),
+            OfflineCity("Shillong", 25.5788, 91.8933),
             OfflineCity("Srinagar", 34.0837, 74.7973),
             OfflineCity("London", 51.5074, -0.1278),
             OfflineCity("New York", 40.7128, -74.0060),
+            OfflineCity("Los Angeles", 34.0522, -118.2437),
+            OfflineCity("Chicago", 41.8781, -87.6298),
+            OfflineCity("Toronto", 43.6532, -79.3832),
             OfflineCity("Paris", 48.8566, 2.3522),
+            OfflineCity("Rome", 41.9028, 12.4964),
+            OfflineCity("Zurich", 47.3769, 8.5417),
             OfflineCity("Tokyo", 35.6762, 139.6503),
+            OfflineCity("Bangkok", 13.7563, 100.5018),
+            OfflineCity("Bali", -8.4095, 115.1889),
             OfflineCity("Singapore", 1.3521, 103.8198),
             OfflineCity("Dubai", 25.2048, 55.2708),
             OfflineCity("San Francisco", 37.7749, -122.4194),
-            OfflineCity("Sydney", -33.8688, 151.2093)
+            OfflineCity("Sydney", -33.8688, 151.2093),
+            OfflineCity("Melbourne", -37.8136, 144.9631)
         )
+
+        private val GAZETTEER_EXTRA_PLACES = mapOf(
+            "delhi" to "New Delhi",
+            "bangalore" to "Bengaluru",
+            "bombay" to "Mumbai",
+            "calcutta" to "Kolkata",
+            "madras" to "Chennai",
+            "banaras" to "Varanasi",
+            "kashi" to "Varanasi",
+            "allahabad" to "Prayagraj",
+            "ladakh" to "Leh",
+            "kashmir" to "Srinagar",
+            "kerala" to "Kerala",
+            "rajasthan" to "Rajasthan",
+            "himachal" to "Himachal",
+            "uttarakhand" to "Uttarakhand",
+            "sikkim" to "Sikkim",
+            "andaman" to "Andaman",
+            "coorg" to "Coorg",
+            "lonavala" to "Lonavala",
+            "mahabaleshwar" to "Mahabaleshwar",
+            "mount abu" to "Mount Abu"
+        )
+
+        internal fun isValidFaceDescriptor(vec: FloatArray?): Boolean =
+            vec != null && vec.isNotEmpty() && vec.any { it.isFinite() && abs(it) > 1e-5f }
+
+        /**
+         * Returns a canonical place name ONLY when [albumName] matches a known geographic place in
+         * the offline gazetteer (whole-word match), preventing non-place folders like "Wedding",
+         * "Birthday", or "Receipts" from polluting `place_name` (AI-NEW-M4).
+         */
+        internal fun matchKnownPlaceFromAlbumName(albumName: String): String? {
+            val tokens = albumName.lowercase()
+                .replace(Regex("""[^\p{L}\p{M}\p{Nd}\s]+"""), " ")
+                .trim()
+                .split(Regex("""\s+"""))
+                .filter { it.isNotBlank() }
+            if (tokens.isEmpty()) return null
+            val normalizedPhrase = tokens.joinToString(" ")
+            for (city in OFFLINE_CITY_CATALOG) {
+                val cityTokens = city.name.lowercase()
+                if (Regex("""(?<!\p{L})${Regex.escape(cityTokens)}(?!\p{L})""").containsMatchIn(normalizedPhrase)) {
+                    return city.name
+                }
+            }
+            for ((alias, canonical) in GAZETTEER_EXTRA_PLACES) {
+                if (Regex("""(?<!\p{L})${Regex.escape(alias)}(?!\p{L})""").containsMatchIn(normalizedPhrase)) {
+                    return canonical
+                }
+            }
+            return null
+        }
 
         private fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
             val r = 6371.0

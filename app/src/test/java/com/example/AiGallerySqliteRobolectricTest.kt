@@ -357,6 +357,7 @@ class AiGallerySqliteRobolectricTest {
                   "ocr_text": "Haldiram Sweets & Restaurant | GST Invoice | Total ₹850",
                   "mood_tags": "smiling, happy",
                   "embedding_model": "google/embeddinggemma-2",
+                  "embedding_revision": "embeddinggemma-2-multimodal-v1",
                   "embedding_dims": 256,
                   "embedding_b64": "$itemVecB64"
                 }
@@ -519,6 +520,7 @@ class AiGallerySqliteRobolectricTest {
                   "visual_labels": "restaurant, birthday dinner, sweets, family",
                   "ocr_text": "Haldiram Sweets & Restaurant | GST Total ₹1250",
                   "embedding_model": "google/embeddinggemma-2",
+                  "embedding_revision": "embeddinggemma-2-multimodal-v1",
                   "embedding_dims": 768,
                   "embedding_b64": "$pcVecB64"
                 }

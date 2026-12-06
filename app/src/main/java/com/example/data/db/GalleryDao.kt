@@ -62,14 +62,13 @@ interface GalleryDao {
     suspend fun getPendingMediaItems(): List<MediaItemEntity>
 
     /**
-     * Finds all eligible items that still need on-device visual/face/FTS analysis — including items
-     * marked pending OR any mobile_draft items interrupted before their visual stage finished.
+     * Finds all eligible items that still need on-device visual or face analysis — including items
+     * marked pending, mobile_draft, or even pc_hd/pc_partial if local face detection has not run yet.
      */
     @Query(
         """
         SELECT mi.* FROM media_items mi
         WHERE mi.index_tier != 'excluded'
-          AND mi.index_tier != 'pc_hd'
           AND EXISTS (
               SELECT 1 FROM media_copies mc
               WHERE mc.media_id = mi.id
@@ -80,23 +79,49 @@ interface GalleryDao {
                     WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
                 )
           )
+          AND NOT EXISTS (
+              SELECT 1 FROM processing_status ps
+              WHERE ps.media_id = mi.id AND ps.stage = 'visual' AND ps.state = 'failed_permanent'
+          )
           AND (
               mi.index_tier = 'pending_pc_sync'
               OR NOT EXISTS (
                   SELECT 1 FROM processing_status ps
-                  WHERE ps.media_id = mi.id AND ps.stage = 'visual' AND ps.state = 'done'
+                  WHERE ps.media_id = mi.id AND ps.stage = 'visual' AND ps.state IN ('done', 'skipped')
+              )
+              OR NOT EXISTS (
+                  SELECT 1 FROM processing_status ps
+                  WHERE ps.media_id = mi.id AND ps.stage IN ('local_face', 'faces') AND ps.state IN ('done', 'skipped')
               )
           )
         """
     )
     suspend fun getItemsNeedingLocalAnalysis(): List<MediaItemEntity>
 
+    /**
+     * Selects eligible items missing a compatible visual embedding (image / video_frame) so
+     * an OCR-only or transcript-only text vector never blocks visual embedding backfill (R22).
+     */
     @Query(
         """
         SELECT mi.* FROM media_items mi
         WHERE mi.index_tier != 'excluded'
+          AND EXISTS (
+              SELECT 1 FROM media_copies mc
+              WHERE mc.media_id = mi.id
+                AND mc.accessible = 1
+                AND mc.copy_removal_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM excluded_albums ea
+                    WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+                )
+          )
           AND NOT EXISTS (
-              SELECT 1 FROM media_embeddings me WHERE me.media_id = mi.id
+              SELECT 1 FROM media_embeddings me
+              WHERE me.media_id = mi.id
+                AND me.modality IN ('image', 'video_frame')
+                AND me.model_id = 'google/embeddinggemma-2'
+                AND me.model_revision = 'embeddinggemma-2-multimodal-v1'
           )
         """
     )
@@ -340,8 +365,13 @@ interface GalleryDao {
             mc.bucket_id AS bucketId,
             MAX(mc.album) AS albumName,
             COUNT(*) AS itemCount,
-            SUM(CASE WHEN mi.index_tier IN ('mobile_draft', 'pc_hd') THEN 1 ELSE 0 END) AS indexedCount,
-            MAX(mc.mobile_uri) AS coverUri,
+            SUM(CASE WHEN mi.index_tier IN ('mobile_draft', 'pc_partial', 'pc_hd') THEN 1 ELSE 0 END) AS indexedCount,
+            (SELECT mc2.mobile_uri FROM media_copies mc2
+             WHERE mc2.volume_name = mc.volume_name
+               AND mc2.bucket_id = mc.bucket_id
+               AND mc2.accessible = 1
+               AND mc2.copy_removal_state = 'active'
+             ORDER BY mc2.modified_epoch DESC, mc2.mobile_uri ASC LIMIT 1) AS coverUri,
             CASE WHEN EXISTS (
                 SELECT 1 FROM excluded_albums ea
                 WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
@@ -395,6 +425,15 @@ interface GalleryDao {
     @Query("DELETE FROM video_segments WHERE media_id = :mediaId AND segment_type = :segmentType")
     suspend fun deleteSegmentsByTypeForMedia(mediaId: Long, segmentType: String)
 
+    @Query("DELETE FROM video_segments WHERE media_id = :mediaId AND segment_type = 'utterance' AND source != 'manual'")
+    suspend fun deleteMachineUtterancesForMedia(mediaId: Long)
+
+    @Query("SELECT * FROM video_segments WHERE segment_type = 'utterance' AND source = 'manual'")
+    suspend fun getAllManualUtterances(): List<VideoSegmentEntity>
+
+    @Query("SELECT * FROM video_segments WHERE media_id = :mediaId AND segment_type = 'keyframe' AND ABS(start_sec - :startSec) <= 0.25 LIMIT 1")
+    suspend fun findKeyframeNearTime(mediaId: Long, startSec: Double): VideoSegmentEntity?
+
     // --- People & Faces ---
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertPersonRaw(person: PersonEntity): Long
@@ -403,14 +442,26 @@ interface GalleryDao {
     suspend fun insertPerson(person: PersonEntity): Long {
         val existing = getPersonByUuid(person.personUuid)
         if (existing != null) {
-            updatePerson(person.copy(id = existing.id))
+            updatePerson(
+                person.copy(
+                    id = existing.id,
+                    coverFaceId = person.coverFaceId ?: existing.coverFaceId,
+                    mobileCentroidJson = person.mobileCentroidJson ?: existing.mobileCentroidJson
+                )
+            )
             return existing.id
         }
         val inserted = insertPersonRaw(person)
         if (inserted != -1L) return inserted
         val fallback = getPersonByUuid(person.personUuid)
         if (fallback != null) {
-            updatePerson(person.copy(id = fallback.id))
+            updatePerson(
+                person.copy(
+                    id = fallback.id,
+                    coverFaceId = person.coverFaceId ?: fallback.coverFaceId,
+                    mobileCentroidJson = person.mobileCentroidJson ?: fallback.mobileCentroidJson
+                )
+            )
             return fallback.id
         }
         return inserted
@@ -564,7 +615,7 @@ interface GalleryDao {
     @Query("DELETE FROM face_corrections WHERE correction_uuid = :correctionUuid")
     suspend fun deleteFaceCorrectionByUuid(correctionUuid: String)
 
-    @Query("SELECT * FROM face_corrections WHERE file_hash = :fileHash ORDER BY updated_at DESC, correction_uuid DESC")
+    @Query("SELECT * FROM face_corrections WHERE file_hash = :fileHash ORDER BY edit_sequence DESC, updated_at DESC, correction_uuid DESC")
     suspend fun getCorrectionsForFileHash(fileHash: String): List<FaceCorrectionEntity>
 
     @Query("SELECT * FROM face_corrections WHERE person_uuid = :personUuid")
@@ -594,6 +645,12 @@ interface GalleryDao {
     @Query("SELECT EXISTS(SELECT 1 FROM person_rejections WHERE person_a_uuid = :a AND person_b_uuid = :b)")
     suspend fun isPairRejectedCanonical(a: String, b: String): Boolean
 
+    @Query("SELECT * FROM person_rejections WHERE person_a_uuid = :uuid OR person_b_uuid = :uuid")
+    suspend fun getPersonRejectionsForUuid(uuid: String): List<PersonRejectionEntity>
+
+    @Query("DELETE FROM person_rejections WHERE person_a_uuid = :uuid OR person_b_uuid = :uuid")
+    suspend fun deletePersonRejectionsForUuid(uuid: String)
+
     @Query("SELECT * FROM person_rejections")
     suspend fun getAllPersonRejections(): List<PersonRejectionEntity>
 
@@ -605,6 +662,9 @@ interface GalleryDao {
 
     @Query("SELECT * FROM person_ref_crops WHERE person_id = :personId")
     suspend fun getRefCropsForPerson(personId: Long): List<PersonRefCropEntity>
+
+    @Query("UPDATE person_ref_crops SET person_id = :targetPersonId WHERE person_id = :sourcePersonId")
+    suspend fun reassignRefCropsToPerson(sourcePersonId: Long, targetPersonId: Long)
 
     @Query(
         """
@@ -644,6 +704,9 @@ interface GalleryDao {
     @Query("SELECT EXISTS(SELECT 1 FROM excluded_albums WHERE volume_name = :volumeName AND bucket_id = :bucketId)")
     suspend fun isAlbumExcluded(volumeName: String, bucketId: String): Boolean
 
+    @Query("SELECT * FROM excluded_albums WHERE volume_name = :volumeName AND (bucket_id = :bucketId OR bucket_id = :legacyBucketId) LIMIT 1")
+    suspend fun findExcludedAlbumByBucketOrLegacy(volumeName: String, bucketId: String, legacyBucketId: String): ExcludedAlbumEntity?
+
     @Query("SELECT * FROM excluded_albums")
     fun observeExcludedAlbums(): Flow<List<ExcludedAlbumEntity>>
 
@@ -655,6 +718,12 @@ interface GalleryDao {
 
     @Query("SELECT * FROM processing_status WHERE media_id = :mediaId")
     fun observeProcessingStatus(mediaId: Long): Flow<List<ProcessingStatusEntity>>
+
+    @Query("SELECT * FROM processing_status WHERE media_id = :mediaId")
+    suspend fun getProcessingStatusForMedia(mediaId: Long): List<ProcessingStatusEntity>
+
+    @Query("SELECT * FROM processing_status WHERE media_id IN (:mediaIds)")
+    suspend fun getProcessingStatusForMediaIds(mediaIds: List<Long>): List<ProcessingStatusEntity>
 
     @Query("DELETE FROM processing_status WHERE media_id = :mediaId")
     suspend fun deleteProcessingStatusForMedia(mediaId: Long)
@@ -681,25 +750,32 @@ interface GalleryDao {
     @Query("SELECT * FROM sync_batches ORDER BY created_at DESC LIMIT 10")
     fun observeRecentSyncBatches(): Flow<List<SyncBatchEntity>>
 
-    @Query("SELECT * FROM sync_batches WHERE device_id = :deviceId AND batch_id = :batchId LIMIT 1")
-    suspend fun getSyncBatch(deviceId: String, batchId: String): SyncBatchEntity?
+    @Query("SELECT * FROM sync_batches WHERE device_id = :deviceId AND pc_id = :pcId AND batch_id = :batchId LIMIT 1")
+    suspend fun getSyncBatch(deviceId: String, pcId: String, batchId: String): SyncBatchEntity?
 
     @Query(
         """
         SELECT * FROM sync_batches
         WHERE device_id = :deviceId
+          AND pc_id = :pcId
           AND status IN ('receiving', 'processing', 'ready', 'committed')
         ORDER BY created_at DESC
         LIMIT 1
         """
     )
-    suspend fun getLatestOpenSyncBatch(deviceId: String): SyncBatchEntity?
+    suspend fun getLatestOpenSyncBatch(deviceId: String, pcId: String): SyncBatchEntity?
+
+    @Query("UPDATE sync_batches SET status = 'cancelled' WHERE device_id = :deviceId AND status = 'receiving'")
+    suspend fun cancelReceivingBatchesForDevice(deviceId: String)
+
+    @Query("UPDATE sync_batches SET status = 'cancelled' WHERE pc_id = :pcId AND status = 'receiving'")
+    suspend fun cancelReceivingBatchesForPc(pcId: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSyncUpload(upload: SyncUploadEntity)
 
-    @Query("SELECT * FROM sync_uploads WHERE device_id = :deviceId AND batch_id = :batchId")
-    suspend fun getSyncUploadsForBatch(deviceId: String, batchId: String): List<SyncUploadEntity>
+    @Query("SELECT * FROM sync_uploads WHERE device_id = :deviceId AND pc_id = :pcId AND batch_id = :batchId")
+    suspend fun getSyncUploadsForBatch(deviceId: String, pcId: String, batchId: String): List<SyncUploadEntity>
 
     // --- EmbeddingGemma 2 Multimodal Vectors ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -718,6 +794,26 @@ interface GalleryDao {
         SELECT me.* FROM media_embeddings me
         INNER JOIN media_items mi ON me.media_id = mi.id
         WHERE mi.index_tier != 'excluded'
+          AND me.model_id = :modelId
+          AND me.model_revision = :modelRevision
+        ORDER BY me.id ASC
+        LIMIT :limit OFFSET :offset
+        """
+    )
+    suspend fun getEligibleEmbeddingsPage(
+        modelId: String,
+        modelRevision: String,
+        limit: Int,
+        offset: Int
+    ): List<MediaEmbeddingEntity>
+
+    @Query(
+        """
+        SELECT me.* FROM media_embeddings me
+        INNER JOIN media_items mi ON me.media_id = mi.id
+        WHERE mi.index_tier != 'excluded'
+          AND me.model_id = 'google/embeddinggemma-2'
+          AND me.model_revision = 'embeddinggemma-2-multimodal-v1'
         """
     )
     suspend fun getAllEligibleEmbeddings(): List<MediaEmbeddingEntity>
@@ -725,6 +821,12 @@ interface GalleryDao {
     @Query("DELETE FROM media_embeddings WHERE media_id = :mediaId")
     suspend fun deleteEmbeddingsForMedia(mediaId: Long)
 
-    @Query("SELECT COUNT(DISTINCT media_id) FROM media_embeddings")
+    @Query(
+        """
+        SELECT COUNT(DISTINCT media_id) FROM media_embeddings
+        WHERE model_id = 'google/embeddinggemma-2'
+          AND model_revision = 'embeddinggemma-2-multimodal-v1'
+        """
+    )
     fun observeEmbeddedMediaCount(): Flow<Int>
 }

@@ -219,16 +219,17 @@ class GalleryRepository(
     // --- Album Privacy Exclusion (Atomic Purge + Cover Face Replenishment) ---
 
     /**
-     * Marks `(deviceId, volumeName, bucketId)` excluded and atomically purges derived search data
-     * for every media item that has NO remaining eligible copy in another non-excluded album.
-     * Preserves local `media_copies`, authored `memory_notes`, and durable `face_corrections`.
+     * Marks `(deviceId, volumeName, bucketId)` excluded and hides its media from search, timeline,
+     * people, and PC sync. Reversible by default (`purgeDerivedData = false`) so re-including the
+     * album immediately restores derived index/PC-HD state; explicit purge still wipes derived rows
+     * while preserving local `media_copies`, authored `memory_notes`, and durable `face_corrections`.
      */
     suspend fun excludeAlbum(
         deviceId: String,
         volumeName: String,
         bucketId: String,
         albumName: String,
-        purgeDerivedData: Boolean = true
+        purgeDerivedData: Boolean = false
     ) = withContext(Dispatchers.IO) {
         val now = nowUtcIso()
         database.withTransaction {
@@ -293,6 +294,8 @@ class GalleryRepository(
             for (personId in affectedPersonIds) {
                 replenishPersonCoverAndCrops(personId, now)
             }
+            // 5. Invalidate any in-progress receiving sync batches so newly excluded items are never resumed
+            dao.cancelReceivingBatchesForDevice(deviceId)
         }
     }
 
@@ -332,12 +335,14 @@ class GalleryRepository(
     suspend fun replenishPersonCoverAndCrops(personId: Long, nowUtc: String) {
         val person = dao.getPersonById(personId) ?: return
         val eligibleFaces = dao.getEligibleFacesForPerson(personId)
-        val eligibleFaceUuids = eligibleFaces.map { it.faceUuid }.toSet()
+        val allPersonFaceUuids = dao.getFacesForPerson(personId).map { it.faceUuid }.toSet()
 
-        // Prune stale reference crops whose source face is no longer active/eligible
+        // Prune ref crops whose underlying face row no longer exists or has a blank path.
+        // Ref crops for temporarily hidden/excluded copies stay on disk (filtered by SQL eligibility queries)
+        // so restoring a copy or re-including an album never permanently destroys crops (DATA-NEW-LOW-12).
         val existingCrops = dao.getRefCropsForPerson(personId)
         for (crop in existingCrops) {
-            if (crop.sourceFaceUuid == null || crop.sourceFaceUuid !in eligibleFaceUuids || crop.cropPath.isBlank()) {
+            if (crop.sourceFaceUuid == null || crop.sourceFaceUuid !in allPersonFaceUuids || crop.cropPath.isBlank()) {
                 dao.deleteRefCropById(crop.id)
                 deleteCachedCropFile(crop.cropPath)
             }
@@ -470,7 +475,8 @@ class GalleryRepository(
                         personUuid = personUuid,
                         action = "assign",
                         status = "applied",
-                        updatedAt = now
+                        updatedAt = now,
+                        editSequence = nextEditSequence()
                     )
                 )
             }
@@ -535,6 +541,19 @@ class GalleryRepository(
                 }
                 if (srcCorrections.isNotEmpty()) {
                     dao.migrateCorrectionsPersonUuid(src.personUuid, target.personUuid, now)
+                }
+                // Migrate person_ref_crops to target person BEFORE deleting src so JPEGs are never orphaned (DATA-NEW-MED-2)
+                dao.reassignRefCropsToPerson(src.id, targetPersonId)
+                // Migrate person_rejections from retired UUID -> target UUID, skipping self-pairs (DATA-NEW-LOW-11)
+                val srcRejections = dao.getPersonRejectionsForUuid(src.personUuid)
+                for (rej in srcRejections) {
+                    val otherUuid = if (rej.personAUuid == src.personUuid) rej.personBUuid else rej.personAUuid
+                    if (otherUuid != target.personUuid && otherUuid != src.personUuid) {
+                        dao.insertPersonRejection(PersonRejectionEntity.canonical(target.personUuid, otherUuid, rej.createdAt))
+                    }
+                }
+                if (srcRejections.isNotEmpty()) {
+                    dao.deletePersonRejectionsForUuid(src.personUuid)
                 }
                 dao.reassignAllFacesFromPerson(src.id, targetPersonId)
                 dao.deletePersonById(src.id)
@@ -616,7 +635,8 @@ class GalleryRepository(
                     personUuid = newPerson?.personUuid,
                     action = if (newPersonId != null) "assign" else "unassign",
                     status = "applied",
-                    updatedAt = now
+                    updatedAt = now,
+                    editSequence = nextEditSequence()
                 )
             )
             face.personId?.let { replenishPersonCoverAndCrops(it, now) }
@@ -711,11 +731,40 @@ class GalleryRepository(
                         val oldManualLock = obj.getBoolean("oldManualLock")
                         dao.updateFace(face.copy(personId = oldPid, manualLock = oldManualLock))
 
-                        // Delete/supersede the durable FaceCorrection written by the undone reassignment
-                        // so later PC sync reconciliation never reapplies the change the user just undid.
+                        // Persist a durable 'reverted' tombstone with a newer monotonic editSequence (R05/R18)
+                        // so restoring an older pre-undo backup NEVER resurrects the undone face assignment.
                         val corrUuid = obj.optString("correctionUuid", "")
                         if (corrUuid.isNotBlank()) {
-                            dao.deleteFaceCorrectionByUuid(corrUuid)
+                            val existingCorr = dao.getFaceCorrectionByUuid(corrUuid)
+                            val undoSeq = nextEditSequence()
+                            if (existingCorr != null) {
+                                dao.upsertFaceCorrection(
+                                    existingCorr.copy(
+                                        status = "reverted",
+                                        updatedAt = now,
+                                        editSequence = undoSeq
+                                    )
+                                )
+                            } else {
+                                val fallbackHash = obj.optString("fileHash", "").ifBlank {
+                                    dao.getMediaItemById(face.mediaId)?.fileHash.orEmpty()
+                                }
+                                if (fallbackHash.isNotBlank()) {
+                                    dao.upsertFaceCorrection(
+                                        FaceCorrectionEntity(
+                                            correctionUuid = corrUuid,
+                                            fileHash = fallbackHash,
+                                            segmentTimeSec = obj.optDouble("segmentTimeSec", 0.0),
+                                            bboxNormJson = obj.optString("bboxNormJson", face.bboxNormJson),
+                                            personUuid = null,
+                                            action = "unassign",
+                                            status = "reverted",
+                                            updatedAt = now,
+                                            editSequence = undoSeq
+                                        )
+                                    )
+                                }
+                            }
                         }
                         if (oldManualLock) {
                             val fileHash = obj.optString("fileHash", "").ifBlank {
@@ -732,7 +781,8 @@ class GalleryRepository(
                                         personUuid = oldPersonUuid,
                                         action = if (oldPid != null) "assign" else "unassign",
                                         status = "applied",
-                                        updatedAt = now
+                                        updatedAt = now,
+                                        editSequence = nextEditSequence()
                                     )
                                 )
                             }
@@ -812,6 +862,8 @@ class GalleryRepository(
                     dao.markEditReverted(editUuid, now)
                 }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {
             return@withContext false
         }
@@ -853,14 +905,14 @@ class GalleryRepository(
             if (matches.size == 1 || (matches.size > 1 && matches[0].second - matches[1].second > 0.15f)) {
                 val bestFace = matches.first().first
                 if (bestFace.id in resolvedFaceIds) {
-                    // A newer correction already resolved this face — supersede the older one cleanly
-                    dao.upsertFaceCorrection(corr.copy(status = "superseded"))
+                    // A newer correction already resolved this face — supersede the older one cleanly without advancing its edit priority
+                    dao.upsertFaceCorrection(corr.copy(status = "superseded", lastReconciledAt = now))
                     continue
                 }
                 val targetPerson = corr.personUuid?.let { dao.getPersonByUuid(it) }
                 if (corr.action == "assign" && targetPerson == null) {
-                    // Never silently unassign a face when the target person does not exist yet
-                    dao.upsertFaceCorrection(corr.copy(status = "needs_review", updatedAt = now))
+                    // Never advance corr.updatedAt or editSequence on failed reconciliation (R19)!
+                    dao.upsertFaceCorrection(corr.copy(status = "needs_review", lastReconciledAt = now))
                     continue
                 }
                 val newPid = when (corr.action) {
@@ -869,11 +921,12 @@ class GalleryRepository(
                     else -> bestFace.personId
                 }
                 dao.updateFace(bestFace.copy(personId = newPid, manualLock = true))
-                // Preserve corr.updatedAt so chronological ordering remains accurate for future restores!
-                dao.upsertFaceCorrection(corr.copy(status = "applied"))
+                // Preserve corr.updatedAt and corr.editSequence so chronological ordering remains immutable
+                dao.upsertFaceCorrection(corr.copy(status = "applied", lastReconciledAt = now))
                 resolvedFaceIds.add(bestFace.id)
             } else {
-                dao.upsertFaceCorrection(corr.copy(status = "needs_review", updatedAt = now))
+                // Unmatched or ambiguous: record lastReconciledAt without advancing authored updatedAt/editSequence (R19)
+                dao.upsertFaceCorrection(corr.copy(status = "needs_review", lastReconciledAt = now))
             }
         }
         rebuildFtsInternal(item.id)
@@ -918,7 +971,8 @@ class GalleryRepository(
                     segmentType = "utterance",
                     startSec = startSec,
                     endSec = maxOf(endSec, startSec + 1.0),
-                    transcript = transcript.trim()
+                    transcript = transcript.trim(),
+                    source = "manual"
                 )
             )
             dao.getMediaItemById(mediaId)?.let { item ->
@@ -931,7 +985,11 @@ class GalleryRepository(
     // --- PC Companion Persistence ---
 
     suspend fun savePairedPc(pc: PairedPcEntity) = withContext(Dispatchers.IO) {
+        val existing = dao.getPairedPc(pc.pcId)
         dao.upsertPairedPc(pc)
+        if (existing != null && existing.selectedAlbumsJson != pc.selectedAlbumsJson) {
+            dao.cancelReceivingBatchesForPc(pc.pcId)
+        }
     }
 
     suspend fun forgetPairedPc(pcId: String) = withContext(Dispatchers.IO) {
@@ -947,6 +1005,13 @@ class GalleryRepository(
     }
 
     companion object {
+        private val editSequenceCounter = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis() * 1000L)
+
+        fun nextEditSequence(): Long {
+            val minSeq = System.currentTimeMillis() * 1000L
+            return editSequenceCounter.updateAndGet { prev -> maxOf(prev + 1L, minSeq) }
+        }
+
         fun hammingDistance64(a: Long, b: Long): Int = java.lang.Long.bitCount(a xor b)
 
         fun parseBbox(json: String?): FloatArray? {

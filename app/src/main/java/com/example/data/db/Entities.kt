@@ -115,7 +115,8 @@ data class VideoSegmentEntity(
     @ColumnInfo(name = "end_sec") val endSec: Double,
     val transcript: String? = null,
     val caption: String? = null,
-    @ColumnInfo(name = "visual_labels") val visualLabels: String? = null
+    @ColumnInfo(name = "visual_labels") val visualLabels: String? = null,
+    @ColumnInfo(name = "source", defaultValue = "'machine'") val source: String = "machine" // "machine" | "manual"
 )
 
 @Entity(
@@ -191,8 +192,10 @@ data class FaceCorrectionEntity(
     @ColumnInfo(name = "bbox_norm_json") val bboxNormJson: String,
     @ColumnInfo(name = "person_uuid") val personUuid: String? = null,
     val action: String, // "assign" | "unassign" | "ignore"
-    val status: String = "applied", // "applied" | "needs_review"
-    @ColumnInfo(name = "updated_at") val updatedAt: String
+    val status: String = "applied", // "applied" | "needs_review" | "reverted" | "superseded"
+    @ColumnInfo(name = "updated_at") val updatedAt: String,
+    @ColumnInfo(name = "edit_sequence", defaultValue = "0") val editSequence: Long = 0L,
+    @ColumnInfo(name = "last_reconciled_at") val lastReconciledAt: String? = null
 )
 
 @Entity(tableName = "person_edit_log")
@@ -316,10 +319,11 @@ data class PairedPcEntity(
 
 @Entity(
     tableName = "sync_batches",
-    primaryKeys = ["device_id", "batch_id"]
+    primaryKeys = ["device_id", "pc_id", "batch_id"]
 )
 data class SyncBatchEntity(
     @ColumnInfo(name = "device_id") val deviceId: String,
+    @ColumnInfo(name = "pc_id", defaultValue = "") val pcId: String = "",
     @ColumnInfo(name = "batch_id") val batchId: String,
     @ColumnInfo(name = "created_at") val createdAt: String,
     val status: String, // "receiving" | "processing" | "ready" | "committed" | "acked" | "cancelled"
@@ -331,18 +335,19 @@ data class SyncBatchEntity(
 
 @Entity(
     tableName = "sync_uploads",
-    primaryKeys = ["device_id", "batch_id", "original_sha256"],
+    primaryKeys = ["device_id", "pc_id", "batch_id", "original_sha256"],
     foreignKeys = [
         ForeignKey(
             entity = SyncBatchEntity::class,
-            parentColumns = ["device_id", "batch_id"],
-            childColumns = ["device_id", "batch_id"],
+            parentColumns = ["device_id", "pc_id", "batch_id"],
+            childColumns = ["device_id", "pc_id", "batch_id"],
             onDelete = ForeignKey.CASCADE
         )
     ]
 )
 data class SyncUploadEntity(
     @ColumnInfo(name = "device_id") val deviceId: String,
+    @ColumnInfo(name = "pc_id", defaultValue = "") val pcId: String = "",
     @ColumnInfo(name = "batch_id") val batchId: String,
     @ColumnInfo(name = "original_sha256") val originalSha256: String,
     @ColumnInfo(name = "payload_sha256") val payloadSha256: String,
@@ -374,7 +379,8 @@ data class SyncUploadEntity(
     indices = [
         Index(value = ["media_id"]),
         Index(value = ["segment_id"]),
-        Index(value = ["media_id", "modality", "segment_key"], unique = true)
+        Index(value = ["media_id", "modality", "segment_key"], unique = true),
+        Index(value = ["model_id", "model_revision"])
     ]
 )
 data class MediaEmbeddingEntity(
@@ -388,6 +394,7 @@ data class MediaEmbeddingEntity(
     @ColumnInfo(name = "segment_key", defaultValue = "-1") val segmentKey: Long = segmentId ?: -1L,
     val modality: String, // "image" | "video_frame" | "audio" | "text"
     @ColumnInfo(name = "model_id") val modelId: String = "google/embeddinggemma-2",
+    @ColumnInfo(name = "model_revision", defaultValue = "embeddinggemma-2-multimodal-v1") val modelRevision: String = "embeddinggemma-2-multimodal-v1",
     val dims: Int,
     @ColumnInfo(name = "vector_blob", typeAffinity = ColumnInfo.BLOB) val vectorBlob: ByteArray,
     @ColumnInfo(name = "updated_at") val updatedAt: String
@@ -401,6 +408,7 @@ data class MediaEmbeddingEntity(
             segmentKey == other.segmentKey &&
             modality == other.modality &&
             modelId == other.modelId &&
+            modelRevision == other.modelRevision &&
             dims == other.dims &&
             vectorBlob.contentEquals(other.vectorBlob) &&
             updatedAt == other.updatedAt
@@ -413,6 +421,7 @@ data class MediaEmbeddingEntity(
         result = 31 * result + segmentKey.hashCode()
         result = 31 * result + modality.hashCode()
         result = 31 * result + modelId.hashCode()
+        result = 31 * result + modelRevision.hashCode()
         result = 31 * result + dims
         result = 31 * result + vectorBlob.contentHashCode()
         result = 31 * result + updatedAt.hashCode()

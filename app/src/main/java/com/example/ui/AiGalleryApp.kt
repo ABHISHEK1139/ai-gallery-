@@ -415,7 +415,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                 val encodedName = Uri.encode(album.albumName)
                                 navController.navigate("album_detail/$encodedBucket?name=$encodedName&excluded=${album.isExcluded}")
                             },
-                            onExcludeAlbum = { album -> viewModel.excludeAlbum(album, purgeDerivedData = true) },
+                            onExcludeAlbum = { album -> viewModel.excludeAlbum(album, purgeDerivedData = false) },
                             onReincludeAlbum = { album -> viewModel.reincludeAlbum(album) },
                             onOpenRemovedItems = { navController.navigate("trash") },
                             onAddPhotosToAlbum = openAddMediaOptions
@@ -546,6 +546,11 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             onRemoveEmbeddingModel = { viewModel.removeEmbeddingModel() },
                             onOpenPairPc = { navController.navigate("pair_pc") },
                             onTriggerSync = { viewModel.triggerPcSync(it) },
+                            onRetryProxyTransfer = { viewModel.triggerPcSync(it) },
+                            onSendOriginalForProxyFailures = { pc, hashes ->
+                                viewModel.triggerPcSync(pc, allowOriginalForHashes = hashes)
+                            },
+                            onDismissProxyFailures = { viewModel.dismissProxyFailures() },
                             onPauseSync = { viewModel.pausePcSync() },
                             onUpdateAutoSync = { pc, auto -> viewModel.updatePcAutoSync(pc, auto) },
                             onUpdateVideoMode = { pc, mode -> viewModel.updatePcVideoMode(pc, mode) },

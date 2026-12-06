@@ -14,8 +14,12 @@ import com.example.data.db.GalleryDatabase
 import com.example.data.prefs.OperatingMode
 import com.example.data.prefs.PreferencesRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Background WorkManager job that ensures Core Phone AI (OCR, scenes, faces & smiles)
@@ -36,13 +40,17 @@ class LocalIndexWorker(
         val db = GalleryDatabase.create(applicationContext)
         val embeddingEngine = EmbeddingGemmaEngine(applicationContext)
         var analyzer: OnDeviceAnalyzer? = null
-        val isPausedCheck: () -> Boolean = {
-            isStopped || try {
-                runBlocking { prefsRepo.preferences.first().localIndexingPaused }
+        val pausedFlag = AtomicBoolean(prefs.localIndexingPaused)
+        val pauseObserverJob: Job = CoroutineScope(Dispatchers.IO).launch {
+            try {
+                prefsRepo.preferences.collect { latest ->
+                    pausedFlag.set(latest.localIndexingPaused)
+                }
+            } catch (_: CancellationException) {
             } catch (_: Exception) {
-                false
             }
         }
+        val isPausedCheck: () -> Boolean = { isStopped || pausedFlag.get() }
         return try {
             val repo = GalleryRepository(db)
             analyzer = OnDeviceAnalyzer(applicationContext, repo, embeddingEngine)
@@ -60,6 +68,7 @@ class LocalIndexWorker(
         } catch (_: Exception) {
             if (runAttemptCount < 3) Result.retry() else Result.failure()
         } finally {
+            pauseObserverJob.cancel()
             analyzer?.close()
             embeddingEngine.closeEngine()
         }

@@ -35,33 +35,11 @@ class FtsIndexManager(private val database: GalleryDatabase) {
         memoryNoteText: String,
         segments: List<VideoSegmentEntity>
     ) {
-        deleteAllForMedia(db, mediaId)
-        // 1. Insert item-level row (segment_id = 0 sentinel for clean non-null indexing)
-        db.execSQL(
-            """
-            INSERT INTO media_fts (
-                media_id, segment_id, place_text, visual_labels_text,
-                caption_text, transcript_text, people_text, memory_note_text
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """.trimIndent(),
-            arrayOf<Any>(
-                mediaId,
-                0L,
-                placeText,
-                visualLabelsText,
-                captionText,
-                "",
-                peopleText,
-                memoryNoteText
-            )
-        )
-        // 2. Insert each video segment row carrying item-level people/place/note context
-        // so segment BM25 ranking never loses person or note relevance.
-        for (segment in segments) {
-            val segTranscript = segment.transcript.orEmpty()
-            val segCaption = segment.caption.orEmpty()
-            val segLabels = segment.visualLabels.orEmpty()
-            if (segTranscript.isBlank() && segCaption.isBlank() && segLabels.isBlank()) continue
+        val startedTx = !db.inTransaction()
+        if (startedTx) db.beginTransaction()
+        try {
+            deleteAllForMedia(db, mediaId)
+            // 1. Insert item-level row (segment_id = 0 sentinel for clean non-null indexing)
             db.execSQL(
                 """
                 INSERT INTO media_fts (
@@ -71,15 +49,44 @@ class FtsIndexManager(private val database: GalleryDatabase) {
                 """.trimIndent(),
                 arrayOf<Any>(
                     mediaId,
-                    segment.id,
+                    0L,
                     placeText,
-                    segLabels.ifBlank { visualLabelsText },
-                    segCaption.ifBlank { captionText },
-                    segTranscript,
+                    visualLabelsText,
+                    captionText,
+                    "",
                     peopleText,
                     memoryNoteText
                 )
             )
+            // 2. Insert each video segment row carrying item-level people/place/note context
+            // so segment BM25 ranking never loses person or note relevance.
+            for (segment in segments) {
+                val segTranscript = segment.transcript.orEmpty()
+                val segCaption = segment.caption.orEmpty()
+                val segLabels = segment.visualLabels.orEmpty()
+                if (segTranscript.isBlank() && segCaption.isBlank() && segLabels.isBlank()) continue
+                db.execSQL(
+                    """
+                    INSERT INTO media_fts (
+                        media_id, segment_id, place_text, visual_labels_text,
+                        caption_text, transcript_text, people_text, memory_note_text
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """.trimIndent(),
+                    arrayOf<Any>(
+                        mediaId,
+                        segment.id,
+                        placeText,
+                        segLabels.ifBlank { visualLabelsText },
+                        segCaption.ifBlank { captionText },
+                        segTranscript,
+                        peopleText,
+                        memoryNoteText
+                    )
+                )
+            }
+            if (startedTx) db.setTransactionSuccessful()
+        } finally {
+            if (startedTx) db.endTransaction()
         }
     }
 

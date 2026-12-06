@@ -1054,7 +1054,7 @@ fun MediaViewerScreen(
                 ExoPlayer.Builder(context).build().apply {
                     setMediaItem(MediaItem.fromUri(Uri.fromFile(clip.exportedFile)))
                     prepare()
-                    playWhenReady = true
+                    playWhenReady = false
                 }
             }
         }

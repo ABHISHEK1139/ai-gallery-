@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -119,26 +118,11 @@ fun SearchScreen(
         }
     }
 
-    val voiceLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val spoken = result.data
-                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-                ?.firstOrNull()
-            if (!spoken.isNullOrBlank()) {
-                voiceFeedbackMessage = null
-                onQueryChange(spoken, true)
-            } else {
-                voiceFeedbackMessage = "Didn't catch any speech — try speaking again or type above."
-            }
-        }
-    }
-
     fun startOnDeviceRecognition() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
             !SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
         ) {
+            voiceFeedbackMessage = "Offline on-device voice pack isn't installed on this phone. Install an offline Android speech pack or type above."
             return
         }
         try {
@@ -212,14 +196,16 @@ fun SearchScreen(
         }
     }
 
+    // Other Issue B: Strictly on-device offline speech recognition ONLY (never fall back to cloud-capable system intents)
+    val voiceEnabled = searchState.voiceCapability.state == VoiceAvailabilityState.ON_DEVICE_READY &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+
     val launchVoiceSearch: () -> Unit = {
         if (isListeningOnDevice) {
             try { activeOnDeviceRecognizer?.stopListening() } catch (_: Exception) {}
             isListeningOnDevice = false
             voiceFeedbackMessage = null
-        } else if (searchState.voiceCapability.state == VoiceAvailabilityState.ON_DEVICE_READY &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-        ) {
+        } else if (voiceEnabled) {
             val hasMic = ContextCompat.checkSelfPermission(
                 context,
                 Manifest.permission.RECORD_AUDIO
@@ -230,23 +216,13 @@ fun SearchScreen(
                 micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
         } else {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PROMPT, "Try: 'didi on a boat' or 'video of bhaiya saying lovely days'")
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            }
-            try {
-                voiceLauncher.launch(intent)
-            } catch (_: Exception) {
-                voiceFeedbackMessage = "Voice recognizer could not open — type above instead."
-                onRefreshVoiceCapability()
-            }
+            voiceFeedbackMessage = "Offline voice pack not available on this phone. Install an offline Android speech pack in Settings, or type above."
+            onRefreshVoiceCapability()
         }
     }
 
     var expandedBurstMediaId by remember { mutableStateOf<Long?>(null) }
 
-    val voiceEnabled = searchState.voiceCapability.state != VoiceAvailabilityState.UNAVAILABLE
     val showBottomVoiceCta = searchState.query.isBlank()
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -360,9 +336,9 @@ fun SearchScreen(
                                 )
                             }
                         }
-                        if (searchState.voiceCapability.state == VoiceAvailabilityState.UNAVAILABLE) {
+                        if (!voiceEnabled) {
                             Text(
-                                text = "Voice search unavailable on this device — type above.",
+                                text = "Offline voice pack not installed on this phone — type above or install an offline Android speech pack.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

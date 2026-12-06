@@ -143,6 +143,16 @@ class UserExperienceRegressionRobolectricTest {
                 updatedAt = now
             )
         )
+        repo.dao.upsertProcessingStatus(
+            ProcessingStatusEntity(
+                mediaId = doneId,
+                stage = "local_face",
+                state = "done",
+                producerVersion = "mlkit_1",
+                settingsDigest = "default",
+                updatedAt = now
+            )
+        )
 
         val needingResume = repo.dao.getItemsNeedingLocalAnalysis()
         val resumeIds = needingResume.map { it.id }.toSet()

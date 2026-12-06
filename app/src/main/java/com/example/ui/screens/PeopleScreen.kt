@@ -388,9 +388,11 @@ fun PersonDetailScreen(
                 }
                 .mapNotNull { cand ->
                     val candCentroid = OnDeviceAnalyzer.jsonToFloatArray(cand.person.mobileCentroidJson)
-                    if (myCentroid != null && candCentroid != null) {
-                        val sim = OnDeviceAnalyzer.cosineSimilarity(myCentroid, candCentroid)
-                        if (sim >= 0.85f) cand to sim else null
+                    if (OnDeviceAnalyzer.isValidFaceDescriptor(myCentroid) &&
+                        OnDeviceAnalyzer.isValidFaceDescriptor(candCentroid)
+                    ) {
+                        val sim = OnDeviceAnalyzer.cosineSimilarity(myCentroid!!, candCentroid!!)
+                        if (sim >= 0.93f) cand to sim else null
                     } else {
                         null
                     }

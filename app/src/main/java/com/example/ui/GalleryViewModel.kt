@@ -88,6 +88,8 @@ data class SyncUiState(
     val pendingPinProbe: PinCertificateProbe? = null,
     val pinProbeError: String? = null,
     val postPairingConsentPc: PairedPcEntity? = null,
+    val proxyFailures: List<com.example.sync.ProxyConversionFailure> = emptyList(),
+    val proxyFailurePcId: String? = null,
     val lastMessage: String? = null
 )
 
@@ -340,7 +342,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 val treeUri = Uri.parse(uriStr)
                 val scan = com.example.media.SafFolderScanner.scanFolderTree(app, treeUri)
                 discovered.addAll(scan.entries)
-                if (scan.scanSucceeded) {
+                if (scan.isComplete) {
                     reconciledRemoved += reconcileDeletedSafCopies(treeUri, scan.entries)
                 }
             } catch (_: Exception) {
@@ -352,6 +354,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 val existing = repository.dao.getMediaCopyByUri(entry.uri.toString())
                 if (existing == null) {
                     true
+                } else if (existing.copyRemovalState != "active") {
+                    // R08: Never reactivate a copy the user explicitly removed from the app or trashed
+                    false
                 } else {
                     val entryModSec = entry.lastModifiedMs / 1000L
                     val modifiedChanged = entryModSec > 0L && existing.modifiedEpoch > 0L && entryModSec != existing.modifiedEpoch
@@ -756,9 +761,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     ) {
         viewModelScope.launch {
             val editUuid = repository.nameOrUpdatePerson(personId, displayName, relationship, isSelf, aliases)
-            _snackbarEvents.emit(
-                SnackbarEvent("Saved ${displayName.ifBlank { "person" }}", undoEditUuid = editUuid.takeIf { it.isNotBlank() })
-            )
+            if (editUuid.isNotBlank()) {
+                _snackbarEvents.emit(
+                    SnackbarEvent("Saved ${displayName.ifBlank { "person" }}", undoEditUuid = editUuid)
+                )
+            } else {
+                emitSnackbar("Could not update person — profile was not found")
+            }
         }
     }
 
@@ -771,8 +780,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         aliases: List<String>
     ) {
         viewModelScope.launch {
-            repository.createAndAssignPerson(mediaId, faceId, displayName, relationship, isSelf, aliases)
-            emitSnackbar("Tagged $displayName")
+            val createdId = repository.createAndAssignPerson(mediaId, faceId, displayName, relationship, isSelf, aliases)
+            if (createdId > 0L) {
+                emitSnackbar("Tagged $displayName")
+            } else {
+                emitSnackbar("Could not tag face on this photo")
+            }
         }
     }
 
@@ -825,7 +838,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     // --- Album Exclusions ---
 
-    fun excludeAlbum(album: AlbumSummary, purgeDerivedData: Boolean = true) {
+    fun excludeAlbum(album: AlbumSummary, purgeDerivedData: Boolean = false) {
         viewModelScope.launch {
             repository.excludeAlbum(
                 deviceId = preferences.value.deviceId,
@@ -1016,7 +1029,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun triggerPcSync(pc: PairedPcEntity) {
+    fun triggerPcSync(
+        pc: PairedPcEntity,
+        allowOriginalForHashes: Set<String> = emptySet()
+    ) {
         if (_syncState.value.isSyncing) return
         val basePcName = pc.pcName.substringBefore(" (").trim()
         val matchedHost = _syncState.value.discoveredHosts.firstOrNull { discovered ->
@@ -1027,11 +1043,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }?.host
 
         syncJob = viewModelScope.launch {
-            _syncState.update { it.copy(isSyncing = true, lastMessage = null) }
+            _syncState.update {
+                it.copy(
+                    isSyncing = true,
+                    lastMessage = null,
+                    proxyFailures = emptyList(),
+                    proxyFailurePcId = null
+                )
+            }
             val outcome = syncClient.syncWithPairedPc(
                 deviceId = preferences.value.deviceId,
                 pc = pc,
-                resolvedHostOverride = matchedHost
+                resolvedHostOverride = matchedHost,
+                allowOriginalForHashes = allowOriginalForHashes
             ) { progress ->
                 _syncState.update { it.copy(progress = progress) }
             }
@@ -1042,9 +1066,21 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     "PC security certificate changed! Transfers blocked for safety. Re-verify or forget PC."
                 is SyncRunOutcome.Error -> outcome.message
             }
-            _syncState.update { it.copy(isSyncing = false, lastMessage = msg) }
+            val failures = (outcome as? SyncRunOutcome.Success)?.proxyFailures.orEmpty()
+            _syncState.update {
+                it.copy(
+                    isSyncing = false,
+                    lastMessage = msg,
+                    proxyFailures = failures,
+                    proxyFailurePcId = if (failures.isNotEmpty()) pc.pcId else null
+                )
+            }
             emitSnackbar(msg)
         }
+    }
+
+    fun dismissProxyFailures() {
+        _syncState.update { it.copy(proxyFailures = emptyList(), proxyFailurePcId = null) }
     }
 
     fun pausePcSync() {

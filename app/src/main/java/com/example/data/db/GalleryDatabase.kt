@@ -26,7 +26,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncUploadEntity::class,
         MediaEmbeddingEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -104,6 +104,84 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Key sync_batches & sync_uploads by destination pc_id so multiple paired PCs never collide
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_batches_new` (
+                        `device_id` TEXT NOT NULL,
+                        `pc_id` TEXT NOT NULL DEFAULT '',
+                        `batch_id` TEXT NOT NULL,
+                        `created_at` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `delta_sha256` TEXT,
+                        `total_items` INTEGER NOT NULL,
+                        `transferred_items` INTEGER NOT NULL,
+                        `processed_items` INTEGER NOT NULL,
+                        PRIMARY KEY(`device_id`, `pc_id`, `batch_id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `sync_batches_new` (`device_id`, `pc_id`, `batch_id`, `created_at`, `status`, `delta_sha256`, `total_items`, `transferred_items`, `processed_items`)
+                    SELECT `device_id`, '', `batch_id`, `created_at`,
+                           CASE WHEN `status` IN ('receiving', 'processing', 'ready') THEN 'cancelled' ELSE `status` END,
+                           `delta_sha256`, `total_items`, `transferred_items`, `processed_items`
+                    FROM `sync_batches`
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_uploads_new` (
+                        `device_id` TEXT NOT NULL,
+                        `pc_id` TEXT NOT NULL DEFAULT '',
+                        `batch_id` TEXT NOT NULL,
+                        `original_sha256` TEXT NOT NULL,
+                        `payload_sha256` TEXT NOT NULL,
+                        `payload_bytes` INTEGER NOT NULL,
+                        `durable_offset` INTEGER NOT NULL,
+                        PRIMARY KEY(`device_id`, `pc_id`, `batch_id`, `original_sha256`),
+                        FOREIGN KEY(`device_id`, `pc_id`, `batch_id`) REFERENCES `sync_batches`(`device_id`, `pc_id`, `batch_id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `sync_uploads_new` (`device_id`, `pc_id`, `batch_id`, `original_sha256`, `payload_sha256`, `payload_bytes`, `durable_offset`)
+                    SELECT `device_id`, '', `batch_id`, `original_sha256`, `payload_sha256`, `payload_bytes`, `durable_offset`
+                    FROM `sync_uploads`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `sync_uploads`")
+                db.execSQL("DROP TABLE `sync_batches`")
+                db.execSQL("ALTER TABLE `sync_batches_new` RENAME TO `sync_batches`")
+                db.execSQL("ALTER TABLE `sync_uploads_new` RENAME TO `sync_uploads`")
+
+                // 2. Add model_revision to media_embeddings & invalidate legacy unverified PC-produced vectors
+                db.execSQL("ALTER TABLE `media_embeddings` ADD COLUMN `model_revision` TEXT NOT NULL DEFAULT 'embeddinggemma-2-multimodal-v1'")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_media_embeddings_model_id_model_revision` ON `media_embeddings` (`model_id`, `model_revision`)")
+                // Remove potentially incompatible PC-produced vectors from earlier companion builds (e.g. MPNet labeled as Gemma)
+                db.execSQL(
+                    """
+                    DELETE FROM `media_embeddings`
+                    WHERE `media_id` IN (SELECT `id` FROM `media_items` WHERE `index_tier` = 'pc_hd')
+                    """.trimIndent()
+                )
+                // Re-queue those items for authentic multimodal PC embedding rebuild without discarding OCR/captions/transcripts/faces
+                db.execSQL("DELETE FROM `processing_status` WHERE `stage` IN ('pc_embedding', 'pc_embeddings', 'pc_hd_upgrade')")
+                db.execSQL("UPDATE `media_items` SET `index_tier` = 'mobile_draft' WHERE `index_tier` = 'pc_hd'")
+
+                // 3. Preserve manually authored spoken captions separately from machine transcripts (R03)
+                db.execSQL("ALTER TABLE `video_segments` ADD COLUMN `source` TEXT NOT NULL DEFAULT 'machine'")
+
+                // 4. Add monotonic edit sequence and separate reconciliation timestamp on face_corrections (R18, R19)
+                db.execSQL("ALTER TABLE `face_corrections` ADD COLUMN `edit_sequence` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `face_corrections` ADD COLUMN `last_reconciled_at` TEXT")
+            }
+        }
+
         @Volatile
         private var sharedInstance: GalleryDatabase? = null
         private val ftsLock = Any()
@@ -140,7 +218,7 @@ abstract class GalleryDatabase : RoomDatabase() {
                 Room.databaseBuilder(appContext, GalleryDatabase::class.java, DB_NAME)
             }
             dbInstance = builder
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .addCallback(callback)
                 .build()
             return dbInstance

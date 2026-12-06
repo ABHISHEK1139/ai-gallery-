@@ -243,7 +243,8 @@ class AiGalleryUnitTest {
         assertTrue(script.contains("/sync/pull-delta"))
         assertTrue(script.contains("/sync/ack"))
         assertTrue(script.contains("google/embeddinggemma-2"))
-        assertTrue(script.contains("google/gemma-4-e4b-it"))
+        assertTrue(script.contains("embeddinggemma-2-multimodal-v1"))
+        assertTrue(script.contains("PaddleOCR"))
         assertTrue(script.contains("faster-whisper-large-v3-turbo"))
         // Built-in local Web UI, zero-command bootstrap & strict multi-member family isolation
         assertTrue(script.contains("_bootstrap_self_managed_venv"))

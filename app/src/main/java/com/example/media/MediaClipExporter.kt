@@ -48,8 +48,8 @@ object VoiceAvailabilityChecker {
         if (standardAvailable) {
             return VoiceCapabilityInfo(
                 state = VoiceAvailabilityState.SYSTEM_RECOGNIZER_AVAILABLE,
-                statusLabel = "Device voice available",
-                guidance = "On-device pack not detected yet; you can download offline Hindi/English speech in Android Settings, or type anytime."
+                statusLabel = "Offline voice pack needed",
+                guidance = "Cloud voice fallback is disabled for privacy. Install an offline Android speech pack in Settings, or type anytime."
             )
         }
         return VoiceCapabilityInfo(

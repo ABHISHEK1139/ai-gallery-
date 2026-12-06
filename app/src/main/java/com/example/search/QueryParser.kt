@@ -96,7 +96,8 @@ class QueryParser {
         val personSlots = mutableListOf<PersonSlot>()
         val matchedSlotKeys = mutableSetOf<String>()
 
-        // 1. Match people & relationship aliases using longest-first 3 -> 2 -> 1 token spans (F29)
+        // 1. Match people & relationship aliases using dynamic longest-first token spans up to 8 tokens (R28)
+        val maxAliasTokens = aliasTokensToPeople.keys.maxOfOrNull { it.size }?.coerceIn(1, 8) ?: 3
         var i = 0
         while (i < tokens.size) {
             if (i in consumedIndices) {
@@ -104,7 +105,7 @@ class QueryParser {
                 continue
             }
             var matchedSpanLen = 0
-            for (spanLen in 3 downTo 1) {
+            for (spanLen in maxAliasTokens downTo 1) {
                 if (i + spanLen > tokens.size) continue
                 if ((i until i + spanLen).any { it in consumedIndices }) continue
                 val spanLower = lowerTokens.subList(i, i + spanLen)
@@ -146,6 +147,7 @@ class QueryParser {
         }
 
         // 2. Match known places strictly on complete word-boundary token spans (F30: "Goa" NEVER matches "goal")
+        // AI-NEW-L4: Only break once a place filter is actually applied (not skipped due to droppedFilterKeys)
         var placeFilter: String? = null
         val sortedPlaces = knownPlaces
             .map { it.trim() }
@@ -164,8 +166,8 @@ class QueryParser {
                     for (idx in matchStart until matchStart + placeTokens.size) {
                         consumedIndices.add(idx)
                     }
+                    break
                 }
-                break
             }
         }
 
@@ -187,7 +189,9 @@ class QueryParser {
         }
 
         // 4. Match media type hints, screenshots, and date hints
-        var mediaTypeHint: String? = null
+        // AI-M10: Conflicting video + photo hints cancel out to null instead of last-token-wins
+        var sawVideoHint = false
+        var sawPhotoHint = false
         var explicitlyRequestsScreenshots = false
         var yearFilter: Int? = null
         var monthFilter: Int? = null
@@ -198,13 +202,13 @@ class QueryParser {
             when {
                 tok in RelationshipRules.VIDEO_KEYWORDS -> {
                     if ("media_type" !in droppedFilterKeys) {
-                        mediaTypeHint = "video"
+                        sawVideoHint = true
                         consumedIndices.add(idx)
                     }
                 }
                 tok in RelationshipRules.PHOTO_KEYWORDS -> {
                     if ("media_type" !in droppedFilterKeys) {
-                        mediaTypeHint = "image"
+                        sawPhotoHint = true
                         consumedIndices.add(idx)
                     }
                 }
@@ -224,6 +228,12 @@ class QueryParser {
                     }
                 }
             }
+        }
+        val mediaTypeHint: String? = when {
+            sawVideoHint && sawPhotoHint -> null
+            sawVideoHint -> "video"
+            sawPhotoHint -> "image"
+            else -> null
         }
 
         // 5. Remaining semantic terms + action expansion + non-silent phonetic/edit-distance suggestions

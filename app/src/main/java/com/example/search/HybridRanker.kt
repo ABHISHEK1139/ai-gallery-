@@ -56,6 +56,11 @@ class HybridRanker(
     private val rrfK = 60.0
     private val minVectorCosine = 0.24f
 
+    companion object {
+        private const val VECTOR_PAGE_SIZE = 500
+        private const val TOP_VECTOR_RESULTS = 80
+    }
+
     suspend fun search(
         rawQuery: String,
         activeTimeline: List<TimelineMediaItem>,
@@ -129,21 +134,45 @@ class HybridRanker(
         } else null
 
         if (queryVec != null && queryVec.isNotEmpty()) {
-            val allEmbeddings = dao.getAllEligibleEmbeddings()
             val bestPerMedia = mutableMapOf<Long, Pair<Long?, Float>>()
-            for (emb in allEmbeddings) {
-                if (emb.mediaId !in activeByMediaId) continue
-                val vec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
-                val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, vec)
-                if (sim >= minVectorCosine) {
-                    val prev = bestPerMedia[emb.mediaId]
-                    if (prev == null || sim > prev.second) {
-                        bestPerMedia[emb.mediaId] = emb.segmentId to sim
+            var dynamicCutoff = minVectorCosine
+            var offset = 0
+            while (true) {
+                val page = dao.getEligibleEmbeddingsPage(
+                    modelId = EmbeddingGemmaEngine.MODEL_ID,
+                    modelRevision = EmbeddingGemmaEngine.MODEL_REVISION,
+                    limit = VECTOR_PAGE_SIZE,
+                    offset = offset
+                )
+                if (page.isEmpty()) break
+                for (emb in page) {
+                    if (emb.mediaId !in activeByMediaId) continue
+                    if (!EmbeddingGemmaEngine.isCompatibleModel(emb.modelId, emb.modelRevision)) continue
+                    val vec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
+                    val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, vec)
+                    if (sim >= dynamicCutoff) {
+                        val prev = bestPerMedia[emb.mediaId]
+                        if (prev == null || sim > prev.second) {
+                            bestPerMedia[emb.mediaId] = emb.segmentId to sim
+                        }
                     }
                 }
+                // Keep memory strictly bounded while remaining mathematically exact for Top-K
+                if (bestPerMedia.size > TOP_VECTOR_RESULTS * 3) {
+                    val topK = bestPerMedia.entries
+                        .sortedByDescending { it.value.second }
+                        .take(TOP_VECTOR_RESULTS)
+                    bestPerMedia.clear()
+                    topK.forEach { bestPerMedia[it.key] = it.value }
+                    val floor = topK.lastOrNull()?.value?.second ?: minVectorCosine
+                    if (floor > dynamicCutoff) dynamicCutoff = floor
+                }
+                if (page.size < VECTOR_PAGE_SIZE) break
+                offset += page.size
             }
             bestPerMedia.entries
                 .sortedByDescending { it.value.second }
+                .take(TOP_VECTOR_RESULTS)
                 .forEachIndexed { index, (mediaId, pair) ->
                     val (segId, sim) = pair
                     vectorRrfByMedia[mediaId] = 1.0 / (rrfK + index + 1)
