@@ -1,0 +1,469 @@
+package com.example.ai
+
+import android.app.ActivityManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.util.Base64
+import android.util.Log
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.EmbeddingEngine
+import com.google.ai.edge.litertlm.EmbeddingEngineConfig
+import com.google.ai.edge.litertlm.InputData
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+import kotlin.math.sqrt
+
+data class EmbeddingModelStatus(
+    val modelId: String = EmbeddingGemmaEngine.MODEL_ID,
+    val fileName: String = EmbeddingGemmaEngine.DEFAULT_MODEL_FILE,
+    val isInstalled: Boolean = false,
+    val installedSizeMb: Int = 0,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Float = 0f,
+    val activeBackend: String = "Not loaded",
+    val deviceRamGb: Int = 8,
+    val statusMessage: String = "Optional · Improves offline meaning search (~485 MB)"
+)
+
+/**
+ * On-device **EmbeddingGemma 2 740M Omnimodal** engine powered by Google AI Edge LiteRT-LM
+ * (`com.google.ai.edge.litertlm.EmbeddingEngine`).
+ *
+ * Maps text (100+ languages including English, Hinglish, and Devanagari), images, video frames,
+ * and raw audio into a single unified 768-dim vector space (stored compactly as MRL-256d or 768d
+ * L2-normalized float32 blobs) that is 100% vector-compatible with the Home PC companion running
+ * `SentenceTransformer("google/embeddinggemma-2")`.
+ */
+class EmbeddingGemmaEngine(private val context: Context) {
+
+    private val engineMutex = Mutex()
+    private var activeEngine: EmbeddingEngine? = null
+    private var activeBackendName: String = "Not loaded"
+
+    private val _status = MutableStateFlow(buildInitialStatus())
+    val status: StateFlow<EmbeddingModelStatus> = _status.asStateFlow()
+
+    val modelDirectory: File
+        get() = File(context.filesDir, "models").apply { mkdirs() }
+
+    val modelFile: File
+        get() = File(modelDirectory, DEFAULT_MODEL_FILE)
+
+    fun isModelReady(): Boolean = modelFile.exists() && modelFile.length() > MIN_VALID_MODEL_BYTES
+
+    fun refreshStatus() {
+        val current = _status.value
+        if (current.isDownloading) return
+        val installed = isModelReady()
+        val sizeMb = if (installed) (modelFile.length() / (1024L * 1024L)).toInt() else 0
+        _status.value = current.copy(
+            isInstalled = installed,
+            installedSizeMb = sizeMb,
+            activeBackend = if (installed) activeBackendName else "Not loaded",
+            statusMessage = if (installed) {
+                "Installed ($sizeMb MB) · Ready offline"
+            } else {
+                "Optional · Improves offline meaning search (~485 MB)"
+            }
+        )
+    }
+
+    /**
+     * Downloads `embeddinggemma-2-740m.litertlm` once strictly from Google's official AI Edge
+     * repository into app-private storage (`filesDir/models/`) using an atomic `.part` swap.
+     */
+    suspend fun downloadModelOnce(
+        downloadUrl: String = DEFAULT_OFFICIAL_GOOGLE_URL
+    ): Result<File> = withContext(Dispatchers.IO) {
+        if (_status.value.isDownloading) {
+            return@withContext Result.failure(IllegalStateException("Model download already in progress."))
+        }
+        if (!isOfficialGoogleModelUrl(downloadUrl)) {
+            val msg = "Blocked: Enhanced Search Pack can only be downloaded from official Google sources."
+            _status.value = _status.value.copy(
+                isDownloading = false,
+                downloadProgress = 0f,
+                statusMessage = msg
+            )
+            return@withContext Result.failure(SecurityException(msg))
+        }
+        val net = com.example.domain.SettingsConflictGuard.checkNetwork(context)
+        if (!net.isOnline) {
+            val msg = "Device is offline. Connect to Wi-Fi to download the official Google pack."
+            _status.value = _status.value.copy(
+                isDownloading = false,
+                downloadProgress = 0f,
+                statusMessage = msg
+            )
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+        _status.value = _status.value.copy(
+            isDownloading = true,
+            downloadProgress = 0f,
+            statusMessage = "Connecting to official Google AI Edge source..."
+        )
+        val partFile = File(modelDirectory, "$DEFAULT_MODEL_FILE.part")
+        try {
+            val client = OkHttpClient.Builder()
+                .connectTimeout(20, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .build()
+
+            val request = Request.Builder()
+                .url(downloadUrl)
+                .header("User-Agent", "AI-Gallery-Android/2.0")
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("Official download failed (HTTP ${response.code}). Check Wi-Fi and try again.")
+                }
+                val body = response.body ?: throw IllegalStateException("Empty download stream.")
+                val totalBytes = body.contentLength().coerceAtLeast(1L)
+                var downloaded = 0L
+                val buffer = ByteArray(64 * 1024)
+
+                body.byteStream().use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        var read = input.read(buffer)
+                        while (read != -1) {
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val fraction = (downloaded.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                            val mbDone = downloaded / (1024L * 1024L)
+                            val mbTotal = totalBytes / (1024L * 1024L)
+                            _status.value = _status.value.copy(
+                                isDownloading = true,
+                                downloadProgress = fraction,
+                                statusMessage = if (mbTotal > 0) {
+                                    "Downloading official Google pack: $mbDone / $mbTotal MB"
+                                } else {
+                                    "Downloading official Google pack: $mbDone MB"
+                                }
+                            )
+                            read = input.read(buffer)
+                        }
+                    }
+                }
+            }
+
+            if (modelFile.exists()) modelFile.delete()
+            if (!partFile.renameTo(modelFile)) {
+                partFile.copyTo(modelFile, overwrite = true)
+                partFile.delete()
+            }
+
+            val sizeMb = (modelFile.length() / (1024L * 1024L)).toInt()
+            _status.value = _status.value.copy(
+                isDownloading = false,
+                downloadProgress = 1f,
+                isInstalled = true,
+                installedSizeMb = sizeMb,
+                statusMessage = "Installed ($sizeMb MB) · Ready offline"
+            )
+            Result.success(modelFile)
+        } catch (e: Exception) {
+            partFile.delete()
+            _status.value = _status.value.copy(
+                isDownloading = false,
+                downloadProgress = 0f,
+                statusMessage = e.localizedMessage ?: "Download interrupted — retry on Wi-Fi"
+            )
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeModelPack() = withContext(Dispatchers.IO) {
+        closeEngine()
+        if (modelFile.exists()) modelFile.delete()
+        refreshStatus()
+    }
+
+    private suspend fun getOrInitEngine(): EmbeddingEngine? = engineMutex.withLock {
+        if (!isModelReady()) return@withLock null
+        activeEngine?.let { return@withLock it }
+
+        // Prefer GPU acceleration on 8GB+ devices, with automatic clean CPU fallback
+        val candidates = listOf(
+            "GPU" to EmbeddingEngineConfig(
+                modelPath = modelFile.absolutePath,
+                backend = Backend.GPU(),
+                visionBackend = Backend.GPU(),
+                audioBackend = Backend.GPU()
+            ),
+            "CPU" to EmbeddingEngineConfig(
+                modelPath = modelFile.absolutePath,
+                backend = Backend.CPU(),
+                visionBackend = Backend.CPU(),
+                audioBackend = Backend.CPU()
+            )
+        )
+
+        for ((label, config) in candidates) {
+            try {
+                val engine = EmbeddingEngine(config)
+                engine.initialize()
+                activeEngine = engine
+                activeBackendName = "$label (LiteRT-LM)"
+                _status.value = _status.value.copy(
+                    isInstalled = true,
+                    activeBackend = activeBackendName,
+                    statusMessage = "EmbeddingGemma 2 740M active on $label"
+                )
+                return@withLock engine
+            } catch (e: Throwable) {
+                Log.w(TAG, "EmbeddingGemma 2 init failed on $label backend, trying fallback", e)
+            }
+        }
+        null
+    }
+
+    suspend fun closeEngine() = engineMutex.withLock {
+        try {
+            activeEngine?.close()
+        } catch (_: Throwable) {
+        } finally {
+            activeEngine = null
+            activeBackendName = "Standby"
+        }
+    }
+
+    /**
+     * Embeds a user search query using EmbeddingGemma 2's asymmetric query task prefix.
+     */
+    suspend fun embedSearchQuery(rawQuery: String, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
+        withContext(Dispatchers.IO) {
+            val cleaned = rawQuery.trim()
+            if (cleaned.isEmpty()) return@withContext null
+            val engine = getOrInitEngine() ?: return@withContext null
+            try {
+                val prefixed = formatSearchQueryPrompt(cleaned)
+                val raw = engine.computeEmbedding(listOf(InputData.Text(prefixed))).embedding
+                truncateAndNormalize(raw, mrlDims)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Query embedding failed", e)
+                null
+            }
+        }
+
+    /**
+     * Embeds a structured document (caption + OCR text + Memory Note + place) using the
+     * official EmbeddingGemma 2 document prefix format.
+     */
+    suspend fun embedTextDocument(
+        title: String?,
+        content: String,
+        mrlDims: Int = DEFAULT_MRL_DIMS
+    ): FloatArray? = withContext(Dispatchers.IO) {
+        val cleaned = content.trim()
+        if (cleaned.isEmpty()) return@withContext null
+        val engine = getOrInitEngine() ?: return@withContext null
+        try {
+            val formatted = formatDocumentPrompt(title, cleaned)
+            val raw = engine.computeEmbedding(listOf(InputData.Text(formatted))).embedding
+            truncateAndNormalize(raw, mrlDims)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Text document embedding failed", e)
+            null
+        }
+    }
+
+    /**
+     * Embeds an image or video keyframe directly into the shared 768d / MRL-256d vector space.
+     * Per EmbeddingGemma 2 spec, raw images do NOT take a text task prefix.
+     */
+    suspend fun embedImage(bitmap: Bitmap, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
+        withContext(Dispatchers.IO) {
+            val engine = getOrInitEngine() ?: return@withContext null
+            try {
+                val jpegBytes = encodeBitmapForVision(bitmap, maxDim = 512)
+                val raw = engine.computeEmbedding(listOf(InputData.Image(jpegBytes))).embedding
+                truncateAndNormalize(raw, mrlDims)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Image embedding failed", e)
+                null
+            }
+        }
+
+    /**
+     * Embeds raw WAV audio bytes directly into the shared 768d / MRL-256d vector space
+     * (enabling direct text-to-audio and voice-to-video semantic search).
+     */
+    suspend fun embedAudio(wavBytes: ByteArray, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
+        withContext(Dispatchers.IO) {
+            if (wavBytes.isEmpty()) return@withContext null
+            val engine = getOrInitEngine() ?: return@withContext null
+            try {
+                val raw = engine.computeEmbedding(listOf(InputData.Audio(wavBytes))).embedding
+                truncateAndNormalize(raw, mrlDims)
+            } catch (e: Throwable) {
+                Log.w(TAG, "Audio embedding failed", e)
+                null
+            }
+        }
+
+    private fun buildInitialStatus(): EmbeddingModelStatus {
+        val ramGb = detectTotalRamGb(context)
+        val installed = isModelReady()
+        val sizeMb = if (installed) (modelFile.length() / (1024L * 1024L)).toInt() else 0
+        return EmbeddingModelStatus(
+            isInstalled = installed,
+            installedSizeMb = sizeMb,
+            deviceRamGb = ramGb,
+            activeBackend = if (installed) "Standby" else "Not loaded",
+            statusMessage = if (installed) {
+                "Installed ($sizeMb MB) · Ready offline"
+            } else {
+                "Optional · Official Google download (~485 MB)"
+            }
+        )
+    }
+
+    private fun encodeBitmapForVision(src: Bitmap, maxDim: Int): ByteArray {
+        val scale = min(1f, maxDim.toFloat() / maxOf(src.width, src.height).coerceAtLeast(1))
+        val target = if (scale < 0.99f) {
+            Bitmap.createScaledBitmap(
+                src,
+                (src.width * scale).toInt().coerceAtLeast(32),
+                (src.height * scale).toInt().coerceAtLeast(32),
+                true
+            )
+        } else src
+        val out = ByteArrayOutputStream()
+        target.compress(Bitmap.CompressFormat.JPEG, 88, out)
+        if (target !== src) target.recycle()
+        return out.toByteArray()
+    }
+
+    companion object {
+        private const val TAG = "EmbeddingGemmaEngine"
+        const val MODEL_ID = "google/embeddinggemma-2"
+        const val DEFAULT_MODEL_FILE = "embeddinggemma-2-740m.litertlm"
+        /** Official Google AI Edge LiteRT-LM repository for EmbeddingGemma 2 740M. */
+        const val DEFAULT_OFFICIAL_GOOGLE_URL =
+            "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm"
+        const val FULL_DIMS = 768
+        const val DEFAULT_MRL_DIMS = 256
+        private const val MIN_VALID_MODEL_BYTES = 1024L * 1024L // >= 1 MB sanity guard
+
+        private val OFFICIAL_GOOGLE_URL_PREFIXES = listOf(
+            "https://huggingface.co/litert-community/embeddinggemma-2-",
+            "https://huggingface.co/google/embeddinggemma-2",
+            "https://storage.googleapis.com/",
+            "https://dl.google.com/"
+        )
+
+        /**
+         * Verifies that the download URL points strictly to an official Google / Google AI Edge
+         * LiteRT-LM HTTPS source (no third-party mirrors or arbitrary sideloaded files).
+         */
+        fun isOfficialGoogleModelUrl(url: String): Boolean {
+            val normalized = url.trim()
+            if (!normalized.startsWith("https://")) return false
+            if (normalized.contains("..")) return false
+            return OFFICIAL_GOOGLE_URL_PREFIXES.any { prefix ->
+                normalized.startsWith(prefix, ignoreCase = false)
+            }
+        }
+
+        fun formatSearchQueryPrompt(query: String): String =
+            "task: search query | text: ${query.trim()}"
+
+        fun formatDocumentPrompt(title: String?, content: String): String {
+            val cleanTitle = title?.trim().takeIf { !it.isNullOrBlank() } ?: "none"
+            return "title: $cleanTitle | text: ${content.trim()}"
+        }
+
+        /**
+         * Applies Matryoshka Representation Learning (MRL) dimension truncation (e.g. 768 -> 256)
+         * followed by L2 normalization so cosine similarity equals dot product.
+         */
+        fun truncateAndNormalize(raw: FloatArray, targetDims: Int = DEFAULT_MRL_DIMS): FloatArray {
+            if (raw.isEmpty()) return raw
+            val n = min(raw.size, targetDims.coerceAtLeast(1))
+            val out = FloatArray(n)
+            var sumSq = 0.0
+            for (i in 0 until n) {
+                val v = raw[i]
+                out[i] = v
+                sumSq += (v * v).toDouble()
+            }
+            val norm = sqrt(sumSq).toFloat()
+            if (norm > 1e-6f) {
+                for (i in 0 until n) out[i] /= norm
+            }
+            return out
+        }
+
+        fun floatArrayToBytes(vec: FloatArray): ByteArray {
+            val buf = ByteBuffer.allocate(vec.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+            for (v in vec) buf.putFloat(v)
+            return buf.array()
+        }
+
+        fun bytesToFloatArray(blob: ByteArray): FloatArray {
+            if (blob.size < 4 || blob.size % 4 != 0) return FloatArray(0)
+            val count = blob.size / 4
+            val buf = ByteBuffer.wrap(blob).order(ByteOrder.LITTLE_ENDIAN)
+            return FloatArray(count) { buf.getFloat() }
+        }
+
+        fun base64ToFloatArray(b64: String): FloatArray? {
+            return try {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                bytesToFloatArray(bytes).takeIf { it.isNotEmpty() }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun floatArrayToBase64(vec: FloatArray): String =
+            Base64.encodeToString(floatArrayToBytes(vec), Base64.NO_WRAP)
+
+        /**
+         * Computes cosine similarity across compatible MRL prefix lengths
+         * (e.g., a 256d query vector can cleanly score against a 768d PC vector using the shared 256d MRL prefix).
+         */
+        fun cosineSimilarityMrl(a: FloatArray, b: FloatArray): Float {
+            val n = min(a.size, b.size)
+            if (n == 0) return 0f
+            var dot = 0f
+            var na = 0f
+            var nb = 0f
+            for (i in 0 until n) {
+                dot += a[i] * b[i]
+                na += a[i] * a[i]
+                nb += b[i] * b[i]
+            }
+            val denom = sqrt(na) * sqrt(nb)
+            return if (denom <= 1e-6f) 0f else dot / denom
+        }
+
+        fun detectTotalRamGb(context: Context): Int {
+            return try {
+                val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                val info = ActivityManager.MemoryInfo()
+                am?.getMemoryInfo(info)
+                ((info.totalMem / (1024.0 * 1024.0 * 1024.0)) + 0.5).toInt().coerceAtLeast(4)
+            } catch (_: Exception) {
+                8
+            }
+        }
+    }
+}

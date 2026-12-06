@@ -1,0 +1,425 @@
+package com.example.search
+
+import com.example.ai.EmbeddingGemmaEngine
+import com.example.data.db.FaceEntity
+import com.example.data.db.FtsIndexManager
+import com.example.data.db.GalleryDao
+import com.example.data.db.MediaItemEntity
+import com.example.data.db.PersonEntity
+import com.example.data.db.TimelineMediaItem
+import com.example.data.db.VideoSegmentEntity
+
+data class SearchEvidence(
+    val heardQuote: String? = null,
+    val heardAtSec: Double? = null,
+    val seenPeopleLabels: List<String> = emptyList(),
+    val seenAtSec: Double? = null,
+    val matchedPlace: String? = null,
+    val matchedSolar: String? = null,
+    val matchedVisualOrNote: String? = null
+)
+
+data class SearchResultCard(
+    val timelineItem: TimelineMediaItem,
+    val score: Double,
+    val bestTimestampSec: Double?,
+    val evidence: SearchEvidence,
+    val burstCount: Int = 1,
+    val burstSiblings: List<TimelineMediaItem> = emptyList(),
+    val isPartialMatch: Boolean = false,
+    val partialExplanation: String? = null
+)
+
+data class SearchResponse(
+    val parsedQuery: ParsedQuery,
+    val results: List<SearchResultCard>,
+    val partialBanner: String?,
+    val weakRemovalSuggestions: List<Pair<String, String>>, // (filterKey, displayLabel)
+    val pendingIndexCount: Int
+)
+
+/**
+ * Multi-signal hybrid search ranker fusing SQLite FTS5 BM25 (sorted ASC, converted to RRF ranks)
+ * with exact people/relationship matching, GPS locality, NOAA solar lighting, media type,
+ * screenshot down-ranking, burst-shot collapsing, and strict separate seen-vs-heard video evidence.
+ */
+class HybridRanker(
+    private val dao: GalleryDao,
+    private val ftsManager: FtsIndexManager,
+    private val queryParser: QueryParser = QueryParser(),
+    private val embeddingEngine: EmbeddingGemmaEngine? = null
+) {
+    private val rrfK = 60.0
+    private val minVectorCosine = 0.24f
+
+    suspend fun search(
+        rawQuery: String,
+        activeTimeline: List<TimelineMediaItem>,
+        includeScreenshots: Boolean,
+        droppedFilterKeys: Set<String> = emptySet(),
+        queryVectorOverride: FloatArray? = null
+    ): SearchResponse {
+        val people = dao.getAllPeople()
+        val places = dao.getDistinctPlaces()
+        val parsed = queryParser.parse(rawQuery, people, places, droppedFilterKeys)
+        val pendingCount = activeTimeline.count { it.item?.indexTier == "pending_pc_sync" }
+
+        if (parsed.rawQuery.isBlank()) {
+            return SearchResponse(parsed, emptyList(), null, emptyList(), pendingCount)
+        }
+
+        val activeByMediaId = activeTimeline
+            .filter { it.item != null }
+            .groupBy { it.item!!.id }
+        if (activeByMediaId.isEmpty()) {
+            return SearchResponse(parsed, emptyList(), null, emptyList(), pendingCount)
+        }
+
+        val peopleById = people.associateBy { it.id }
+
+        // 1. FTS5 search (exact semantic terms first, plus weaker expanded action hints)
+        val primaryFtsHits = ftsManager.search(parsed.semanticTerms, limit = 150)
+        val expandedFtsHits = if (parsed.expandedActionHints.isNotEmpty()) {
+            ftsManager.search(parsed.expandedActionHints, limit = 80)
+        } else {
+            emptyList()
+        }
+
+        // Convert ASC-sorted BM25 hits to positive RRF scores (never adding raw negative bm25!)
+        val ftsRankByMedia = mutableMapOf<Long, Double>()
+        val bestTranscriptSegmentByMedia = mutableMapOf<Long, Long>()
+        val ftsMatchedNote = mutableSetOf<Long>()
+        val ftsMatchedVisual = mutableSetOf<Long>()
+
+        primaryFtsHits.forEachIndexed { index, hit ->
+            if (hit.mediaId !in activeByMediaId) return@forEachIndexed
+            val rrf = 1.0 / (rrfK + index + 1)
+            val boost = if (hit.matchedTranscript) 1.35 else 1.0
+            val existing = ftsRankByMedia[hit.mediaId] ?: 0.0
+            ftsRankByMedia[hit.mediaId] = maxOf(existing, rrf * boost)
+            if (hit.matchedTranscript && hit.segmentId != null && hit.mediaId !in bestTranscriptSegmentByMedia) {
+                bestTranscriptSegmentByMedia[hit.mediaId] = hit.segmentId
+            }
+            if (hit.matchedNote) ftsMatchedNote.add(hit.mediaId)
+            if (hit.matchedCaptionOrLabels) ftsMatchedVisual.add(hit.mediaId)
+        }
+
+        expandedFtsHits.forEachIndexed { index, hit ->
+            if (hit.mediaId !in activeByMediaId) return@forEachIndexed
+            val rrf = 0.55 / (rrfK + index + 1) // weaker visual evidence for synonym expansions like "gifting"
+            val existing = ftsRankByMedia[hit.mediaId] ?: 0.0
+            ftsRankByMedia[hit.mediaId] = maxOf(existing, rrf)
+            if (hit.matchedCaptionOrLabels) ftsMatchedVisual.add(hit.mediaId)
+        }
+
+        // 2. Multimodal Vector Search (EmbeddingGemma 2 740M on-device or PC-synced MRL vectors)
+        val vectorRrfByMedia = mutableMapOf<Long, Double>()
+        val vectorBestCosineByMedia = mutableMapOf<Long, Float>()
+        val vectorBestSegmentByMedia = mutableMapOf<Long, Long>()
+
+        val queryVec = queryVectorOverride ?: if (embeddingEngine?.isModelReady() == true) {
+            embeddingEngine.embedSearchQuery(parsed.rawQuery)
+        } else null
+
+        if (queryVec != null && queryVec.isNotEmpty()) {
+            val allEmbeddings = dao.getAllEligibleEmbeddings()
+            val scoredEmbeddings = allEmbeddings.mapNotNull { emb ->
+                if (emb.mediaId !in activeByMediaId) return@mapNotNull null
+                val vec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
+                val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, vec)
+                if (sim >= minVectorCosine) Triple(emb.mediaId, emb.segmentId, sim) else null
+            }.sortedByDescending { it.third }
+
+            scoredEmbeddings.forEachIndexed { index, (mediaId, segId, sim) ->
+                val rrf = 1.0 / (rrfK + index + 1)
+                val existingRrf = vectorRrfByMedia[mediaId] ?: 0.0
+                vectorRrfByMedia[mediaId] = maxOf(existingRrf, rrf)
+                val prevSim = vectorBestCosineByMedia[mediaId] ?: 0f
+                if (sim > prevSim) {
+                    vectorBestCosineByMedia[mediaId] = sim
+                    if (segId != null) vectorBestSegmentByMedia[mediaId] = segId
+                }
+            }
+        }
+
+        val effectiveIncludeScreenshots = includeScreenshots || parsed.explicitlyRequestsScreenshots
+        val scored = mutableListOf<SearchResultCard>()
+
+        for ((mediaId, copies) in activeByMediaId) {
+            val representative = copies.first()
+            val item = representative.item ?: continue
+            if (item.isScreenshot && !effectiveIncludeScreenshots && parsed.semanticTerms.isNotEmpty()) {
+                continue
+            }
+
+            val faces = dao.getFacesForMedia(mediaId)
+            val segments = dao.getSegmentsForMedia(mediaId)
+            val mediaPersonIds = faces.mapNotNull { it.personId }.toSet()
+
+            // Evaluate each signal
+            val ftsScore = ftsRankByMedia[mediaId] ?: 0.0
+            val vectorRrfScore = vectorRrfByMedia[mediaId] ?: 0.0
+            val vectorCosine = vectorBestCosineByMedia[mediaId] ?: 0f
+            val matchedSlots = parsed.personSlots.count { slot ->
+                slot.matchedPersonIds.any { it in mediaPersonIds }
+            }
+            val allPeopleMatched = parsed.personSlots.isEmpty() || matchedSlots == parsed.personSlots.size
+
+            val placeMatches = parsed.placeFilter == null ||
+                item.placeName.equals(parsed.placeFilter, ignoreCase = true) ||
+                item.placeAdmin.equals(parsed.placeFilter, ignoreCase = true) ||
+                item.placeCountry.equals(parsed.placeFilter, ignoreCase = true)
+
+            val solarMatches = parsed.solarPhases.isEmpty() || item.solarPhase in parsed.solarPhases
+
+            val mediaTypeMatches = parsed.mediaTypeHint == null || item.mediaType == parsed.mediaTypeHint
+
+            val dateRef = item.capturedAtUtc ?: item.captureDateOnly ?: ""
+            val yearMatches = parsed.yearFilter == null || dateRef.startsWith("${parsed.yearFilter}")
+            val monthMatches = parsed.monthFilter == null ||
+                dateRef.length >= 7 && dateRef.substring(5, 7).toIntOrNull() == parsed.monthFilter
+
+            // Compute direct text overlap fallback (includes OCR bills/signboards, mood tags, and Devanagari phrases)
+            val combinedText = buildString {
+                append(item.visualLabels).append(' ')
+                append(item.moodTags).append(' ')
+                append(item.ocrText).append(' ')
+                append(item.caption.orEmpty()).append(' ')
+                append(representative.noteBody.orEmpty()).append(' ')
+                append(item.placeName.orEmpty()).append(' ')
+                segments.forEach { append(it.transcript.orEmpty()).append(' ') }
+            }.lowercase()
+            val directTermHits = parsed.semanticTerms.count { combinedText.contains(it.lowercase()) }
+            val hasSemanticMatch = ftsScore > 0.0 || directTermHits > 0 || vectorRrfScore > 0.0
+
+            // Require at least one concrete positive signal so unrelated photos NEVER flood results
+            val hasAnyPositiveEvidence = (parsed.personSlots.isNotEmpty() && matchedSlots > 0) ||
+                (parsed.placeFilter != null && placeMatches) ||
+                (parsed.solarPhases.isNotEmpty() && solarMatches) ||
+                (parsed.semanticTerms.isNotEmpty() && hasSemanticMatch) ||
+                (vectorRrfScore > 0.0) ||
+                (parsed.yearFilter != null && yearMatches) ||
+                (parsed.monthFilter != null && monthMatches) ||
+                (parsed.mediaTypeHint != null && mediaTypeMatches && parsed.semanticTerms.isEmpty() && parsed.personSlots.isEmpty())
+
+            if (!hasAnyPositiveEvidence) continue
+
+            // Reject items that match ONLY a generic filter when user asked for specific semantic terms or people
+            val namedEvidenceCount = (if (matchedSlots > 0) 1 else 0) +
+                (if (hasSemanticMatch) 1 else 0) +
+                (if (parsed.placeFilter != null && placeMatches) 1 else 0)
+            if ((parsed.semanticTerms.isNotEmpty() || parsed.personSlots.isNotEmpty()) && namedEvidenceCount == 0) {
+                continue
+            }
+
+            // Weighted hybrid RRF score (fusing SQLite FTS BM25 + EmbeddingGemma 2 740M vector similarity)
+            var totalScore = 0.0
+            totalScore += ftsScore * 55.0
+            totalScore += vectorRrfScore * 52.0 + (if (vectorCosine >= 0.35f) vectorCosine * 0.45 else 0.0)
+            if (directTermHits > 0) totalScore += (directTermHits.toDouble() / parsed.semanticTerms.size.coerceAtLeast(1)) * 0.45
+            if (parsed.personSlots.isNotEmpty()) {
+                totalScore += if (allPeopleMatched) 0.90 else (matchedSlots.toDouble() / parsed.personSlots.size) * 0.45
+            }
+            if (parsed.placeFilter != null && placeMatches) totalScore += 0.55
+            if (parsed.solarPhases.isNotEmpty() && solarMatches) totalScore += 0.35
+            if (parsed.mediaTypeHint != null && mediaTypeMatches) totalScore += 0.25
+            if (parsed.yearFilter != null && yearMatches) totalScore += 0.25
+            if (parsed.monthFilter != null && monthMatches) totalScore += 0.20
+            if (item.isScreenshot && !parsed.explicitlyRequestsScreenshots) totalScore -= 0.40
+
+            // Determine exact vs partial match
+            val missingConstraints = mutableListOf<String>()
+            if (!allPeopleMatched) missingConstraints.add("some people")
+            if (parsed.placeFilter != null && !placeMatches) {
+                missingConstraints.add(if (item.placeName.isNullOrBlank()) "location unknown" else "different place")
+            }
+            if (parsed.solarPhases.isNotEmpty() && !solarMatches) {
+                missingConstraints.add(if (item.solarPhase == "unknown") "lighting unknown" else "different lighting")
+            }
+            if (parsed.semanticTerms.isNotEmpty() && !hasSemanticMatch) {
+                missingConstraints.add("scene wording")
+            }
+
+            val isPartial = missingConstraints.isNotEmpty()
+            // Anti-junk rule: suppress weak partials that don't have at least 1 strong named match
+            if (isPartial && totalScore < 0.45) continue
+
+            // Build separate SEEN vs HEARD evidence for videos (never fabricating speaker identity!)
+            val matchedSegment = selectBestTranscriptSegment(
+                segments = segments,
+                ftsSegmentId = bestTranscriptSegmentByMedia[mediaId],
+                semanticTerms = parsed.semanticTerms
+            )
+            val vectorMatchedSegment = vectorBestSegmentByMedia[mediaId]?.let { segId ->
+                segments.firstOrNull { it.id == segId }
+            }
+            val seenFaceInfo = findBestSeenFaceInfo(faces, segments, peopleById, parsed)
+
+            val seenNames = faces.mapNotNull { f ->
+                f.personId?.let { peopleById[it]?.displayName }
+            }.distinct()
+
+            val bestTimestampSec = matchedSegment?.startSec
+                ?: vectorMatchedSegment?.startSec
+                ?: seenFaceInfo.second
+
+            val visualSnippet = when {
+                mediaId in ftsMatchedNote && !representative.noteBody.isNullOrBlank() ->
+                    "Note: ${representative.noteBody.take(48)}"
+                item.ocrText.isNotBlank() && parsed.semanticTerms.any { item.ocrText.contains(it, ignoreCase = true) } ->
+                    "Text in photo: ${item.ocrText.take(48)}"
+                item.moodTags.isNotBlank() && parsed.semanticTerms.any { item.moodTags.contains(it, ignoreCase = true) } ->
+                    "Expression: ${item.moodTags}"
+                !item.caption.isNullOrBlank() && parsed.semanticTerms.any { item.caption.contains(it, ignoreCase = true) } ->
+                    item.caption.take(52)
+                item.visualLabels.isNotBlank() && parsed.semanticTerms.any { item.visualLabels.contains(it, ignoreCase = true) } ->
+                    "Visual: ${item.visualLabels.split(",").take(3).joinToString(", ")}"
+                vectorCosine >= minVectorCosine ->
+                    "Smart match (${(vectorCosine * 100).toInt()}%)"
+                else -> null
+            }
+
+            val evidence = SearchEvidence(
+                heardQuote = matchedSegment?.transcript,
+                heardAtSec = matchedSegment?.startSec,
+                seenPeopleLabels = seenNames,
+                seenAtSec = seenFaceInfo.second,
+                matchedPlace = item.placeName?.takeIf { it.isNotBlank() },
+                matchedSolar = item.solarPhase.takeIf { it != "unknown" },
+                matchedVisualOrNote = visualSnippet
+            )
+
+            val partialExplanation = if (isPartial) {
+                val positives = buildList {
+                    if (seenNames.isNotEmpty()) add(seenNames.joinToString(", "))
+                    if (visualSnippet != null) add(visualSnippet)
+                    if (matchedSegment?.transcript != null) add("\"${matchedSegment.transcript.take(28)}\"")
+                }.joinToString(" · ")
+                val missing = missingConstraints.joinToString(", ")
+                if (positives.isNotBlank()) "Showing: $positives ($missing)" else "Partial match ($missing)"
+            } else null
+
+            scored.add(
+                SearchResultCard(
+                    timelineItem = representative,
+                    score = totalScore,
+                    bestTimestampSec = bestTimestampSec,
+                    evidence = evidence,
+                    isPartialMatch = isPartial,
+                    partialExplanation = partialExplanation
+                )
+            )
+        }
+
+        // Sort highest score first (exact matches naturally outrank partials)
+        val sorted = scored.sortedWith(
+            compareBy<SearchResultCard> { it.isPartialMatch }
+                .thenByDescending { it.score }
+        )
+
+        // Collapse burst shots sharing a burst_group_id into 1 representative card with burstCount
+        val collapsed = collapseBursts(sorted)
+
+        val exactCount = collapsed.count { !it.isPartialMatch }
+        val partialBanner = if (exactCount == 0 && collapsed.isNotEmpty()) {
+            collapsed.first().partialExplanation
+        } else null
+
+        val weakRemovals = if (exactCount == 0) {
+            buildList {
+                parsed.placeFilter?.let { add("place:${it.lowercase()}" to "Try removing \"$it\"") }
+                parsed.solarLabel?.let { add("solar" to "Try removing \"$it\"") }
+                parsed.yearFilter?.let { add("year" to "Try removing \"$it\"") }
+                parsed.mediaTypeHint?.let { add("media_type" to "Include photos & videos") }
+            }
+        } else emptyList()
+
+        return SearchResponse(
+            parsedQuery = parsed,
+            results = collapsed,
+            partialBanner = partialBanner,
+            weakRemovalSuggestions = weakRemovals,
+            pendingIndexCount = pendingCount
+        )
+    }
+
+    private fun selectBestTranscriptSegment(
+        segments: List<VideoSegmentEntity>,
+        ftsSegmentId: Long?,
+        semanticTerms: List<String>
+    ): VideoSegmentEntity? {
+        if (ftsSegmentId != null) {
+            segments.firstOrNull { it.id == ftsSegmentId && !it.transcript.isNullOrBlank() }?.let { return it }
+        }
+        if (semanticTerms.isEmpty()) return null
+        val utterances = segments.filter { it.segmentType == "utterance" && !it.transcript.isNullOrBlank() }
+        return utterances.maxByOrNull { seg ->
+            val lower = seg.transcript.orEmpty().lowercase()
+            semanticTerms.count { lower.contains(it.lowercase()) }
+        }?.takeIf { seg ->
+            val lower = seg.transcript.orEmpty().lowercase()
+            semanticTerms.any { lower.contains(it.lowercase()) }
+        }
+    }
+
+    private fun findBestSeenFaceInfo(
+        faces: List<FaceEntity>,
+        segments: List<VideoSegmentEntity>,
+        peopleById: Map<Long, PersonEntity>,
+        parsed: ParsedQuery
+    ): Pair<String?, Double?> {
+        val requestedIds = parsed.personSlots.flatMap { it.matchedPersonIds }.toSet()
+        val relevantFaces = if (requestedIds.isNotEmpty()) {
+            faces.filter { it.personId in requestedIds }
+        } else {
+            faces
+        }
+        val segById = segments.associateBy { it.id }
+        val timedFace = relevantFaces.firstOrNull { it.segmentId != null && segById[it.segmentId] != null }
+        if (timedFace != null) {
+            val name = timedFace.personId?.let { peopleById[it]?.displayName }
+            val start = segById[timedFace.segmentId]?.startSec
+            return name to start
+        }
+        val anyName = relevantFaces.firstOrNull()?.personId?.let { peopleById[it]?.displayName }
+        return anyName to null
+    }
+
+    private fun collapseBursts(cards: List<SearchResultCard>): List<SearchResultCard> {
+        val result = mutableListOf<SearchResultCard>()
+        val burstBuckets = mutableMapOf<String, MutableList<SearchResultCard>>()
+        val burstOrder = mutableListOf<Any>() // Either SearchResultCard or burstGroupId String
+
+        for (card in cards) {
+            val burstId = card.timelineItem.item?.burstGroupId
+            if (burstId.isNullOrBlank()) {
+                burstOrder.add(card)
+            } else {
+                if (burstId !in burstBuckets) {
+                    burstBuckets[burstId] = mutableListOf()
+                    burstOrder.add(burstId)
+                }
+                burstBuckets[burstId]!!.add(card)
+            }
+        }
+
+        for (entry in burstOrder) {
+            when (entry) {
+                is SearchResultCard -> result.add(entry)
+                is String -> {
+                    val members = burstBuckets[entry].orEmpty()
+                    if (members.isNotEmpty()) {
+                        val top = members.first()
+                        result.add(
+                            top.copy(
+                                burstCount = members.size,
+                                burstSiblings = members.drop(1).map { it.timelineItem }
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        return result
+    }
+}

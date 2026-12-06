@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">AI Gallery</string>
+    <string name="tab_photos">Photos</string>
+    <string name="tab_search">Search</string>
+    <string name="tab_people">People</string>
+    <string name="tab_albums">Albums</string>
+    <string name="cd_easy_view_toggle">Toggle Easy View larger thumbnails</string>
+    <string name="cd_sync_status">PC sync status</string>
+    <string name="cd_settings">Open settings</string>
+    <string name="cd_voice_search">Search by speaking</string>
+    <string name="cd_clear_query">Clear search query</string>
+    <string name="cd_back">Navigate back</string>
+    <string name="cd_more_options">More options</string>
+    <string name="cd_share">Share media</string>
+    <string name="cd_memory_note">Edit memory note</string>
+    <string name="cd_people_tags">Toggle people tags</string>
+    <string name="cd_media_info">Media details and match evidence</string>
+    <string name="cd_captions_toggle">Toggle live video captions</string>
+    <string name="cd_add_media">Add photos and videos</string>
+    <string name="cd_play_pause">Play or pause video</string>
+    <string name="cd_merge_people">Merge people</string>
+    <string name="cd_restore_item">Restore item</string>
+    <string name="cd_delete_item">Remove or move to trash</string>
+</resources>

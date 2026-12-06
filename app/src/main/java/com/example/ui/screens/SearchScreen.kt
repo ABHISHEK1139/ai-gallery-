@@ -1,0 +1,544 @@
+package com.example.ui.screens
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.speech.RecognizerIntent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FilterAlt
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.NightsStay
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import coil.ImageLoader
+import coil.compose.AsyncImage
+import coil.decode.VideoFrameDecoder
+import coil.request.ImageRequest
+import com.example.R
+import com.example.media.VoiceAvailabilityState
+import com.example.search.SearchResultCard
+import com.example.ui.SearchUiState
+
+@Composable
+fun SearchScreen(
+    searchState: SearchUiState,
+    distinctPlaces: List<String>,
+    onQueryChange: (String, Boolean) -> Unit,
+    onApplySuggestion: (String, String) -> Unit,
+    onDropFilter: (String) -> Unit,
+    onToggleScreenshots: () -> Unit,
+    onClearQuery: () -> Unit,
+    onRefreshVoiceCapability: () -> Unit,
+    onOpenResult: (mediaId: Long, timestampSec: Double?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val videoImageLoader = remember(context) {
+        ImageLoader.Builder(context)
+            .components { add(VideoFrameDecoder.Factory()) }
+            .build()
+    }
+
+    LaunchedEffect(Unit) { onRefreshVoiceCapability() }
+
+    val voiceLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                onQueryChange(spoken, true)
+            }
+        }
+    }
+
+    val launchVoiceSearch = {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Try: 'didi on a boat' or 'video of bhaiya saying lovely days'")
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        try {
+            voiceLauncher.launch(intent)
+        } catch (_: Exception) {
+            onRefreshVoiceCapability()
+        }
+    }
+
+    var expandedBurstMediaId by remember { mutableStateOf<Long?>(null) }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 92.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("search_results_grid")
+        ) {
+            // 1. Search Input Bar (Always editable — never silently overwritten)
+            item(span = { GridItemSpan(2) }) {
+                OutlinedTextField(
+                    value = searchState.query,
+                    onValueChange = { onQueryChange(it, false) },
+                    placeholder = { Text("Ask: \"didi on a boat\" or \"raat mein Ayodhya\"...") },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = "Search"
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchState.query.isNotEmpty()) {
+                            IconButton(
+                                onClick = onClearQuery,
+                                modifier = Modifier.testTag("clear_search_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = stringResource(R.string.cd_clear_query)
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("search_query_input")
+                )
+            }
+
+            // 2. Starter Chips when query is empty
+            if (searchState.query.isBlank()) {
+                item(span = { GridItemSpan(2) }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Try searching naturally in English or Hinglish",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val starters = buildList {
+                            add("Night Memories" to "night")
+                            distinctPlaces.firstOrNull()?.let { add(it to it) }
+                            add("Spoken Videos" to "video")
+                            add("Didi / Sister" to "didi")
+                            add("Bhaiya / Brother" to "bhaiya")
+                            add("Boat Moments" to "boat")
+                        }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(starters.size) { idx ->
+                                val (label, q) = starters[idx]
+                                AssistChip(
+                                    onClick = { onQueryChange(q, false) },
+                                    label = { Text(label) },
+                                    modifier = Modifier.testTag("starter_chip_$idx")
+                                )
+                            }
+                        }
+                        if (searchState.voiceCapability.state == VoiceAvailabilityState.UNAVAILABLE) {
+                            Text(
+                                text = "Voice search unavailable on this device — type above.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. Editable suggestions ("Did you mean ...?") & Removable Active Filters
+            val resp = searchState.response
+            if (resp != null) {
+                val parsed = resp.parsedQuery
+                if (parsed.suggestions.isNotEmpty()) {
+                    item(span = { GridItemSpan(2) }) {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            items(parsed.suggestions.size) { idx ->
+                                val sug = parsed.suggestions[idx]
+                                AssistChip(
+                                    onClick = { onApplySuggestion(sug.originalToken, sug.suggestedText) },
+                                    label = { Text("Did you mean ${sug.suggestedText}?") },
+                                    modifier = Modifier.testTag("suggestion_chip_$idx")
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Active filter pills + Hide Screenshots toggle
+                item(span = { GridItemSpan(2) }) {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(parsed.personSlots.size) { idx ->
+                            val slot = parsed.personSlots[idx]
+                            val key = "person:${slot.matchedPersonIds.sorted().joinToString(",")}"
+                            InputChip(
+                                selected = true,
+                                onClick = { onDropFilter(key) },
+                                label = { Text(slot.label) },
+                                leadingIcon = { Icon(Icons.Filled.Person, null, Modifier.size(16.dp)) },
+                                trailingIcon = { Icon(Icons.Filled.Close, "Remove person filter", Modifier.size(16.dp)) }
+                            )
+                        }
+                        parsed.placeFilter?.let { place ->
+                            item {
+                                InputChip(
+                                    selected = true,
+                                    onClick = { onDropFilter("place:${place.lowercase()}") },
+                                    label = { Text(place) },
+                                    leadingIcon = { Icon(Icons.Filled.LocationOn, null, Modifier.size(16.dp)) },
+                                    trailingIcon = { Icon(Icons.Filled.Close, "Remove place filter", Modifier.size(16.dp)) }
+                                )
+                            }
+                        }
+                        parsed.solarLabel?.let { solar ->
+                            item {
+                                InputChip(
+                                    selected = true,
+                                    onClick = { onDropFilter("solar") },
+                                    label = { Text(solar) },
+                                    leadingIcon = { Icon(Icons.Filled.NightsStay, null, Modifier.size(16.dp)) },
+                                    trailingIcon = { Icon(Icons.Filled.Close, "Remove lighting filter", Modifier.size(16.dp)) }
+                                )
+                            }
+                        }
+                        item {
+                            FilterChip(
+                                selected = !searchState.includeScreenshots,
+                                onClick = onToggleScreenshots,
+                                label = {
+                                    Text(if (searchState.includeScreenshots) "Screenshots included" else "Hide screenshots")
+                                },
+                                leadingIcon = { Icon(Icons.Filled.FilterAlt, null, Modifier.size(16.dp)) },
+                                modifier = Modifier.testTag("toggle_screenshots_chip")
+                            )
+                        }
+                    }
+                }
+
+                // 4. Smart Partial Banner OR Weak/Empty Suggestion Card
+                if (resp.partialBanner != null) {
+                    item(span = { GridItemSpan(2) }) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = resp.partialBanner,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (resp.results.isEmpty()) {
+                    item(span = { GridItemSpan(2) }) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(16.dp)) {
+                                Text(
+                                    text = "No matching memories found with all filters.",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = "We don't fill results with unrelated photos. Try loosening a filter or check pending items.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (resp.weakRemovalSuggestions.isNotEmpty()) {
+                                    Spacer(Modifier.height(10.dp))
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(resp.weakRemovalSuggestions.size) { idx ->
+                                            val (key, label) = resp.weakRemovalSuggestions[idx]
+                                            AssistChip(
+                                                onClick = { onDropFilter(key) },
+                                                label = { Text(label) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. Ranked Results with Separate Seen vs. Heard Evidence
+                items(resp.results, key = { it.timelineItem.copy.mobileUri }) { card ->
+                    SearchResultItemCard(
+                        card = card,
+                        imageLoader = videoImageLoader,
+                        burstExpanded = expandedBurstMediaId == card.timelineItem.item?.id,
+                        onToggleBurst = {
+                            val id = card.timelineItem.item?.id
+                            expandedBurstMediaId = if (expandedBurstMediaId == id) null else id
+                        },
+                        onOpen = {
+                            card.timelineItem.item?.id?.let { id ->
+                                onOpenResult(id, card.bestTimestampSec)
+                            }
+                        }
+                    )
+                }
+
+                // 6. Pending Count Footer
+                if (resp.pendingIndexCount > 0) {
+                    item(span = { GridItemSpan(2) }) {
+                        Text(
+                            text = "${resp.pendingIndexCount} newer items are still waiting for smart analysis.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp, start = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Thumb-zone 56dp labeled Voice Search button (accessible for seniors & one-hand use)
+        val voiceEnabled = searchState.voiceCapability.state != VoiceAvailabilityState.UNAVAILABLE
+        Button(
+            onClick = launchVoiceSearch,
+            enabled = voiceEnabled,
+            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 14.dp, start = 20.dp, end = 20.dp)
+                .fillMaxWidth()
+                .height(56.dp)
+                .testTag("voice_search_button")
+        ) {
+            Icon(
+                imageVector = if (voiceEnabled) Icons.Filled.Mic else Icons.Filled.MicOff,
+                contentDescription = stringResource(R.string.cd_voice_search)
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = if (voiceEnabled) "Tap to Speak Search" else "Voice Unavailable — Type Above",
+                style = MaterialTheme.typography.titleSmall
+            )
+        }
+    }
+}
+
+@Composable
+private fun SearchResultItemCard(
+    card: SearchResultCard,
+    imageLoader: ImageLoader,
+    burstExpanded: Boolean,
+    onToggleBurst: () -> Unit,
+    onOpen: () -> Unit
+) {
+    val item = card.timelineItem.item
+    val isVideo = item?.mediaType == "video"
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen)
+            .testTag("search_result_${item?.id ?: 0}")
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1.1f)
+                    .background(MaterialTheme.colorScheme.surface)
+            ) {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data(Uri.parse(card.timelineItem.copy.mobileUri))
+                        .crossfade(true)
+                        .build(),
+                    imageLoader = imageLoader,
+                    contentDescription = card.timelineItem.copy.displayName.ifBlank { "Search result" },
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (isVideo) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PlayArrow,
+                                contentDescription = "Jump to video moment",
+                                tint = MaterialTheme.colorScheme.inverseOnSurface,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = formatDurationSec(card.bestTimestampSec ?: item?.durationSec ?: 0.0),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.inverseOnSurface
+                            )
+                        }
+                    }
+                }
+                if (card.burstCount > 1) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .clickable(onClick = onToggleBurst)
+                    ) {
+                        Text(
+                            text = "${card.burstCount} similar",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                // Separate HEARD evidence line (never attributes speaker without independent proof!)
+                if (!card.evidence.heardQuote.isNullOrBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.RecordVoiceOver,
+                            contentDescription = "Heard in video",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        val timeText = card.evidence.heardAtSec?.let { " · ${formatDurationSec(it)}" }.orEmpty()
+                        Text(
+                            text = "Heard \"${card.evidence.heardQuote}\"$timeText",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                // Separate SEEN people evidence line
+                if (card.evidence.seenPeopleLabels.isNotEmpty()) {
+                    val seenAt = card.evidence.seenAtSec?.let { " at ${formatDurationSec(it)}" }.orEmpty()
+                    Text(
+                        text = "${card.evidence.seenPeopleLabels.joinToString(", ")} seen$seenAt",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                // Place + Solar evidence
+                val metaParts = buildList {
+                    card.evidence.matchedPlace?.let { add(it) }
+                    card.evidence.matchedSolar?.let { add(it.replace('_', ' ').replaceFirstChar { c -> c.uppercase() }) }
+                }
+                if (metaParts.isNotEmpty()) {
+                    Text(
+                        text = metaParts.joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                // Visual / Memory note evidence
+                card.evidence.matchedVisualOrNote?.let { snippet ->
+                    Text(
+                        text = snippet,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (burstExpanded && card.burstSiblings.isNotEmpty()) {
+                    Text(
+                        text = "+ ${card.burstSiblings.size} burst shots in same moment",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.tertiary
+                    )
+                }
+            }
+        }
+    }
+}

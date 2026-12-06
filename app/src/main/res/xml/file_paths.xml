@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="shared_clips" path="shared_clips/" />
+    <cache-path name="thumbnails" path="thumbnails/" />
+</paths>

@@ -1,0 +1,6 @@
+{
+  "name": "AI Gallery",
+  "description": "Privacy-first offline smart photo and video gallery with local SQLite FTS5 search, voice input, Hinglish family aliases, live video captions, safe clip sharing, and LAN PC sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
