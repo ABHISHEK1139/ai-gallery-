@@ -10,25 +10,37 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ClosedCaptionDisabled
 import androidx.compose.material.icons.filled.ContentCut
@@ -73,12 +85,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
@@ -120,13 +137,20 @@ fun MediaViewerScreen(
     onMarkSystemTrashed: (mobileUri: String) -> Unit,
     onExportVideoMoment: suspend (Uri, Long, Long) -> ClipExportResult,
     onLaunchShareIntent: (Uri, String) -> Unit,
+    siblingMediaIds: List<Long> = emptyList(),
+    onNavigateToMedia: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     if (entry == null || entry.item == null) {
-        Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Box(
+            modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+            contentAlignment = Alignment.Center
+        ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("This item is no longer available.")
                 Spacer(Modifier.height(12.dp))
@@ -154,7 +178,25 @@ fun MediaViewerScreen(
     var creatingNewPersonForFace by remember { mutableStateOf<FaceEntity?>(null) }
     var showCreateTagWithoutFace by remember { mutableStateOf(false) }
     var captionsEnabled by remember(captionsDefaultOn) { mutableStateOf(captionsDefaultOn) }
-    var currentVideoPosMs by remember { mutableLongStateOf(((initialTimestampSec ?: 0.0) * 1000.0).toLong()) }
+    var showNoCaptionsHint by remember(item.id) { mutableStateOf(false) }
+    var currentVideoPosMs by remember(item.id) { mutableLongStateOf(((initialTimestampSec ?: 0.0) * 1000.0).toLong()) }
+    var photoScale by remember(item.id) { mutableFloatStateOf(1f) }
+    var photoOffset by remember(item.id) { mutableStateOf(Offset.Zero) }
+
+    val currentIndex = remember(siblingMediaIds, item.id) { siblingMediaIds.indexOf(item.id) }
+    val prevMediaId = remember(siblingMediaIds, currentIndex) {
+        if (currentIndex > 0) siblingMediaIds[currentIndex - 1] else null
+    }
+    val nextMediaId = remember(siblingMediaIds, currentIndex) {
+        if (currentIndex in 0 until siblingMediaIds.lastIndex) siblingMediaIds[currentIndex + 1] else null
+    }
+
+    LaunchedEffect(showNoCaptionsHint) {
+        if (showNoCaptionsHint) {
+            delay(2600)
+            showNoCaptionsHint = false
+        }
+    }
 
     // System Trash launcher (API 30+ MediaStore-backed copies ONLY)
     val trashLauncher = rememberLauncherForActivityResult(
@@ -211,6 +253,7 @@ fun MediaViewerScreen(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
     ) {
         // Top Bar
         Row(
@@ -224,22 +267,38 @@ fun MediaViewerScreen(
             }
             Column(modifier = Modifier.weight(1f)) {
                 val dateTitle = item.capturedAtUtc?.take(10) ?: item.captureDateOnly ?: copy.album
+                val posSuffix = if (currentIndex >= 0 && siblingMediaIds.size > 1) {
+                    "${currentIndex + 1} / ${siblingMediaIds.size}"
+                } else null
                 val subtitle = listOfNotNull(
                     item.placeName?.takeIf { it.isNotBlank() },
-                    item.solarPhase.takeIf { it != "unknown" }?.replace('_', ' ')?.replaceFirstChar { it.uppercase() }
+                    posSuffix
                 ).joinToString(" · ")
-                Text(text = dateTitle, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = dateTitle,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 if (subtitle.isNotBlank()) {
                     Text(
                         text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
             if (isVideo) {
                 IconButton(
-                    onClick = { captionsEnabled = !captionsEnabled },
+                    onClick = {
+                        if (utterances.isEmpty()) {
+                            showNoCaptionsHint = true
+                        } else {
+                            captionsEnabled = !captionsEnabled
+                        }
+                    },
                     modifier = Modifier.testTag("viewer_captions_toggle")
                 ) {
                     Icon(
@@ -339,79 +398,193 @@ fun MediaViewerScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Live Captions Overlay (with explicit availability pill when captions are toggled on)
-                if (captionsEnabled) {
-                    if (!activeSubtitleText.isNullOrBlank()) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.80f),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 16.dp, vertical = 68.dp)
-                                .testTag("live_subtitle_overlay")
-                        ) {
-                            Text(
-                                text = activeSubtitleText,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.inverseOnSurface,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                            )
-                        }
-                    } else {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier
-                                .align(Alignment.TopCenter)
-                                .padding(top = 10.dp)
-                                .testTag("captions_status_badge")
-                        ) {
-                            Text(
-                                text = captionsAvailabilityLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
+                // Live Captions Overlay (never obstructs video with a permanent "unavailable" banner on open!)
+                if (captionsEnabled && !activeSubtitleText.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.80f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 16.dp, vertical = 68.dp)
+                            .testTag("live_subtitle_overlay")
+                    ) {
+                        Text(
+                            text = activeSubtitleText,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.inverseOnSurface,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
+                    }
+                } else if (showNoCaptionsHint) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 10.dp)
+                            .testTag("captions_status_badge")
+                    ) {
+                        Text(
+                            text = captionsAvailabilityLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
                     }
                 }
             } else {
-                AsyncImage(
-                    model = Uri.parse(copy.mobileUri),
-                    contentDescription = copy.displayName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                )
-                if (showFaceOverlay) {
-                    faces.forEach { face ->
-                        val bbox = GalleryRepository.parseBbox(face.bboxNormJson)
-                        if (bbox != null) {
-                            val leftDp = boxW * bbox[0]
-                            val topDp = boxH * bbox[1]
-                            val widthDp = (boxW * (bbox[2] - bbox[0])).coerceAtLeast(48.dp)
-                            val heightDp = (boxH * (bbox[3] - bbox[1])).coerceAtLeast(48.dp)
-                            val label = face.personId?.let { peopleById[it]?.person?.displayName } ?: "Tap to name"
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .offset(x = leftDp, y = topDp)
-                                    .size(width = widthDp, height = heightDp)
-                                    .border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp))
-                                    .clickable { editingFace = face }
-                            ) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.align(Alignment.BottomCenter)
-                                ) {
-                                    Text(
-                                        text = label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
+                // Pinch-to-zoom + pan + double-tap zoom + swipe prev/next when unzoomed
+                val gestureModifier = Modifier
+                    .fillMaxSize()
+                    .clipToBounds()
+                    .pointerInput(item.id) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (photoScale > 1.1f) {
+                                    photoScale = 1f
+                                    photoOffset = Offset.Zero
+                                } else {
+                                    photoScale = 2.4f
                                 }
+                            }
+                        )
+                    }
+                    .pointerInput(item.id, prevMediaId, nextMediaId) {
+                        if (photoScale <= 1.05f) {
+                            var totalDragX = 0f
+                            detectHorizontalDragGestures(
+                                onDragStart = { totalDragX = 0f },
+                                onHorizontalDrag = { _, dragAmount ->
+                                    totalDragX += dragAmount
+                                },
+                                onDragEnd = {
+                                    if (totalDragX > 120f && prevMediaId != null) {
+                                        onNavigateToMedia(prevMediaId)
+                                    } else if (totalDragX < -120f && nextMediaId != null) {
+                                        onNavigateToMedia(nextMediaId)
+                                    }
+                                    totalDragX = 0f
+                                }
+                            )
+                        }
+                    }
+                    .pointerInput(item.id) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            val newScale = (photoScale * zoom).coerceIn(1f, 4f)
+                            photoScale = newScale
+                            if (newScale <= 1.02f) {
+                                photoOffset = Offset.Zero
+                            } else {
+                                val maxX = (size.width * (newScale - 1f)) / 2f
+                                val maxY = (size.height * (newScale - 1f)) / 2f
+                                photoOffset = Offset(
+                                    x = (photoOffset.x + pan.x).coerceIn(-maxX, maxX),
+                                    y = (photoOffset.y + pan.y).coerceIn(-maxY, maxY)
+                                )
+                            }
+                        }
+                    }
+
+                Box(modifier = gestureModifier) {
+                    AsyncImage(
+                        model = Uri.parse(copy.mobileUri),
+                        contentDescription = copy.displayName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = photoScale,
+                                scaleY = photoScale,
+                                translationX = photoOffset.x,
+                                translationY = photoOffset.y
+                            )
+                    )
+
+                    if (showFaceOverlay && photoScale <= 1.05f) {
+                        // Project normalized image coordinates onto actual ContentScale.Fit rect
+                        val imgRatio = if (item.width > 0 && item.height > 0) {
+                            item.width.toFloat() / item.height.toFloat()
+                        } else {
+                            (boxW.value / boxH.value).coerceAtLeast(0.1f)
+                        }
+                        val boxRatio = (boxW.value / boxH.value).coerceAtLeast(0.1f)
+                        val fittedW = if (imgRatio > boxRatio) boxW else boxH * imgRatio
+                        val fittedH = if (imgRatio > boxRatio) boxW / imgRatio else boxH
+                        val fitOffsetX = (boxW - fittedW) / 2f
+                        val fitOffsetY = (boxH - fittedH) / 2f
+
+                        faces.forEach { face ->
+                            val bbox = GalleryRepository.parseBbox(face.bboxNormJson)
+                            if (bbox != null) {
+                                val leftDp = fitOffsetX + fittedW * bbox[0]
+                                val topDp = fitOffsetY + fittedH * bbox[1]
+                                val widthDp = (fittedW * (bbox[2] - bbox[0])).coerceAtLeast(48.dp)
+                                val heightDp = (fittedH * (bbox[3] - bbox[1])).coerceAtLeast(48.dp)
+                                val label = face.personId?.let { peopleById[it]?.person?.displayName } ?: "Tap to name"
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .offset(x = leftDp, y = topDp)
+                                        .size(width = widthDp, height = heightDp)
+                                        .border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp))
+                                        .clickable { editingFace = face }
+                                ) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.align(Alignment.BottomCenter)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Accessible prev/next arrows for easy browsing without relying only on swipe
+                    if (photoScale <= 1.05f && prevMediaId != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.38f),
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .padding(start = 8.dp)
+                        ) {
+                            IconButton(
+                                onClick = { onNavigateToMedia(prevMediaId) },
+                                modifier = Modifier.testTag("viewer_prev_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                    contentDescription = "Previous photo",
+                                    tint = MaterialTheme.colorScheme.inverseOnSurface
+                                )
+                            }
+                        }
+                    }
+                    if (photoScale <= 1.05f && nextMediaId != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.38f),
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = 8.dp)
+                        ) {
+                            IconButton(
+                                onClick = { onNavigateToMedia(nextMediaId) },
+                                modifier = Modifier.testTag("viewer_next_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                    contentDescription = "Next photo",
+                                    tint = MaterialTheme.colorScheme.inverseOnSurface
+                                )
                             }
                         }
                     }
@@ -549,6 +722,8 @@ fun MediaViewerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding()
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -711,6 +886,7 @@ fun MediaViewerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -728,8 +904,12 @@ fun MediaViewerScreen(
                 if (!item.caption.isNullOrBlank()) {
                     Text("Scene description: ${item.caption}", style = MaterialTheme.typography.bodyMedium)
                 }
+                val formattedLighting = when (item.solarPhase) {
+                    "unknown" -> "Not measured"
+                    else -> item.solarPhase.replace('_', ' ').replaceFirstChar { it.uppercase() }
+                }
                 Text(
-                    text = "Lighting: ${item.solarPhase} (${item.solarSource ?: "not measured"})",
+                    text = "Lighting: $formattedLighting",
                     style = MaterialTheme.typography.bodySmall
                 )
                 if (item.moodTags.isNotBlank()) {
@@ -842,6 +1022,7 @@ fun MediaViewerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {

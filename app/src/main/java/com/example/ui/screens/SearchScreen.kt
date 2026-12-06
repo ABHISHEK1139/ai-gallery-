@@ -87,6 +87,8 @@ fun SearchScreen(
     onRefreshVoiceCapability: () -> Unit,
     onOpenResult: (mediaId: Long, timestampSec: Double?) -> Unit,
     onResumeIndexing: () -> Unit = {},
+    libraryCount: Int = -1,
+    onAddPhotosClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -336,20 +338,37 @@ fun SearchScreen(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.padding(16.dp)) {
-                                Text(
-                                    text = "No matching memories found with all filters.",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    text = "We don't fill results with unrelated photos. Try loosening a filter or check pending items.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                if (resp.pendingIndexCount > 0) {
+                                if (libraryCount == 0) {
+                                    Text(
+                                        text = "Your gallery is empty.",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = "Add a gallery folder (like DCIM or Camera) or pick photos first to search them offline.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                     Spacer(Modifier.height(10.dp))
-                                    Button(onClick = onResumeIndexing) {
-                                        Text("Resume Organizing (${resp.pendingIndexCount} left)")
+                                    Button(onClick = onAddPhotosClick) {
+                                        Text("Add Photos or Folder")
+                                    }
+                                } else {
+                                    Text(
+                                        text = "No matching memories found with all filters.",
+                                        style = MaterialTheme.typography.titleMedium
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Text(
+                                        text = "We don't fill results with unrelated photos. Try loosening a filter or check pending items.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (resp.pendingIndexCount > 0) {
+                                        Spacer(Modifier.height(10.dp))
+                                        Button(onClick = onResumeIndexing) {
+                                            Text("Resume Organizing (${resp.pendingIndexCount} left)")
+                                        }
                                     }
                                 }
                                 if (resp.weakRemovalSuggestions.isNotEmpty()) {

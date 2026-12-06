@@ -50,6 +50,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -253,21 +254,23 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
      * AND silently checks connected gallery folders for newly captured photos & videos on app launch/resume.
      * Shows zero UI or progress banners when everything is already up to date.
      */
-    fun autoRefreshConnectedFoldersIfNeeded() {
-        val prefs = preferences.value
-        if (prefs.localIndexingPaused) return
+    fun autoRefreshConnectedFoldersIfNeeded(force: Boolean = false) {
         if (activeIndexJob?.isActive == true) return
         val nowMs = System.currentTimeMillis()
-        if (nowMs - lastAutoScanMs < 10_000L) return
+        if (!force && nowMs - lastAutoScanMs < 10_000L) return
         lastAutoScanMs = nowMs
 
         activeIndexJob = viewModelScope.launch {
             try {
+                // Always read real persisted DataStore preferences (never cold-start default emptySet!)
+                val prefs = preferencesRepository.preferences.first()
+                if (prefs.localIndexingPaused) return@launch
+
                 // 1. Always resume any interrupted or half-analyzed items first!
-                resumePendingAnalysisInternal()
+                resumePendingAnalysisInternal(prefs)
                 // 2. Then check connected gallery folders for newly added photos & videos
                 if (!isLocalPaused() && prefs.connectedFolderUris.isNotEmpty()) {
-                    scanAndImportNewFolderEntries(silentIfEmpty = true)
+                    scanAndImportNewFolderEntries(silentIfEmpty = true, prefsOverride = prefs)
                 }
                 // 3. Backfill optional EmbeddingGemma vectors silently if pack is installed
                 if (!isLocalPaused() && embeddingEngine.isModelReady()) {
@@ -279,8 +282,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun resumePendingAnalysisInternal(): Int {
-        val prefs = preferences.value
+    private suspend fun resumePendingAnalysisInternal(prefsOverride: UserPreferences? = null): Int {
+        val prefs = prefsOverride ?: preferencesRepository.preferences.first()
         val app = getApplication<Application>()
         val pending = withContext(Dispatchers.IO) { repository.dao.getItemsNeedingLocalAnalysis() }
         if (pending.isEmpty()) return 0
@@ -304,9 +307,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         return analyzed
     }
 
-    private suspend fun scanAndImportNewFolderEntries(silentIfEmpty: Boolean): Int {
+    private suspend fun scanAndImportNewFolderEntries(
+        silentIfEmpty: Boolean,
+        prefsOverride: UserPreferences? = null
+    ): Int {
         val app = getApplication<Application>()
-        val prefs = preferences.value
+        val prefs = prefsOverride ?: preferencesRepository.preferences.first()
         val folders = prefs.connectedFolderUris
         if (folders.isEmpty()) return 0
 

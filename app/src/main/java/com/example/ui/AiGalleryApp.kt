@@ -83,6 +83,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.R
 import com.example.data.db.MediaItemEntity
+import com.example.ui.screens.AlbumDetailScreen
 import com.example.ui.screens.AlbumsScreen
 import com.example.ui.screens.MediaViewerScreen
 import com.example.ui.screens.PcPairingScreen
@@ -171,7 +172,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
     }
     LaunchedEffect(preferences.connectedFolderUris) {
         if (preferences.connectedFolderUris.isNotEmpty() && !preferences.localIndexingPaused) {
-            viewModel.autoRefreshConnectedFoldersIfNeeded()
+            viewModel.autoRefreshConnectedFoldersIfNeeded(force = true)
         }
     }
 
@@ -360,7 +361,9 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                 val tArg = ts?.toString() ?: "-1"
                                 navController.navigate("viewer/$id?t=$tArg")
                             },
-                            onResumeIndexing = { viewModel.resumeLocalIndexing() }
+                            onResumeIndexing = { viewModel.resumeLocalIndexing() },
+                            libraryCount = timeline.size,
+                            onAddPhotosClick = openAddMediaOptions
                         )
                     }
 
@@ -405,10 +408,38 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                         AlbumsScreen(
                             albums = albums,
                             removedCount = removedCopies.size,
+                            onOpenAlbum = { album ->
+                                val encodedBucket = Uri.encode(album.bucketId)
+                                val encodedName = Uri.encode(album.albumName)
+                                navController.navigate("album_detail/$encodedBucket?name=$encodedName&excluded=${album.isExcluded}")
+                            },
                             onExcludeAlbum = { album -> viewModel.excludeAlbum(album, purgeDerivedData = true) },
                             onReincludeAlbum = { album -> viewModel.reincludeAlbum(album) },
                             onOpenRemovedItems = { navController.navigate("trash") },
                             onAddPhotosToAlbum = openAddMediaOptions
+                        )
+                    }
+
+                    composable(
+                        route = "album_detail/{bucketId}?name={name}&excluded={excluded}",
+                        arguments = listOf(
+                            navArgument("bucketId") { type = NavType.StringType },
+                            navArgument("name") { type = NavType.StringType; defaultValue = "Album" },
+                            navArgument("excluded") { type = NavType.BoolType; defaultValue = false }
+                        )
+                    ) { backEntry ->
+                        val bucketId = backEntry.arguments?.getString("bucketId").orEmpty()
+                        val albumName = backEntry.arguments?.getString("name") ?: "Album"
+                        val isExcluded = backEntry.arguments?.getBoolean("excluded") ?: false
+                        val albumPhotos = remember(timeline, bucketId) {
+                            timeline.filter { it.copy.bucketId == bucketId }
+                        }
+                        AlbumDetailScreen(
+                            albumName = albumName,
+                            isExcluded = isExcluded,
+                            albumPhotos = albumPhotos,
+                            onBack = { navController.popBackStack() },
+                            onOpenMedia = { mid -> navController.navigate("viewer/$mid?t=-1") }
                         )
                     }
 
@@ -444,6 +475,10 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             similarOrig = viewModel.findSimilarTaggedOriginal(mediaId)
                         }
 
+                        val siblingIds = remember(timeline) {
+                            timeline.mapNotNull { it.item?.id }.distinct()
+                        }
+
                         MediaViewerScreen(
                             entry = itemEntry,
                             initialTimestampSec = tsSec,
@@ -470,6 +505,16 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             onLaunchShareIntent = { uri, mime ->
                                 val intent = viewModel.clipExporter.buildShareIntent(uri, mime)
                                 context.startActivity(Intent.createChooser(intent, "Share memory"))
+                            },
+                            siblingMediaIds = siblingIds,
+                            onNavigateToMedia = { targetId ->
+                                val currentDestId = navController.currentDestination?.id
+                                navController.navigate("viewer/$targetId?t=-1") {
+                                    if (currentDestId != null) {
+                                        popUpTo(currentDestId) { inclusive = true }
+                                    }
+                                    launchSingleTop = true
+                                }
                             }
                         )
                     }
