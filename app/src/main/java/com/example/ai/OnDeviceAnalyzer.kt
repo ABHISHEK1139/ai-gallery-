@@ -383,44 +383,48 @@ class OnDeviceAnalyzer(
         var photoPhash: Long? = null
 
         if (!isVideo) {
-            resolver.openInputStream(uri)?.use { stream ->
-                val exif = ExifInterface(stream)
-                val rawW = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
-                val rawH = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
-                val orientation = exif.getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-                val swapped = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
-                    orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
-                    orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
-                    orientation == ExifInterface.ORIENTATION_TRANSVERSE
-                width = if (swapped) rawH else rawW
-                height = if (swapped) rawW else rawH
+            try {
+                resolver.openInputStream(uri)?.use { stream ->
+                    val exif = ExifInterface(stream)
+                    val rawW = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                    val rawH = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                    val orientation = exif.getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                    val swapped = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                        orientation == ExifInterface.ORIENTATION_ROTATE_270 ||
+                        orientation == ExifInterface.ORIENTATION_TRANSPOSE ||
+                        orientation == ExifInterface.ORIENTATION_TRANSVERSE
+                    width = if (swapped) rawH else rawW
+                    height = if (swapped) rawW else rawH
 
-                val dt = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
-                    ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
-                val offset = exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL)
-                    ?: exif.getAttribute(ExifInterface.TAG_OFFSET_TIME)
-                if (!dt.isNullOrBlank()) {
-                    captureRaw = dt
-                    // F23: Convert real EXIF offset to UTC; if offset missing, keep captureDateOnly + captureRaw without fabricating Z!
-                    val utcConverted = convertExifToUtcIso(dt, offset)
-                    if (utcConverted != null) {
-                        captureUtc = utcConverted
-                        captureDateOnly = utcConverted.take(10)
-                        captureSource = "exif_with_offset"
-                    } else {
-                        captureDateOnly = extractExifDateOnly(dt)
-                        captureUtc = null
-                        captureSource = "exif_local"
+                    val dt = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                        ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+                    val offset = exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL)
+                        ?: exif.getAttribute(ExifInterface.TAG_OFFSET_TIME)
+                    if (!dt.isNullOrBlank()) {
+                        captureRaw = dt
+                        // F23: Convert real EXIF offset to UTC; if offset missing, keep captureDateOnly + captureRaw without fabricating Z!
+                        val utcConverted = convertExifToUtcIso(dt, offset)
+                        if (utcConverted != null) {
+                            captureUtc = utcConverted
+                            captureDateOnly = utcConverted.take(10)
+                            captureSource = "exif_with_offset"
+                        } else {
+                            captureDateOnly = extractExifDateOnly(dt)
+                            captureUtc = null
+                            captureSource = "exif_local"
+                        }
+                    }
+                    val latLon = exif.latLong
+                    if (latLon != null && latLon.size == 2) {
+                        lat = latLon[0]
+                        lon = latLon[1]
                     }
                 }
-                val latLon = exif.latLong
-                if (latLon != null && latLon.size == 2) {
-                    lat = latLon[0]
-                    lon = latLon[1]
-                }
+            } catch (_: Exception) {
+                // Corrupt or unsupported EXIF header must never drop a valid photo during ingestion
             }
         } else {
             val retriever = MediaMetadataRetriever()
@@ -575,6 +579,8 @@ class OnDeviceAnalyzer(
                         updatedAt = now
                     )
                 )
+                // Attach any manual captions previously restored from backup before this media file was scanned
+                repository.reconcilePendingManualCaptionsInTransaction(fileHash, now)
             }
 
             var facesDetected = 0
@@ -836,10 +842,13 @@ class OnDeviceAnalyzer(
                     )
 
                     val existingEmbeddings = repository.dao.getEmbeddingsForMedia(item.id)
-                    val maxExistingCompatibleDims = existingEmbeddings
-                        .filter { EmbeddingGemmaEngine.isCompatibleModel(it.modelId, it.modelRevision) }
+                    val maxExistingVisualDims = existingEmbeddings
+                        .filter {
+                            (it.modality == "image" || it.modality == "video_frame") &&
+                                EmbeddingGemmaEngine.isCompatibleModel(it.modelId, it.modelRevision)
+                        }
                         .maxOfOrNull { it.dims } ?: 0
-                    if (frameEmbeddings.isNotEmpty() && !(isAlreadyPcTier && maxExistingCompatibleDims >= frameEmbeddings.first().second.size)) {
+                    if (frameEmbeddings.isNotEmpty() && !(isAlreadyPcTier && maxExistingVisualDims >= frameEmbeddings.first().second.size)) {
                         for ((sec, vec) in frameEmbeddings) {
                             // R20: Reuse existing keyframe near timestamp instead of creating duplicate segments
                             val segId = if (isVideo) {
@@ -931,6 +940,15 @@ class OnDeviceAnalyzer(
                             box to ts
                         }
                         val allPeople = repository.dao.getAllPeople().toMutableList()
+                        // Opportunistically backfill missing centroids for manually-created or restored people
+                        for (idx in allPeople.indices) {
+                            val p = allPeople[idx]
+                            if (!p.isIgnored && p.mobileCentroidJson.isNullOrBlank()) {
+                                updatePersonCentroidRunningAverage(p.id, now)?.let { repaired ->
+                                    allPeople[idx] = repaired
+                                }
+                            }
+                        }
                         val rejections = repository.dao.getAllPersonRejections()
                         val assignedInThisMedia = remainingFaces.mapNotNull { f ->
                             allPeople.firstOrNull { it.id == f.personId }?.personUuid
@@ -1177,7 +1195,11 @@ class OnDeviceAnalyzer(
         if (!captureUtc.isNullOrBlank()) {
             val targetEpoch = parseUtcIsoToEpochSec(captureUtc)
             if (targetEpoch != null) {
-                val nearby = repository.dao.getAllMediaItems()
+                val windowItems = repository.dao.getMediaItemsCapturedBetween(
+                    minUtc = epochSecToUtcIso(targetEpoch - 7200L),
+                    maxUtc = epochSecToUtcIso(targetEpoch + 7200L)
+                )
+                val nearby = windowItems
                     .filter { !it.placeName.isNullOrBlank() && it.indexTier != "excluded" && !it.capturedAtUtc.isNullOrBlank() }
                     .mapNotNull { cand ->
                         val candEpoch = parseUtcIsoToEpochSec(cand.capturedAtUtc) ?: return@mapNotNull null
@@ -1203,9 +1225,17 @@ class OnDeviceAnalyzer(
         }
     }
 
+    private fun epochSecToUtcIso(epochSec: Long): String {
+        val sdf = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        return sdf.format(java.util.Date(epochSec * 1000L))
+    }
+
     /**
      * F33: Burst grouping requires BOTH visual similarity (<= 6 Hamming distance) AND temporal
      * proximity (<= 15 seconds when UTC timestamps exist, or same captureDateOnly otherwise).
+     * Uses indexed time-window lookup when captureUtc is present to avoid O(N^2) table scans.
      */
     private suspend fun findMatchingBurstGroup(
         phash: Long,
@@ -1214,8 +1244,15 @@ class OnDeviceAnalyzer(
     ): String? {
         val targetEpoch = parseUtcIsoToEpochSec(captureUtc)
         val targetDate = captureDateOnly ?: captureUtc?.take(10)
-        val existing = repository.dao.getAllMediaItems()
-        val close = existing.firstOrNull { cand ->
+        val candidates = if (targetEpoch != null) {
+            repository.dao.getMediaItemsCapturedBetween(
+                minUtc = epochSecToUtcIso(targetEpoch - 15L),
+                maxUtc = epochSecToUtcIso(targetEpoch + 15L)
+            )
+        } else {
+            repository.dao.getAllMediaItems()
+        }
+        val close = candidates.firstOrNull { cand ->
             if (cand.photoPhash == null) return@firstOrNull false
             if (GalleryRepository.hammingDistance64(phash, cand.photoPhash) > 6) return@firstOrNull false
             val candEpoch = parseUtcIsoToEpochSec(cand.capturedAtUtc)
@@ -1334,12 +1371,16 @@ class OnDeviceAnalyzer(
      */
     private fun decodeScaledBitmap(uri: Uri, maxDim: Int): Bitmap? {
         return try {
-            val orientation = context.contentResolver.openInputStream(uri)?.use { stream ->
-                ExifInterface(stream).getAttributeInt(
-                    ExifInterface.TAG_ORIENTATION,
-                    ExifInterface.ORIENTATION_NORMAL
-                )
-            } ?: ExifInterface.ORIENTATION_NORMAL
+            val orientation = try {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    ExifInterface(stream).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            } catch (_: Exception) {
+                ExifInterface.ORIENTATION_NORMAL
+            }
 
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }

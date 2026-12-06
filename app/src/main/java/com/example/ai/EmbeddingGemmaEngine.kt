@@ -11,6 +11,7 @@ import com.google.ai.edge.litertlm.EmbeddingEngineConfig
 import com.google.ai.edge.litertlm.InputData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -104,10 +105,12 @@ class EmbeddingGemmaEngine(private val context: Context) {
             val recordedModelId = obj.optString("modelId", "")
             val recordedRevision = obj.optString("modelRevision", "")
             val recordedSize = obj.optLong("sizeBytes", -1L)
+            val recordedLastModified = obj.optLong("lastModified", -1L)
             val recordedSha = obj.optString("sha256", "")
             verified &&
                 isCompatibleModel(recordedModelId, recordedRevision) &&
                 recordedSize == len &&
+                (recordedLastModified <= 0L || recordedLastModified == file.lastModified()) &&
                 isValidSha256Hex(recordedSha)
         } catch (_: Exception) {
             false
@@ -323,6 +326,14 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 statusMessage = "Installed ($sizeMb MB) · Ready offline"
             )
             Result.success(modelFile)
+        } catch (te: TimeoutCancellationException) {
+            partFile.delete()
+            _status.value = _status.value.copy(
+                isDownloading = false,
+                downloadProgress = 0f,
+                statusMessage = "Download timed out — retry on Wi-Fi"
+            )
+            Result.failure(te)
         } catch (ce: CancellationException) {
             partFile.delete()
             _status.value = _status.value.copy(
@@ -461,6 +472,17 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 Log.w(TAG, "EmbeddingGemma 2 init failed on $label backend, trying fallback", e)
             }
         }
+        // Both GPU and CPU failed to initialize this file — invalidate the verified sidecar so UI doesn't report "Ready offline"
+        try {
+            if (verifiedSidecarFile.exists()) verifiedSidecarFile.delete()
+        } catch (_: Exception) {}
+        activeBackendName = "Not loaded"
+        _status.value = _status.value.copy(
+            isInstalled = false,
+            installedSizeMb = 0,
+            activeBackend = "Not loaded",
+            statusMessage = "Model pack could not initialize — tap to re-download"
+        )
         return null
     }
 
@@ -682,7 +704,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
         }
 
         fun formatSearchQueryPrompt(query: String): String =
-            "task: search query | text: ${query.trim()}"
+            "task: search result | query: ${query.trim()}"
 
         fun formatDocumentPrompt(title: String?, content: String): String {
             val cleanTitle = title?.trim().takeIf { !it.isNullOrBlank() } ?: "none"

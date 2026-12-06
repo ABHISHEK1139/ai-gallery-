@@ -116,7 +116,28 @@ data class VideoSegmentEntity(
     val transcript: String? = null,
     val caption: String? = null,
     @ColumnInfo(name = "visual_labels") val visualLabels: String? = null,
-    @ColumnInfo(name = "source", defaultValue = "'machine'") val source: String = "machine" // "machine" | "manual"
+    @ColumnInfo(name = "source", defaultValue = "'machine'") val source: String = "machine" // "machine" | "manual" | "legacy_unknown"
+)
+
+/**
+ * Durable queue of user-authored video captions restored from a backup before the corresponding
+ * video file has been scanned/indexed on a replacement phone. Automatically reconciled into
+ * `video_segments` (with `source = "manual"`) as soon as a media item with matching `file_hash` is indexed.
+ */
+@Entity(
+    tableName = "pending_manual_captions",
+    indices = [
+        Index(value = ["file_hash"]),
+        Index(value = ["file_hash", "start_sec", "end_sec", "transcript"], unique = true)
+    ]
+)
+data class PendingManualCaptionEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    @ColumnInfo(name = "file_hash") val fileHash: String,
+    @ColumnInfo(name = "start_sec") val startSec: Double,
+    @ColumnInfo(name = "end_sec") val endSec: Double,
+    val transcript: String,
+    @ColumnInfo(name = "updated_at") val updatedAt: String
 )
 
 @Entity(
@@ -352,7 +373,8 @@ data class SyncUploadEntity(
     @ColumnInfo(name = "original_sha256") val originalSha256: String,
     @ColumnInfo(name = "payload_sha256") val payloadSha256: String,
     @ColumnInfo(name = "payload_bytes") val payloadBytes: Long,
-    @ColumnInfo(name = "durable_offset") val durableOffset: Long
+    @ColumnInfo(name = "durable_offset") val durableOffset: Long,
+    @ColumnInfo(name = "input_kind", defaultValue = "'original'") val inputKind: String = "original"
 )
 
 /**

@@ -103,7 +103,7 @@ fun PhotosScreen(
         timeline.count { it.item?.indexTier == "pending_pc_sync" }
     }
     val hasIndexedItems = remember(timeline) {
-        timeline.any { it.item?.indexTier in setOf("mobile_draft", "pc_hd") }
+        timeline.any { it.item?.indexTier in setOf("mobile_draft", "pc_hd", "pc_partial") }
     }
     // Single gentle Lazy Face Nudge per session for an unnamed recurring person (14-day dismissal expires cleanly)
     val nowUtcIso = remember {

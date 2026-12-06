@@ -470,10 +470,13 @@ fun PersonDetailScreen(
             }
         }
 
-        // Multi-date preview strip so user verifies group members before naming
-        if (personPhotos.isNotEmpty()) {
+        // Multi-date preview strip deduplicated by mediaId so multi-copy photos never appear twice
+        val uniquePersonPhotos = remember(personPhotos) {
+            personPhotos.distinctBy { it.item?.id ?: it.copy.mobileUri }
+        }
+        if (uniquePersonPhotos.isNotEmpty()) {
             Text(
-                text = "Appearances (${personPhotos.size})",
+                text = "Appearances (${uniquePersonPhotos.size})",
                 style = MaterialTheme.typography.titleSmall,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
             )
@@ -484,7 +487,7 @@ fun PersonDetailScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(personPhotos, key = { it.copy.mobileUri }) { entry ->
+                items(uniquePersonPhotos, key = { it.item?.id ?: it.copy.mobileUri }) { entry ->
                     Box(
                         modifier = Modifier
                             .aspectRatio(1f)

@@ -127,7 +127,9 @@ import com.example.sync.PinCertificateProbe
 import com.example.ui.SyncUiState
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -182,14 +184,22 @@ fun SettingsScreen(
         }
     }
 
+    var fileIoError by remember { mutableStateOf<String?>(null) }
+
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val json = onExportBackupJson()
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
+                try {
+                    val json = onExportBackupJson()
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        } ?: throw IllegalStateException("Could not open backup destination.")
+                    }
+                } catch (e: Exception) {
+                    fileIoError = "Backup export failed: ${e.localizedMessage ?: "unable to write file."}"
                 }
             }
         }
@@ -200,9 +210,17 @@ fun SettingsScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                if (!raw.isNullOrBlank()) {
-                    onPreviewRestoreJson(raw)
+                try {
+                    val raw = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    }
+                    if (!raw.isNullOrBlank()) {
+                        onPreviewRestoreJson(raw)
+                    } else {
+                        fileIoError = "Selected backup file is empty or unreadable."
+                    }
+                } catch (e: Exception) {
+                    fileIoError = "Could not read backup file: ${e.localizedMessage ?: "unknown error."}"
                 }
             }
         }
@@ -213,12 +231,29 @@ fun SettingsScreen(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                val script = PcCompanionScriptGenerator.generateRunnablePythonServer(context)
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(script.toByteArray(Charsets.UTF_8))
+                try {
+                    withContext(Dispatchers.IO) {
+                        val script = PcCompanionScriptGenerator.generateRunnablePythonServer(context)
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(script.toByteArray(Charsets.UTF_8))
+                        } ?: throw IllegalStateException("Could not open script destination.")
+                    }
+                } catch (e: Exception) {
+                    fileIoError = "Could not save PC companion script: ${e.localizedMessage ?: "unable to write file."}"
                 }
             }
         }
+    }
+
+    fileIoError?.let { errMsg ->
+        AlertDialog(
+            onDismissRequest = { fileIoError = null },
+            title = { Text("File Operation Failed") },
+            text = { Text(errMsg) },
+            confirmButton = {
+                TextButton(onClick = { fileIoError = null }) { Text("OK") }
+            }
+        )
     }
 
     var architectureTab by remember { mutableIntStateOf(0) }
@@ -1538,15 +1573,25 @@ private fun QrCameraScannerPreview(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     onQrScanned: (String) -> Boolean
 ) {
-    val context = LocalContext.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val scanner = remember { BarcodeScanning.getClient() }
     var handled by remember { mutableStateOf(false) }
+    var disposed by remember { mutableStateOf(false) }
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
+            disposed = true
+            try {
+                boundProvider?.unbindAll()
+            } catch (_: Exception) {
+            }
+            boundProvider = null
             cameraExecutor.shutdown()
-            scanner.close()
+            try {
+                scanner.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -1555,8 +1600,10 @@ private fun QrCameraScannerPreview(
             val previewView = PreviewView(ctx)
             val future = ProcessCameraProvider.getInstance(ctx)
             future.addListener({
+                if (disposed) return@addListener
                 try {
                     val provider = future.get()
+                    if (disposed) return@addListener
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
@@ -1565,22 +1612,27 @@ private fun QrCameraScannerPreview(
                         .build()
                     analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                         val mediaImage = imageProxy.image
-                        if (mediaImage != null && !handled) {
-                            val input = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-                            scanner.process(input)
-                                .addOnSuccessListener { barcodes ->
-                                    val raw = barcodes.firstOrNull()?.rawValue
-                                    if (!raw.isNullOrBlank() && !handled) {
-                                        handled = onQrScanned(raw)
+                        if (mediaImage != null && !handled && !disposed) {
+                            try {
+                                val input = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+                                scanner.process(input)
+                                    .addOnSuccessListener { barcodes ->
+                                        val raw = barcodes.firstOrNull()?.rawValue
+                                        if (!raw.isNullOrBlank() && !handled && !disposed) {
+                                            handled = onQrScanned(raw)
+                                        }
                                     }
-                                }
-                                .addOnCompleteListener { imageProxy.close() }
+                                    .addOnCompleteListener { imageProxy.close() }
+                            } catch (_: Exception) {
+                                imageProxy.close()
+                            }
                         } else {
                             imageProxy.close()
                         }
                     }
                     provider.unbindAll()
                     provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+                    boundProvider = provider
                 } catch (_: Exception) {
                 }
             }, ContextCompat.getMainExecutor(ctx))

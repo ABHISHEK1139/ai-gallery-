@@ -57,13 +57,16 @@ CORE_PACKAGES = [
     "uvicorn[standard]==0.34.0",
     "cryptography==44.0.0",
     "pillow==11.0.0",
-    "numpy==2.1.3",
+    "numpy==1.26.4",
     "zeroconf==0.136.2",
     "qrcode==8.0",
 ]
 MAX_OPEN_BATCHES_PER_MEMBER = 5
 MAX_TOTAL_OPEN_BATCHES = 50
 MAX_JSON_BODY_BYTES = 4 * 1024 * 1024
+READY_BATCH_TTL_SECONDS = 72 * 3600
+AUTH_MAX_FAILURES = 20
+AUTH_WINDOW_SECONDS = 5 * 60
 
 
 def _venv_python_path() -> Path:
@@ -371,7 +374,78 @@ def _render_dashboard_html() -> str:
 # -----------------------------------------------------------------------------
 # 2. Hardware Detection & Truthful One-Click Self-Managed AI Model Installer
 # -----------------------------------------------------------------------------
+_HW_CACHE: Dict[str, object] = {"ts": 0.0, "info": None}
+_HW_CACHE_LOCK = threading.Lock()
+
+
+def _discover_system_python_310() -> Optional[str]:
+    """Finds a real system Python >= 3.10 interpreter, skipping Windows Store WindowsApps stubs."""
+    candidates: List[List[str]] = []
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            candidates.append([found])
+    if os.name == "nt":
+        py_launcher = shutil.which("py")
+        if py_launcher:
+            candidates.append([py_launcher, "-3"])
+    for cmd in candidates:
+        if "windowsapps" in str(cmd[0]).lower():
+            continue
+        try:
+            probe = subprocess.run(
+                [*cmd, "-c", "import sys; assert sys.version_info >= (3, 10); print(sys.executable)"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if probe.returncode == 0:
+                resolved = (probe.stdout or "").strip().splitlines()
+                if resolved and Path(resolved[-1]).exists() and "windowsapps" not in resolved[-1].lower():
+                    return resolved[-1]
+        except Exception:
+            continue
+    return None
+
+
+def _ensure_frozen_ai_venv() -> Optional[str]:
+    """Creates or returns the managed AI venv when running from a PyInstaller frozen executable."""
+    vpy = _venv_python_path()
+    if vpy.exists():
+        return str(vpy)
+    sys_py = _discover_system_python_310()
+    if not sys_py:
+        return None
+    try:
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+        subprocess.check_call([sys_py, "-m", "venv", str(VENV_DIR)])
+        if vpy.exists():
+            subprocess.run(
+                [str(vpy), "-m", "pip", "install", "--upgrade", "pip", "-q"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            subprocess.run(
+                [str(vpy), "-m", "pip", "install", "numpy==1.26.4", "pillow==11.0.0"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return str(vpy)
+    except Exception:
+        return None
+    return None
+
+
 def detect_hardware() -> dict:
+    now = time.time()
+    with _HW_CACHE_LOCK:
+        cached_info = _HW_CACHE.get("info")
+        if cached_info is not None and now - float(_HW_CACHE.get("ts") or 0.0) < 60.0:
+            return dict(cached_info)  # type: ignore[arg-type]
+
     info = {
         "os": sys.platform,
         "cpu_cores": os.cpu_count() or 4,
@@ -379,18 +453,49 @@ def detect_hardware() -> dict:
         "has_cuda": False,
         "vram_gb": 0.0,
     }
-    try:
-        import torch  # type: ignore
+    if IS_FROZEN:
+        vpy = _venv_python_path()
+        if vpy.exists():
+            try:
+                probe_code = (
+                    "import json, torch; "
+                    "cuda = torch.cuda.is_available(); "
+                    "mps = hasattr(torch.backends, 'mps') and torch.backends.mps.is_available(); "
+                    "gpu = torch.cuda.get_device_name(0) if cuda else ('Apple Silicon GPU (MPS)' if mps else 'CPU Mode (Universal)'); "
+                    "vram = round(getattr(torch.cuda.get_device_properties(0), 'total_memory', 0) / (1024**3), 2) if cuda else 0.0; "
+                    "print(json.dumps({'gpu': gpu, 'has_cuda': bool(cuda), 'vram_gb': float(vram)}))"
+                )
+                res = subprocess.run(
+                    [str(vpy), "-c", probe_code],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    parsed = json.loads(res.stdout.strip().splitlines()[-1])
+                    info["gpu"] = str(parsed.get("gpu", info["gpu"]))
+                    info["has_cuda"] = bool(parsed.get("has_cuda", False))
+                    info["vram_gb"] = float(parsed.get("vram_gb", 0.0))
+            except Exception:
+                pass
+    else:
+        try:
+            import torch  # type: ignore
 
-        if torch.cuda.is_available():
-            info["gpu"] = torch.cuda.get_device_name(0)
-            info["has_cuda"] = True
-            props = torch.cuda.get_device_properties(0)
-            info["vram_gb"] = round(getattr(props, "total_memory", 0) / (1024 ** 3), 2)
-        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-            info["gpu"] = "Apple Silicon GPU (MPS)"
-    except Exception:
-        pass
+            if torch.cuda.is_available():
+                info["gpu"] = torch.cuda.get_device_name(0)
+                info["has_cuda"] = True
+                props = torch.cuda.get_device_properties(0)
+                info["vram_gb"] = round(getattr(props, "total_memory", 0) / (1024 ** 3), 2)
+            elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                info["gpu"] = "Apple Silicon GPU (MPS)"
+        except Exception:
+            pass
+
+    with _HW_CACHE_LOCK:
+        _HW_CACHE["ts"] = now
+        _HW_CACHE["info"] = dict(info)
     return info
 
 
@@ -424,9 +529,10 @@ class SelfManagedAiInstaller:
                 "desc": "Upgrades photos & transcripts with authentic google/embeddinggemma-2 multimodal vectors matching Android.",
                 "size_hint": "~1.5 GB",
                 "packages": [
-                    "sentence-transformers==3.3.1",
-                    "transformers==4.47.1",
-                    "accelerate==1.2.1",
+                    "numpy==1.26.4",
+                    "sentence-transformers==6.1.0",
+                    "transformers==4.51.3",
+                    "accelerate==1.6.0",
                 ],
                 "import_check": "sentence_transformers",
                 "implemented": True,
@@ -451,7 +557,7 @@ class SelfManagedAiInstaller:
                 "model_revision": "paddleocr-v3-en-hi",
                 "desc": "Reads bills, receipts, and signboards in English (and Devanagari/Hindi when downloaded).",
                 "size_hint": "~350 MB",
-                "packages": ["paddleocr==2.9.1", "paddlepaddle==2.6.2"],
+                "packages": ["numpy==1.26.4", "paddleocr==2.9.1", "paddlepaddle==2.6.2"],
                 "import_check": "paddleocr",
                 "implemented": True,
                 "requires_verified_marker": True,
@@ -460,6 +566,7 @@ class SelfManagedAiInstaller:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self._frozen_probe_cache: Dict[Tuple[str, str, float], bool] = {}
         self.MODEL_SPECS: Dict[str, dict] = self._build_model_specs()
         self.state: Dict[str, dict] = {}
         self._load_ready_cache()
@@ -493,7 +600,7 @@ class SelfManagedAiInstaller:
         vpy = _venv_python_path()
         if vpy.exists():
             return str(vpy)
-        return shutil.which("python3") or shutil.which("python")
+        return _discover_system_python_310()
 
     def _uses_external_interpreter(self) -> bool:
         py = self._find_python_for_pip()
@@ -509,10 +616,28 @@ class SelfManagedAiInstaller:
             return False
         if marker.get("model_ref") != spec["model_ref"] or marker.get("model_revision") != spec["model_revision"]:
             return False
+        mod = spec["import_check"]
         if IS_FROZEN:
             py_exec = marker.get("python_exec") or self._find_python_for_pip()
-            return bool(py_exec and Path(py_exec).exists())
-        mod = spec["import_check"]
+            if not py_exec or not Path(py_exec).exists():
+                return False
+            marker_ts = float(marker.get("verified_at") or 0.0)
+            cache_key = (str(py_exec), mod, marker_ts)
+            if cache_key in self._frozen_probe_cache:
+                return self._frozen_probe_cache[cache_key]
+            try:
+                probe = subprocess.run(
+                    [str(py_exec), "-c", f"import importlib.util, sys; sys.exit(0 if importlib.util.find_spec({mod!r}) else 1)"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                )
+                ok = probe.returncode == 0
+            except Exception:
+                ok = False
+            self._frozen_probe_cache[cache_key] = ok
+            return ok
         if importlib.util.find_spec(mod) is None:
             return False
         try:
@@ -557,15 +682,20 @@ class SelfManagedAiInstaller:
                 )
         return out
 
-    def start_install(self, keys: List[str]) -> dict:
+    def start_install(self, keys: List[str], force: bool = False) -> dict:
+        if not isinstance(keys, list):
+            raise HTTPException(status_code=400, detail="models must be a list")
         with self.lock:
             self.MODEL_SPECS = self._build_model_specs()
-            valid = [k for k in keys if k in self.MODEL_SPECS and self.MODEL_SPECS[k].get("implemented")]
+            valid = [k for k in keys if isinstance(k, str) and k in self.MODEL_SPECS and self.MODEL_SPECS[k].get("implemented")]
         if not valid:
             raise HTTPException(status_code=400, detail="No valid implemented AI engines requested")
+        to_install: List[str] = []
         with self.lock:
             for k in valid:
                 if self.state[k]["status"] == "installing":
+                    continue
+                if not force and self._is_installed(k):
                     continue
                 self.state[k] = {
                     "status": "installing",
@@ -573,11 +703,13 @@ class SelfManagedAiInstaller:
                     "message": "Queued for installation...",
                     "error": None,
                 }
-        threading.Thread(target=self._install_loop, args=(valid,), daemon=True).start()
-        return {"started": valid}
+                to_install.append(k)
+        if to_install:
+            threading.Thread(target=self._install_loop, args=(to_install,), daemon=True).start()
+        return {"started": to_install}
 
     def _install_loop(self, keys: List[str]) -> None:
-        py_exec = self._find_python_for_pip()
+        py_exec = _ensure_frozen_ai_venv() if IS_FROZEN else self._find_python_for_pip()
         for key in keys:
             spec = self.MODEL_SPECS[key]
             if not py_exec:
@@ -585,7 +717,7 @@ class SelfManagedAiInstaller:
                     self.state[key] = {
                         "status": "error",
                         "progress": 0,
-                        "message": "Python runtime required to install AI engines",
+                        "message": "Python 3.10+ runtime required to install AI engines",
                         "error": "Install Python 3.10+ from python.org once to enable optional PC AI packs.",
                     }
                 continue
@@ -613,12 +745,12 @@ class SelfManagedAiInstaller:
                     self.state[key]["message"] = f"Downloading & verifying {spec['model_ref']}..."
 
                 if key == "embeddings":
-                    # Strictly download & verify authentic google/embeddinggemma-2 with BOTH image + text encoding!
+                    # Strictly download & verify authentic google/embeddinggemma-2 with BOTH image + text encoding (no trust_remote_code)
                     warmup_code = (
                         "from PIL import Image; "
                         "from sentence_transformers import SentenceTransformer; "
-                        f"m = SentenceTransformer({EMBEDDING_MODEL_ID!r}, trust_remote_code=True, cache_folder={str(MODELS_DIR)!r}); "
-                        "v_txt = m.encode('test photo', normalize_embeddings=True); "
+                        f"m = SentenceTransformer({EMBEDDING_MODEL_ID!r}, cache_folder={str(MODELS_DIR)!r}); "
+                        "v_txt = m.encode('title: none | text: test photo', normalize_embeddings=True); "
                         "v_img = m.encode(Image.new('RGB', (32, 32), (128, 128, 128)), normalize_embeddings=True); "
                         "assert len(v_txt) == len(v_img) and len(v_txt) in (256, 768), f'Unexpected dims: {len(v_txt)}/{len(v_img)}'"
                     )
@@ -878,6 +1010,10 @@ class RealAiPipeline:
         self._ocr_engines: Dict[str, object] = {}
         self._ocr_languages_loaded: List[str] = []
         self._lock = threading.Lock()
+        self._ext_worker_lock = threading.Lock()
+        self._ext_worker_proc: Optional[subprocess.Popen] = None
+        self._ext_worker_py: Optional[str] = None
+        self._ext_worker_out_q: Optional["queue.Queue[Optional[str]]"] = None
 
     def available_models(self) -> List[str]:
         """Strictly advertises ONLY engines that are implemented, verified, AND actually loaded/configured."""
@@ -898,16 +1034,15 @@ class RealAiPipeline:
                 return self._embed_model
             from sentence_transformers import SentenceTransformer  # type: ignore
 
-            # Strictly load the declared multimodal model — NEVER substitute an incompatible text encoder!
+            # Strictly load the declared multimodal model without trust_remote_code
             model = SentenceTransformer(
                 EMBEDDING_MODEL_ID,
-                trust_remote_code=True,
                 cache_folder=str(MODELS_DIR),
             )
             # Smoke-verify multimodal image + text capability before caching
             probe_img = Image.new("RGB", (32, 32), (128, 128, 128))
             v_img = np.asarray(model.encode(probe_img, normalize_embeddings=True), dtype=np.float32).flatten()
-            v_txt = np.asarray(model.encode("probe", normalize_embeddings=True), dtype=np.float32).flatten()
+            v_txt = np.asarray(model.encode("title: none | text: probe", normalize_embeddings=True), dtype=np.float32).flatten()
             if v_img.size == 0 or v_img.size != v_txt.size or v_img.size not in (256, 768):
                 raise RuntimeError(
                     f"Loaded model '{EMBEDDING_MODEL_ID}' failed multimodal verification "
@@ -951,82 +1086,88 @@ class RealAiPipeline:
             self._ocr_languages_loaded = loaded
             return self._ocr_engines
 
-    def _run_external_ai_worker(
-        self,
-        file_path: Path,
-        file_hash: str,
-        media_type: str,
-        input_kind: str,
-    ) -> Optional[dict]:
-        """
-        In packaged frozen executables (R06), optional AI packs live in the self-managed external
-        Python venv rather than inside the PyInstaller bundle. Invoke a bounded worker inside that
-        exact interpreter so frozen builds execute real Whisper/PaddleOCR/EmbeddingGemma inference.
-        """
-        py_exec = INSTALLER._find_python_for_pip()
-        if not py_exec or not Path(py_exec).exists():
-            return None
-        worker_script = (
-            "import json, sys, numpy as np\n"
+    @staticmethod
+    def _build_external_worker_loop_script() -> str:
+        return (
+            "import contextlib, json, sys, numpy as np\n"
             "from pathlib import Path\n"
             "from PIL import Image, ImageOps\n"
-            "req = json.loads(sys.stdin.read())\n"
-            "fp = Path(req['file_path'])\n"
-            "models_dir = req['models_dir']\n"
-            "stages, errors, missing = {}, [], []\n"
-            "res = {'file_hash': req['file_hash'], 'input_kind': req['input_kind'], 'embedding_model': req['embed_model'], "
+            "_cache = {'embed': None, 'embed_key': None, 'ocr': None, 'ocr_langs': [], 'whisper': None, 'whisper_key': None}\n"
+            "def _get_embed(model_id, models_dir):\n"
+            "    if _cache['embed'] is None or _cache['embed_key'] != model_id:\n"
+            "        from sentence_transformers import SentenceTransformer\n"
+            "        _cache['embed'] = SentenceTransformer(model_id, cache_folder=models_dir)\n"
+            "        _cache['embed_key'] = model_id\n"
+            "    return _cache['embed']\n"
+            "def _get_ocr():\n"
+            "    if _cache['ocr'] is None:\n"
+            "        from paddleocr import PaddleOCR\n"
+            "        engines, langs = {'en': PaddleOCR(use_angle_cls=True, lang='en', show_log=False)}, ['en']\n"
+            "        try:\n"
+            "            engines['hi'] = PaddleOCR(use_angle_cls=True, lang='devanagari', show_log=False); langs.append('hi')\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        _cache['ocr'] = engines; _cache['ocr_langs'] = langs\n"
+            "    return _cache['ocr'], _cache['ocr_langs']\n"
+            "def _get_whisper(variant, dev, ctype, models_dir):\n"
+            "    key = (variant, dev, ctype)\n"
+            "    if _cache['whisper'] is None or _cache['whisper_key'] != key:\n"
+            "        from faster_whisper import WhisperModel\n"
+            "        _cache['whisper'] = WhisperModel(variant, device=dev, compute_type=ctype, download_root=models_dir)\n"
+            "        _cache['whisper_key'] = key\n"
+            "    return _cache['whisper']\n"
+            "def _handle(req):\n"
+            "    fp = Path(req['file_path']); models_dir = req['models_dir']\n"
+            "    stages, errors, missing = {}, [], []\n"
+            "    res = {'file_hash': req['file_hash'], 'input_kind': req['input_kind'], 'embedding_model': req['embed_model'], "
             "'embedding_revision': req['embed_rev'], 'embedding_dims': 0, 'stages': stages, 'errors': errors, "
             "'missing_engines': missing, 'all_required_stages_ok': False, 'ai_upgraded': False}\n"
-            "if req['media_type'] == 'image':\n"
-            "    try:\n"
-            "        with Image.open(fp) as ri: img = ImageOps.exif_transpose(ri).convert('RGB')\n"
-            "    except Exception as e:\n"
-            "        stages['decode'] = 'failed'; errors.append(str(e)); print(json.dumps(res)); sys.exit(0)\n"
-            "    if req['has_embeddings']:\n"
+            "    if req['media_type'] == 'image':\n"
             "        try:\n"
-            "            from sentence_transformers import SentenceTransformer\n"
-            "            m = SentenceTransformer(req['embed_model'], trust_remote_code=True, cache_folder=models_dir)\n"
-            "            v = np.asarray(m.encode(img, normalize_embeddings=True), dtype=np.float32).flatten()\n"
-            "            if v.size in (256, 768) and np.all(np.isfinite(v)):\n"
-            "                res['embedding_vector'] = v.tolist(); res['embedding_dims'] = int(v.size); stages['embedding'] = 'done'\n"
-            "            else:\n"
-            "                stages['embedding'] = 'failed'; errors.append(f'Invalid dims {v.size}')\n"
+            "            with Image.open(fp) as ri: img = ImageOps.exif_transpose(ri).convert('RGB')\n"
             "        except Exception as e:\n"
-            "            stages['embedding'] = 'failed'; errors.append(str(e))\n"
-            "    else:\n"
-            "        stages['embedding'] = 'missing_engine'; missing.append('embeddings')\n"
-            "    if req['has_ocr']:\n"
-            "        try:\n"
-            "            from paddleocr import PaddleOCR\n"
-            "            langs, lines, seen = ['en'], [], set()\n"
-            "            engines = {'en': PaddleOCR(use_angle_cls=True, lang='en', show_log=False)}\n"
+            "            stages['decode'] = 'failed'; errors.append(str(e)); return res\n"
+            "        if req['has_embeddings']:\n"
             "            try:\n"
-            "                engines['hi'] = PaddleOCR(use_angle_cls=True, lang='devanagari', show_log=False); langs.append('hi')\n"
-            "            except Exception: pass\n"
-            "            for eng in engines.values():\n"
-            "                out = eng.ocr(str(fp), cls=True) or []\n"
-            "                for page in out:\n"
-            "                    for line in (page or []):\n"
-            "                        if line and len(line) >= 2 and line[1] and line[1][0]:\n"
-            "                            tv = str(line[1][0]).strip()\n"
-            "                            cf = float(line[1][1]) if len(line[1]) > 1 else 1.0\n"
-            "                            if tv and cf >= 0.55 and tv.lower() not in seen: seen.add(tv.lower()); lines.append(tv)\n"
-            "            stages['ocr'] = 'done'; res['ocr_languages'] = langs\n"
-            "            if lines: res['ocr_text'] = ' | '.join(lines)[:1500]\n"
-            "        except Exception as e:\n"
-            "            stages['ocr'] = 'failed'; errors.append(str(e))\n"
-            "    else:\n"
-            "        stages['ocr'] = 'missing_engine'; missing.append('ocr')\n"
-            "    ok = stages.get('embedding') == 'done' and stages.get('ocr') == 'done'\n"
-            "    res['all_required_stages_ok'] = ok; res['ai_upgraded'] = ok\n"
-            "else:\n"
+            "                m = _get_embed(req['embed_model'], models_dir)\n"
+            "                v = np.asarray(m.encode(img, normalize_embeddings=True), dtype=np.float32).flatten()\n"
+            "                if v.size in (256, 768) and np.all(np.isfinite(v)):\n"
+            "                    res['embedding_vector'] = v.tolist(); res['embedding_dims'] = int(v.size); stages['embedding'] = 'done'\n"
+            "                else:\n"
+            "                    stages['embedding'] = 'failed'; errors.append(f'Invalid dims {v.size}')\n"
+            "            except Exception as e:\n"
+            "                stages['embedding'] = 'failed'; errors.append(str(e))\n"
+            "        else:\n"
+            "            stages['embedding'] = 'missing_engine'; missing.append('embeddings')\n"
+            "        if req['has_ocr']:\n"
+            "            try:\n"
+            "                engines, langs = _get_ocr()\n"
+            "                lines, seen = [], set()\n"
+            "                for eng in engines.values():\n"
+            "                    out = eng.ocr(str(fp), cls=True) or []\n"
+            "                    for page in out:\n"
+            "                        for line in (page or []):\n"
+            "                            if line and len(line) >= 2 and line[1] and line[1][0]:\n"
+            "                                tv = str(line[1][0]).strip()\n"
+            "                                cf = float(line[1][1]) if len(line[1]) > 1 else 1.0\n"
+            "                                if tv and cf >= 0.55 and tv.lower() not in seen: seen.add(tv.lower()); lines.append(tv)\n"
+            "                stages['ocr'] = 'done'; res['ocr_languages'] = langs\n"
+            "                if lines: res['ocr_text'] = ' | '.join(lines)[:1500]\n"
+            "            except Exception as e:\n"
+            "                stages['ocr'] = 'failed'; errors.append(str(e))\n"
+            "        else:\n"
+            "            stages['ocr'] = 'missing_engine'; missing.append('ocr')\n"
+            "        ok = stages.get('embedding') == 'done' and stages.get('ocr') == 'done'\n"
+            "        res['all_required_stages_ok'] = ok; res['ai_upgraded'] = ok\n"
+            "        return res\n"
             "    if req['has_speech']:\n"
             "        try:\n"
-            "            from faster_whisper import WhisperModel\n"
-            "            wm = WhisperModel(req['whisper_variant'], device=req['whisper_dev'], compute_type=req['whisper_ctype'], download_root=models_dir)\n"
+            "            wm = _get_whisper(req['whisper_variant'], req['whisper_dev'], req['whisper_ctype'], models_dir)\n"
             "            segs, _ = wm.transcribe(str(fp), beam_size=3, vad_filter=True)\n"
             "            utts = [{'start_sec': round(float(s.start), 2), 'end_sec': round(float(s.end), 2), 'transcript': (s.text or '').strip(), 'language': 'auto'} for s in segs if (s.text or '').strip()]\n"
-            "            stages['speech'] = 'done'; res['speech_model'] = f\"faster-whisper-{req['whisper_variant']}\"; res['utterances'] = utts; res['transcript_status'] = 'ready' if utts else 'silent'\n"
+            "            stages['speech'] = 'done'; res['speech_model'] = f\"faster-whisper-{req['whisper_variant']}\"\n"
+            "            res['utterances'] = utts; res['transcript_total_count'] = len(utts); res['transcript_truncated'] = False\n"
+            "            res['transcript_status'] = 'ready' if utts else 'silent'\n"
             "        except Exception as e:\n"
             "            stages['speech'] = 'failed'; errors.append(str(e))\n"
             "    else:\n"
@@ -1034,9 +1175,9 @@ class RealAiPipeline:
             "    if res.get('utterances'):\n"
             "        if req['has_embeddings']:\n"
             "            try:\n"
-            "                from sentence_transformers import SentenceTransformer\n"
-            "                m = SentenceTransformer(req['embed_model'], trust_remote_code=True, cache_folder=models_dir)\n"
-            "                v = np.asarray(m.encode(' '.join(u['transcript'] for u in res['utterances']), normalize_embeddings=True), dtype=np.float32).flatten()\n"
+            "                m = _get_embed(req['embed_model'], models_dir)\n"
+            "                doc_text = 'title: none | text: ' + ' '.join(u['transcript'] for u in res['utterances'])\n"
+            "                v = np.asarray(m.encode(doc_text, normalize_embeddings=True), dtype=np.float32).flatten()\n"
             "                if v.size in (256, 768) and np.all(np.isfinite(v)):\n"
             "                    res['embedding_vector'] = v.tolist(); res['embedding_dims'] = int(v.size); stages['embedding'] = 'done'\n"
             "                else:\n"
@@ -1049,8 +1190,107 @@ class RealAiPipeline:
             "        stages['embedding'] = 'not_applicable'\n"
             "    ok = stages.get('speech') == 'done' and stages.get('embedding') in ('done', 'not_applicable')\n"
             "    res['all_required_stages_ok'] = ok; res['ai_upgraded'] = ok\n"
-            "print(json.dumps(res))\n"
+            "    return res\n"
+            "real_stdout = sys.stdout\n"
+            "for raw_line in sys.stdin:\n"
+            "    raw_line = raw_line.strip()\n"
+            "    if not raw_line: continue\n"
+            "    with contextlib.redirect_stdout(sys.stderr):\n"
+            "        req = json.loads(raw_line)\n"
+            "        out = _handle(req)\n"
+            "    real_stdout.write(json.dumps(out) + '\\n')\n"
+            "    real_stdout.flush()\n"
         )
+
+    def _kill_external_worker_locked(self) -> None:
+        proc = self._ext_worker_proc
+        self._ext_worker_proc = None
+        self._ext_worker_py = None
+        self._ext_worker_out_q = None
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    def _ensure_external_worker_locked(self, py_exec: str) -> Tuple[subprocess.Popen, "queue.Queue[Optional[str]]"]:
+        if (
+            self._ext_worker_proc is not None
+            and self._ext_worker_proc.poll() is None
+            and self._ext_worker_py == py_exec
+            and self._ext_worker_out_q is not None
+        ):
+            return self._ext_worker_proc, self._ext_worker_out_q
+
+        self._kill_external_worker_locked()
+        proc = subprocess.Popen(
+            [py_exec, "-u", "-c", self._build_external_worker_loop_script()],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        out_q: "queue.Queue[Optional[str]]" = queue.Queue()
+
+        def _reader(stream, q_ref) -> None:
+            try:
+                for line in stream:
+                    q_ref.put(line)
+            finally:
+                q_ref.put(None)
+
+        threading.Thread(target=_reader, args=(proc.stdout, out_q), daemon=True).start()
+        self._ext_worker_proc = proc
+        self._ext_worker_py = py_exec
+        self._ext_worker_out_q = out_q
+        return proc, out_q
+
+    @staticmethod
+    def _compute_worker_timeout_sec(file_path: Path, media_type: str) -> int:
+        if media_type == "image":
+            return 300
+        try:
+            size_mb = file_path.stat().st_size / (1024 * 1024)
+        except Exception:
+            size_mb = 50.0
+        # Generous scale-aware video budget (15 min minimum up to 60 min for long recordings on slower CPUs)
+        return int(min(3600, max(900, int(size_mb * 4) + 600)))
+
+    def _run_external_ai_worker(
+        self,
+        file_path: Path,
+        file_hash: str,
+        media_type: str,
+        input_kind: str,
+    ) -> dict:
+        """
+        In packaged frozen executables (R06), optional AI packs live in the self-managed external
+        Python venv. Uses a persistent line-delimited JSON worker process so models stay warm across
+        the entire batch and distinguishes timeouts/crashes from missing engines (never silently
+        falling back to an unequipped main interpreter!).
+        """
+        py_exec = INSTALLER._find_python_for_pip()
+        if not py_exec or not Path(py_exec).exists():
+            missing = ["embeddings", "ocr"] if media_type == "image" else ["speech", "embeddings"]
+            stages = {k: "missing_engine" for k in (["embedding", "ocr"] if media_type == "image" else ["speech", "embedding"])}
+            return {
+                "file_hash": file_hash,
+                "input_kind": input_kind,
+                "embedding_model": EMBEDDING_MODEL_ID,
+                "embedding_revision": EMBEDDING_MODEL_REVISION,
+                "embedding_dims": 0,
+                "stages": stages,
+                "errors": ["External AI Python runtime not installed yet"],
+                "missing_engines": missing,
+                "all_required_stages_ok": False,
+                "ai_upgraded": False,
+            }
+
         hw = detect_hardware()
         payload = {
             "file_path": str(file_path),
@@ -1067,23 +1307,53 @@ class RealAiPipeline:
             "whisper_dev": "cuda" if hw["has_cuda"] else "cpu",
             "whisper_ctype": "float16" if hw["has_cuda"] else "int8",
         }
-        try:
-            proc = subprocess.run(
-                [py_exec, "-c", worker_script],
-                input=json.dumps(payload),
-                capture_output=True,
-                text=True,
-                timeout=300,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                last_line = proc.stdout.strip().splitlines()[-1]
-                parsed = json.loads(last_line)
+        timeout_sec = self._compute_worker_timeout_sec(file_path, media_type)
+
+        with self._ext_worker_lock:
+            try:
+                proc, out_q = self._ensure_external_worker_locked(py_exec)
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.flush()
+                raw_line = out_q.get(timeout=timeout_sec)
+                if raw_line is None:
+                    self._kill_external_worker_locked()
+                    raise RuntimeError("External AI worker exited unexpectedly")
+                parsed = json.loads(raw_line.strip())
                 if isinstance(parsed, dict) and parsed.get("file_hash") == file_hash:
                     return parsed
-        except Exception:
-            return None
-        return None
+                raise RuntimeError("External AI worker returned malformed result")
+            except queue.Empty:
+                self._kill_external_worker_locked()
+                stage_names = ["embedding", "ocr"] if media_type == "image" else ["speech", "embedding"]
+                return {
+                    "file_hash": file_hash,
+                    "input_kind": input_kind,
+                    "embedding_model": EMBEDDING_MODEL_ID,
+                    "embedding_revision": EMBEDDING_MODEL_REVISION,
+                    "embedding_dims": 0,
+                    "stages": {s: "failed" for s in stage_names},
+                    "errors": [f"worker_timeout: AI processing exceeded {timeout_sec}s limit"],
+                    "missing_engines": [],
+                    "worker_timed_out": True,
+                    "all_required_stages_ok": False,
+                    "ai_upgraded": False,
+                }
+            except Exception as exc:
+                self._kill_external_worker_locked()
+                stage_names = ["embedding", "ocr"] if media_type == "image" else ["speech", "embedding"]
+                return {
+                    "file_hash": file_hash,
+                    "input_kind": input_kind,
+                    "embedding_model": EMBEDDING_MODEL_ID,
+                    "embedding_revision": EMBEDDING_MODEL_REVISION,
+                    "embedding_dims": 0,
+                    "stages": {s: "failed" for s in stage_names},
+                    "errors": [f"worker_error: {exc}"],
+                    "missing_engines": [],
+                    "all_required_stages_ok": False,
+                    "ai_upgraded": False,
+                }
 
     def process_file(
         self,
@@ -1115,9 +1385,7 @@ class RealAiPipeline:
             return result
 
         if INSTALLER._uses_external_interpreter():
-            ext_res = self._run_external_ai_worker(file_path, file_hash, media_type, input_kind)
-            if ext_res is not None:
-                return ext_res
+            return self._run_external_ai_worker(file_path, file_hash, media_type, input_kind)
 
         if media_type == "image":
             # Stage 1: Image decode sanity check
@@ -1210,6 +1478,8 @@ class RealAiPipeline:
                 stages["speech"] = "done"
                 result["speech_model"] = f"faster-whisper-{loaded_variant}"
                 result["utterances"] = utterances
+                result["transcript_total_count"] = len(utterances)
+                result["transcript_truncated"] = False
                 result["transcript_status"] = "ready" if utterances else "silent"
             except Exception as exc:
                 stages["speech"] = "failed"
@@ -1223,7 +1493,7 @@ class RealAiPipeline:
                 try:
                     model = self._get_embed_model()
                     full_text = " ".join(u["transcript"] for u in result["utterances"])
-                    vec = model.encode(full_text, normalize_embeddings=True)
+                    vec = model.encode(f"title: none | text: {full_text}", normalize_embeddings=True)
                     vec_arr = np.asarray(vec, dtype=np.float32).flatten()
                     if vec_arr.size in (256, 768) and np.all(np.isfinite(vec_arr)):
                         result["embedding_vector"] = vec_arr.tolist()
@@ -1267,15 +1537,43 @@ def _load_batches_ledger() -> None:
         raw = json.loads(BATCHES_LEDGER_FILE.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             BATCHES.clear()
+            dirty = False
             for bid, entry in raw.items():
                 if not isinstance(entry, dict):
                     continue
-                # Any batch interrupted mid-processing recovers back to queued or uploading
                 if entry.get("state") == "processing":
                     entry["state"] = "queued"
+                    dirty = True
+                # Verify uploaded files still exist and match ledger bytes after unexpected PC restart
+                if entry.get("state") in ("uploading", "queued"):
+                    files_map = entry.get("files") or {}
+                    has_missing_or_short = False
+                    recomputed_bytes = 0
+                    for fhash, fmeta in list(files_map.items()):
+                        if not isinstance(fmeta, dict):
+                            continue
+                        fp_str = fmeta.get("path")
+                        fp = Path(fp_str) if fp_str else None
+                        actual_size = fp.stat().st_size if (fp and fp.exists() and fp.is_file()) else 0
+                        expected_rec = int(fmeta.get("bytes_received", 0))
+                        if actual_size != expected_rec:
+                            fmeta["bytes_received"] = actual_size
+                            fmeta["complete"] = False
+                            fmeta["sha256_verified"] = False
+                            has_missing_or_short = True
+                            dirty = True
+                        elif not fmeta.get("complete") or not fmeta.get("sha256_verified"):
+                            has_missing_or_short = True
+                        recomputed_bytes += actual_size
+                    entry["total_batch_bytes"] = recomputed_bytes
+                    if entry.get("state") == "queued" and has_missing_or_short:
+                        entry["state"] = "uploading"
+                        dirty = True
                 BATCHES[bid] = entry
                 if entry.get("state") == "queued":
                     JOB_QUEUE.put(bid)
+            if dirty:
+                _save_batches_ledger_locked()
     except Exception:
         backup = BATCHES_LEDGER_FILE.with_name(f"{BATCHES_LEDGER_FILE.name}.corrupt.{int(time.time())}")
         try:
@@ -1284,30 +1582,81 @@ def _load_batches_ledger() -> None:
             pass
 
 
-def _wipe_batch_temp_files(member_id: str, batch_id: str) -> None:
+def _wipe_batch_temp_files(member_id: str, batch_id: str) -> Tuple[bool, Optional[str]]:
+    """
+    Deletes a batch's temporary upload directory with brief retries for transient Windows file locks
+    and EXPLICITLY verifies that the directory no longer exists on disk before reporting success.
+    """
     try:
         target = _ensure_within_dir(TEMP_UPLOADS_DIR, TEMP_UPLOADS_DIR / member_id / batch_id)
-        shutil.rmtree(target, ignore_errors=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        return False, f"Invalid batch path: {exc}"
+
+    if not target.exists():
+        return True, None
+
+    last_err: Optional[str] = None
+    for attempt in range(3):
+        try:
+            def _handle_readonly(func, path_str, _exc_info):
+                try:
+                    os.chmod(path_str, 0o700)
+                    func(path_str)
+                except Exception:
+                    pass
+
+            shutil.rmtree(target, onerror=_handle_readonly)
+        except Exception as exc:
+            last_err = str(exc)
+        if not target.exists():
+            return True, None
+        time.sleep(0.15 * (attempt + 1))
+
+    return False, last_err or f"Temporary upload directory still exists: {target}"
 
 
 def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
-    """Expires abandoned temp uploads older than max_age_sec so the PC never retains stale originals."""
+    """Expires abandoned temp uploads and retries any pending cleanup batches so PC never retains originals."""
     now = time.time()
     cleaned = 0
+    ledger_dirty = False
     with BATCHES_LOCK:
         for bid in list(BATCHES.keys()):
             b = BATCHES[bid]
             updated = float(b.get("updated_at") or b.get("created_at") or 0)
             age = now - updated
             state = b.get("state")
-            if state != "processing" and age > max_age_sec:
-                if state != "acked":
-                    _wipe_batch_temp_files(b.get("member_id", ""), bid)
+            if state == "cleanup_pending":
+                ok, err = _wipe_batch_temp_files(b.get("member_id", ""), bid)
+                if ok:
+                    b["state"] = "acked"
+                    b["files"] = {}
+                    b["result_delta"] = None
+                    b["cleanup_error"] = None
+                    b["acked_at"] = now
+                    b["updated_at"] = now
                     cleaned += 1
-                BATCHES.pop(bid, None)
-        if cleaned:
+                    ledger_dirty = True
+                else:
+                    b["cleanup_error"] = err
+                    ledger_dirty = True
+                continue
+            effective_ttl = READY_BATCH_TTL_SECONDS if (state == "ready" and max_age_sec == BATCH_TTL_SECONDS) else max_age_sec
+            if state != "processing" and age > effective_ttl:
+                if state != "acked":
+                    ok, err = _wipe_batch_temp_files(b.get("member_id", ""), bid)
+                    if ok:
+                        cleaned += 1
+                        BATCHES.pop(bid, None)
+                        ledger_dirty = True
+                    else:
+                        b["state"] = "cleanup_pending"
+                        b["cleanup_error"] = err
+                        ledger_dirty = True
+                else:
+                    BATCHES.pop(bid, None)
+                    ledger_dirty = True
+        if ledger_dirty:
             _save_batches_ledger_locked()
 
     # Also clean orphan temp upload directories not referenced by any active non-acked batch
@@ -1328,8 +1677,9 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
                     try:
                         mtime = batch_dir.stat().st_mtime
                         if now - mtime > max_age_sec:
-                            shutil.rmtree(batch_dir, ignore_errors=True)
-                            cleaned += 1
+                            shutil.rmtree(batch_dir, ignore_errors=False)
+                            if not batch_dir.exists():
+                                cleaned += 1
                     except Exception:
                         pass
     return cleaned
@@ -1374,32 +1724,39 @@ def family_worker_loop() -> None:
             upgraded_count = 0
             total = max(len(files_snapshot), 1)
             for idx, (fhash, fmeta) in enumerate(files_snapshot.items(), start=1):
+                with BATCHES_LOCK:
+                    cur_b = BATCHES.get(batch_id)
+                    if cur_b is None or fhash in set(cur_b.get("revoked_hashes") or []):
+                        continue
                 fpath = Path(fmeta["path"])
                 meta_entry = media_meta.get(fhash, {})
                 mtype = meta_entry.get("media_type", "image")
-                input_kind = meta_entry.get("input_kind", "original")
+                input_kind = meta_entry.get("input_kind") or fmeta.get("input_kind") or "original"
                 res = PIPELINE.process_file(fpath, fhash, mtype, input_kind=input_kind)
-                if res.get("ai_upgraded"):
-                    upgraded_count += 1
-                items_out.append(res)
                 with BATCHES_LOCK:
-                    if batch_id in BATCHES:
-                        BATCHES[batch_id]["progress"] = round(idx / total, 3)
-                        BATCHES[batch_id]["updated_at"] = time.time()
-
-            delta_payload = {
-                "batch_id": batch_id,
-                "schema_version": SCHEMA_VERSION,
-                "protocol_version": PROTOCOL_VERSION,
-                "embedding_profile": EMBEDDING_PROFILE,
-                "available_models": PIPELINE.available_models(),
-                "items": items_out,
-                "people_updates": [],
-            }
-            _, delta_sha256 = _canonical_delta_bytes(delta_payload)
+                    cur_b = BATCHES.get(batch_id)
+                    if cur_b is not None and fhash not in set(cur_b.get("revoked_hashes") or []):
+                        if res.get("ai_upgraded"):
+                            upgraded_count += 1
+                        items_out.append(res)
+                    if cur_b is not None:
+                        cur_b["progress"] = round(idx / total, 3)
+                        cur_b["updated_at"] = time.time()
 
             with BATCHES_LOCK:
                 if batch_id in BATCHES:
+                    revoked_set = set(BATCHES[batch_id].get("revoked_hashes") or [])
+                    filtered_items = [it for it in items_out if it.get("file_hash") not in revoked_set]
+                    delta_payload = {
+                        "batch_id": batch_id,
+                        "schema_version": SCHEMA_VERSION,
+                        "protocol_version": PROTOCOL_VERSION,
+                        "embedding_profile": EMBEDDING_PROFILE,
+                        "available_models": PIPELINE.available_models(),
+                        "items": filtered_items,
+                        "people_updates": [],
+                    }
+                    _, delta_sha256 = _canonical_delta_bytes(delta_payload)
                     BATCHES[batch_id]["result_delta"] = delta_payload
                     BATCHES[batch_id]["delta_sha256"] = delta_sha256
                     BATCHES[batch_id]["state"] = "ready"
@@ -1414,7 +1771,9 @@ def family_worker_loop() -> None:
                     BATCHES[batch_id]["state"] = "failed"
                     BATCHES[batch_id]["error"] = str(exc)[:300]
                     BATCHES[batch_id]["updated_at"] = time.time()
-                    _wipe_batch_temp_files(mid, batch_id)
+                    cleaned, clean_err = _wipe_batch_temp_files(mid, batch_id)
+                    if not cleaned:
+                        BATCHES[batch_id]["cleanup_error"] = clean_err
                     _save_batches_ledger_locked()
         finally:
             ACTIVE_JOB["batch_id"] = None
@@ -1437,18 +1796,28 @@ sync_app = FastAPI(title="AI Gallery PC Companion — HTTPS Sync API")
 ui_app = FastAPI(title="AI Gallery PC Companion — Family Web Dashboard")
 
 
+def _extract_hostname(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else raw
+    return raw.split(":")[0]
+
+
 def verify_dashboard_request(
     request: Request,
     x_dashboard_token: Optional[str] = Header(default=None),
 ) -> None:
-    """Blocks CSRF and DNS-rebinding against the localhost control plane."""
-    host = (request.headers.get("host") or "").split(":")[0].lower()
-    if host and host not in ("127.0.0.1", "localhost", "testserver"):
+    """Blocks CSRF and DNS-rebinding against the localhost control plane (IPv4 + IPv6 ::1)."""
+    host = _extract_hostname(request.headers.get("host") or "")
+    if host and host not in ("127.0.0.1", "localhost", "::1", "testserver"):
         raise HTTPException(status_code=403, detail="Dashboard is localhost-only")
     origin = request.headers.get("origin")
     if origin:
         parsed = urllib.parse.urlparse(origin)
-        if parsed.hostname not in ("127.0.0.1", "localhost"):
+        if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
             raise HTTPException(status_code=403, detail="Invalid cross-origin dashboard request")
     if not x_dashboard_token or not hmac.compare_digest(x_dashboard_token, DASHBOARD_TOKEN):
         raise HTTPException(status_code=403, detail="Missing or invalid dashboard token")
@@ -1490,7 +1859,7 @@ def api_dashboard(_: None = Depends(verify_dashboard_request)):
     return {
         "pc_name": PC_NAME,
         "pc_id": PC_ID,
-        "lan_ip": LAN_IP,
+        "lan_ip": get_lan_ip(),
         "sync_port": SYNC_PORT,
         "tls_sha256": TLS_SHA256,
         "hardware": detect_hardware(),
@@ -1558,7 +1927,7 @@ async def api_reveal_member_pairing(
     qr_obj = {
         "pc_id": PC_ID,
         "pc_name": f"{PC_NAME} ({m['name']})",
-        "host": LAN_IP,
+        "host": get_lan_ip(),
         "port": SYNC_PORT,
         "tls_sha256": TLS_SHA256,
         "token": m["token"],
@@ -1593,18 +1962,44 @@ def api_delete_member(member_id: str, _: None = Depends(verify_dashboard_request
 @ui_app.post("/api/models/install")
 async def api_install_models(request: Request, _: None = Depends(verify_dashboard_request)):
     body = await _read_json_body(request, max_bytes=16_384)
-    return INSTALLER.start_install(body.get("models", []))
+    models_raw = body.get("models")
+    if models_raw is None:
+        models_raw = []
+    if not isinstance(models_raw, list):
+        raise HTTPException(status_code=400, detail="models must be a list")
+    return INSTALLER.start_install(models_raw, force=bool(body.get("force", False)))
 
 
 # --- HTTPS Phone Sync Endpoints (Strict Token Auth + Per-Member Isolation) ---
 
-def authenticate_member(authorization: Optional[str] = Header(default=None)) -> dict:
+_AUTH_FAILURES_LOCK = threading.Lock()
+_AUTH_FAILURES_BY_IP: Dict[str, List[float]] = {}
+
+
+def authenticate_member(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> dict:
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.time()
+    with _AUTH_FAILURES_LOCK:
+        recent = [t for t in _AUTH_FAILURES_BY_IP.get(client_ip, []) if now - t < AUTH_WINDOW_SECONDS]
+        _AUTH_FAILURES_BY_IP[client_ip] = recent
+        if len(recent) >= AUTH_MAX_FAILURES:
+            raise HTTPException(status_code=429, detail="Too many failed authentication attempts. Wait 5 minutes.")
+
     if not authorization or not authorization.startswith("Bearer "):
+        with _AUTH_FAILURES_LOCK:
+            _AUTH_FAILURES_BY_IP.setdefault(client_ip, []).append(now)
         raise HTTPException(status_code=401, detail="Missing bearer token")
     token = authorization[7:].strip()
     member = MEMBER_STORE.get_by_bearer_token(token)
     if not member:
+        with _AUTH_FAILURES_LOCK:
+            _AUTH_FAILURES_BY_IP.setdefault(client_ip, []).append(now)
         raise HTTPException(status_code=401, detail="Invalid or revoked family member token")
+    with _AUTH_FAILURES_LOCK:
+        _AUTH_FAILURES_BY_IP.pop(client_ip, None)
     return member
 
 
@@ -1660,7 +2055,9 @@ async def sync_handshake(request: Request, member: dict = Depends(authenticate_m
                 h: {
                     "bytes_received": int(fm.get("bytes_received", 0)),
                     "total_bytes": int(fm.get("total_bytes", 0)),
+                    "expected_sha256": str(fm.get("expected_sha256", "")),
                     "complete": bool(fm.get("complete", False)),
+                    "input_kind": str(fm.get("input_kind", "original")),
                 }
                 for h, fm in existing.get("files", {}).items()
             }
@@ -1684,6 +2081,7 @@ async def sync_handshake(request: Request, member: dict = Depends(authenticate_m
                 "progress": 0.0,
                 "error": None,
                 "files": {},
+                "revoked_hashes": [],
                 "total_batch_bytes": 0,
                 "media_meta": {},
                 "result_delta": None,
@@ -1728,8 +2126,10 @@ def sync_batch_state(batch_id: str, member: dict = Depends(authenticate_member))
             h: {
                 "bytes_received": int(fm.get("bytes_received", 0)),
                 "total_bytes": int(fm.get("total_bytes", 0)),
+                "expected_sha256": str(fm.get("expected_sha256", "")),
                 "complete": bool(fm.get("complete", False)),
                 "sha256_verified": bool(fm.get("sha256_verified", False)),
+                "input_kind": str(fm.get("input_kind", "original")),
             }
             for h, fm in batch.get("files", {}).items()
         }
@@ -1763,9 +2163,11 @@ async def sync_upload_drafts(
     x_byte_offset: int = Header(default=0),
     x_total_bytes: int = Header(default=0),
     x_payload_sha256: str = Header(default=""),
+    x_input_kind: str = Header(default="original"),
 ):
     batch = verify_batch_owner(x_batch_id, member)
     clean_hash = _validate_hash(x_file_hash)
+    clean_input_kind = "proxy_720p" if str(x_input_kind).strip().lower() == "proxy_720p" else "original"
     expected_sha256 = _validate_sha256(x_payload_sha256, "X-Payload-Sha256") if x_payload_sha256 else clean_hash
 
     if x_byte_offset < 0:
@@ -1810,11 +2212,28 @@ async def sync_upload_drafts(
             raise HTTPException(status_code=413, detail="Batch file count limit exceeded")
 
         current_size = target.stat().st_size if target.exists() else 0
-        if x_byte_offset != current_size:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Chunk offset mismatch: got {x_byte_offset}, expected {current_size}",
-            )
+        if x_byte_offset == 0 and (current_size > 0 or existing_meta is not None):
+            # Clean restart from byte 0 (e.g. rebuilt proxy or mismatched resume metadata)
+            target.unlink(missing_ok=True)
+            batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - current_size)
+            batch["files"].pop(clean_hash, None)
+            existing_meta = None
+            current_size = 0
+        elif x_byte_offset > 0:
+            if existing_meta is not None:
+                prev_total = int(existing_meta.get("total_bytes", 0))
+                prev_sha = str(existing_meta.get("expected_sha256", "")).lower()
+                prev_kind = str(existing_meta.get("input_kind", "original"))
+                if prev_total != x_total_bytes or (prev_sha and prev_sha != expected_sha256) or prev_kind != clean_input_kind:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Upload metadata changed mid-file; restart from X-Byte-Offset: 0",
+                    )
+            if x_byte_offset != current_size:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Chunk offset mismatch: got {x_byte_offset}, expected {current_size}",
+                )
 
         delta_bytes = len(body)
         if int(batch.get("total_batch_bytes", 0)) + delta_bytes > MAX_BATCH_BYTES:
@@ -1824,6 +2243,11 @@ async def sync_upload_drafts(
         with target.open(mode) as f:
             f.seek(x_byte_offset)
             f.write(body)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
 
         new_size = current_size + len(body)
         complete = new_size == x_total_bytes
@@ -1845,6 +2269,7 @@ async def sync_upload_drafts(
             "bytes_received": new_size,
             "total_bytes": x_total_bytes,
             "expected_sha256": expected_sha256,
+            "input_kind": clean_input_kind,
             "complete": complete,
             "sha256_verified": sha_verified,
         }
@@ -1855,9 +2280,100 @@ async def sync_upload_drafts(
         "ok": True,
         "bytes_received": new_size,
         "total_bytes": x_total_bytes,
+        "input_kind": clean_input_kind,
         "complete": complete,
         "sha256_verified": sha_verified,
     }
+
+
+def _revoke_hashes_from_batch_locked(batch: dict, hashes: List[str]) -> int:
+    revoked_set = set(batch.get("revoked_hashes") or [])
+    removed_count = 0
+    for raw_h in hashes:
+        if not isinstance(raw_h, str) or not raw_h.strip():
+            continue
+        rhash = _validate_hash(raw_h.strip())
+        revoked_set.add(rhash)
+        rmeta = batch.get("files", {}).pop(rhash, None)
+        if rmeta:
+            removed_count += 1
+            batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - int(rmeta.get("bytes_received", 0)))
+            if rmeta.get("path"):
+                try:
+                    p = _ensure_within_dir(TEMP_UPLOADS_DIR, Path(rmeta["path"]))
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+        if isinstance(batch.get("media_meta"), dict):
+            batch["media_meta"].pop(rhash, None)
+    batch["revoked_hashes"] = sorted(revoked_set)
+    # If delta was already produced (state == 'ready'), strip revoked items & refresh delta SHA-256
+    delta = batch.get("result_delta")
+    if isinstance(delta, dict) and isinstance(delta.get("items"), list):
+        orig_len = len(delta["items"])
+        delta["items"] = [it for it in delta["items"] if str(it.get("file_hash", "")).lower() not in revoked_set]
+        if len(delta["items"]) != orig_len:
+            _, new_digest = _canonical_delta_bytes(delta)
+            batch["delta_sha256"] = new_digest
+    return removed_count
+
+
+@sync_app.post("/sync/revoke-items")
+async def sync_revoke_items(request: Request, member: dict = Depends(authenticate_member)):
+    """Immediately shreds revoked media from any active batch state (uploading/queued/processing/ready/cleanup_pending)."""
+    body = await _read_json_body(request, max_bytes=MAX_JSON_BODY_BYTES)
+    batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
+    hashes_raw = body.get("file_hashes")
+    if hashes_raw is None:
+        hashes_raw = []
+    if not isinstance(hashes_raw, list):
+        raise HTTPException(status_code=400, detail="file_hashes must be a list")
+    batch = verify_batch_owner(batch_id, member)
+    with BATCHES_LOCK:
+        removed = _revoke_hashes_from_batch_locked(batch, hashes_raw)
+        batch["updated_at"] = time.time()
+        _save_batches_ledger_locked()
+    return {"ok": True, "batch_id": batch_id, "revoked_count": removed}
+
+
+@sync_app.post("/sync/upload-edits")
+async def sync_upload_edits(request: Request, member: dict = Depends(authenticate_member)):
+    """Receives bounded edit pages (people, notes, face corrections) so large libraries never hit 4 MiB JSON limits."""
+    body = await _read_json_body(request, max_bytes=MAX_JSON_BODY_BYTES)
+    batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
+    page_index = int(body.get("page_index", 0))
+    page_total = max(1, int(body.get("page_total", 1)))
+    if page_index < 0 or page_index >= page_total or page_total > 10_000:
+        raise HTTPException(status_code=400, detail="Invalid edit page bounds")
+    batch = verify_batch_owner(batch_id, member)
+
+    people_edits = body.get("people_edits") or []
+    note_edits = body.get("note_edits") or []
+    correction_edits = body.get("correction_edits") or []
+    if not all(isinstance(x, list) for x in (people_edits, note_edits, correction_edits)):
+        raise HTTPException(status_code=400, detail="Edit collections must be lists")
+
+    member_dir = _ensure_within_dir(PROFILES_DIR, PROFILES_DIR / member["member_id"])
+    staged_dir = _ensure_within_dir(member_dir, member_dir / f"staged_edits_{batch_id}")
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    page_file = _ensure_within_dir(staged_dir, staged_dir / f"page_{page_index:05d}.json")
+
+    with BATCHES_LOCK:
+        if batch.get("state") != "uploading":
+            raise HTTPException(status_code=409, detail=f"Batch is in state '{batch.get('state')}', not uploading")
+        _atomic_write_json(
+            page_file,
+            {
+                "people_edits": people_edits,
+                "note_edits": note_edits,
+                "correction_edits": correction_edits,
+            },
+        )
+        batch["staged_edit_pages"] = max(int(batch.get("staged_edit_pages", 0)), page_index + 1)
+        batch["updated_at"] = time.time()
+        _save_batches_ledger_locked()
+
+    return {"ok": True, "page_index": page_index, "page_total": page_total}
 
 
 @sync_app.post("/sync/trigger-upgrade")
@@ -1866,24 +2382,21 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
     batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
     batch = verify_batch_owner(batch_id, member)
 
+    revoked_raw = body.get("revoked_file_hashes") or []
+    people_body = body.get("people_edits") or []
+    notes_body = body.get("note_edits") or []
+    corrections_body = body.get("correction_edits") or []
+    media_items_body = body.get("media_items") or []
+    if not all(isinstance(x, list) for x in (revoked_raw, people_body, notes_body, corrections_body, media_items_body)):
+        raise HTTPException(status_code=400, detail="Batch metadata arrays must be JSON lists")
+
     with BATCHES_LOCK:
         if batch["state"] in ("queued", "processing", "ready", "acked"):
             return {"ok": True, "state": batch["state"], "queue_depth": JOB_QUEUE.qsize()}
 
         # Immediately shred any uploaded files revoked by mid-sync album exclusion!
-        revoked_hashes = {
-            _validate_hash(str(h))
-            for h in body.get("revoked_file_hashes", [])
-            if isinstance(h, str) and h.strip()
-        }
-        for rhash in revoked_hashes:
-            rmeta = batch.get("files", {}).pop(rhash, None)
-            if rmeta and rmeta.get("path"):
-                try:
-                    p = _ensure_within_dir(TEMP_UPLOADS_DIR, Path(rmeta["path"]))
-                    p.unlink(missing_ok=True)
-                except Exception:
-                    pass
+        _revoke_hashes_from_batch_locked(batch, revoked_raw)
+        revoked_hashes = set(batch.get("revoked_hashes") or [])
 
         incomplete = [
             h for h, fm in batch.get("files", {}).items()
@@ -1897,18 +2410,36 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
 
         member_dir = _ensure_within_dir(PROFILES_DIR, PROFILES_DIR / member["member_id"])
         member_dir.mkdir(parents=True, exist_ok=True)
+        merged_people: list = []
+        merged_notes: list = []
+        merged_corrections: list = []
+        staged_dir = _ensure_within_dir(member_dir, member_dir / f"staged_edits_{batch_id}")
+        if staged_dir.exists() and staged_dir.is_dir():
+            for pf in sorted(staged_dir.glob("page_*.json")):
+                try:
+                    pdata = json.loads(pf.read_text(encoding="utf-8"))
+                    merged_people.extend(pdata.get("people_edits") or [])
+                    merged_notes.extend(pdata.get("note_edits") or [])
+                    merged_corrections.extend(pdata.get("correction_edits") or [])
+                except Exception:
+                    pass
+            shutil.rmtree(staged_dir, ignore_errors=True)
+        merged_people.extend(people_body)
+        merged_notes.extend(notes_body)
+        merged_corrections.extend(corrections_body)
+
         _atomic_write_json(
             member_dir / "latest_edits.json",
             {
-                "people_edits": body.get("people_edits", []),
-                "note_edits": body.get("note_edits", []),
-                "correction_edits": body.get("correction_edits", []),
+                "people_edits": merged_people,
+                "note_edits": merged_notes,
+                "correction_edits": merged_corrections,
                 "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             },
         )
         batch["media_meta"] = {
             _validate_hash(m["file_hash"]): m
-            for m in body.get("media_items", [])
+            for m in media_items_body
             if isinstance(m, dict) and m.get("file_hash") and _validate_hash(m["file_hash"]) not in revoked_hashes
         }
         batch["state"] = "queued"
@@ -1955,13 +2486,13 @@ async def sync_ack(request: Request, member: dict = Depends(authenticate_member)
 
     with BATCHES_LOCK:
         # Strict lifecycle guard (R12): allow idempotent repeat ONLY if already acked with matching digest,
-        # and require state == 'ready' + non-empty exact delta_sha256 for the first ACK!
+        # and require state in ('ready', 'cleanup_pending') + non-empty exact delta_sha256 for cleanup!
         if batch.get("state") == "acked":
             acked_digest = (batch.get("acked_digest") or batch.get("delta_sha256") or "").lower()
             if submitted_digest and acked_digest and not hmac.compare_digest(submitted_digest, acked_digest):
                 raise HTTPException(status_code=409, detail="Delta digest mismatch on repeated ack")
-            return {"ok": True, "cleaned": True, "already_acked": True}
-        if batch.get("state") != "ready":
+            return {"ok": True, "cleaned": True, "cleanup_pending": False, "already_acked": True}
+        if batch.get("state") not in ("ready", "cleanup_pending"):
             raise HTTPException(
                 status_code=409,
                 detail=f"Cannot acknowledge batch in state '{batch.get('state')}' (must be 'ready')",
@@ -1970,16 +2501,32 @@ async def sync_ack(request: Request, member: dict = Depends(authenticate_member)
         if not expected_digest or not submitted_digest or not hmac.compare_digest(submitted_digest, expected_digest):
             raise HTTPException(status_code=409, detail="Missing or mismatched delta_sha256 on ack")
 
-        _wipe_batch_temp_files(member["member_id"], batch_id)
+        cleaned, clean_err = _wipe_batch_temp_files(member["member_id"], batch_id)
+        now = time.time()
+        if not cleaned:
+            # NEVER claim cleaned: True when temp files still exist on disk (e.g. Windows file lock)!
+            batch["state"] = "cleanup_pending"
+            batch["cleanup_error"] = clean_err
+            batch["updated_at"] = now
+            _save_batches_ledger_locked()
+            return {
+                "ok": False,
+                "cleaned": False,
+                "cleanup_pending": True,
+                "already_acked": False,
+                "error": clean_err or "Temporary upload directory could not be removed yet",
+            }
+
         batch["state"] = "acked"
         batch["acked_digest"] = expected_digest
         batch["result_delta"] = None
         batch["files"] = {}
-        batch["acked_at"] = time.time()
-        batch["updated_at"] = time.time()
+        batch["cleanup_error"] = None
+        batch["acked_at"] = now
+        batch["updated_at"] = now
         _save_batches_ledger_locked()
 
-    return {"ok": True, "cleaned": True, "already_acked": False}
+    return {"ok": True, "cleaned": True, "cleanup_pending": False, "already_acked": False}
 
 
 # -----------------------------------------------------------------------------
@@ -2040,6 +2587,8 @@ def main() -> None:
             log_level="warning",
         )
     finally:
+        with PIPELINE._ext_worker_lock:
+            PIPELINE._kill_external_worker_locked()
         if zc:
             zc.close()
 

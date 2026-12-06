@@ -151,9 +151,18 @@
 <script>
 const DASHBOARD_TOKEN = (document.querySelector('meta[name="dashboard-token"]') || {}).content || '';
 const revealedPairings = new Map();
+let latestModels = [];
 
 function apiHeaders(extra) {
   return Object.assign({ 'X-Dashboard-Token': DASHBOARD_TOKEN }, extra || {});
+}
+
+async function extractErrorDetail(res, fallback) {
+  try {
+    const body = await res.json();
+    if (body && body.detail) return String(body.detail);
+  } catch (_) {}
+  return fallback + ' (HTTP ' + res.status + ')';
 }
 
 function el(tag, className, text) {
@@ -184,11 +193,12 @@ async function revealPairing(id, refreshPin) {
   });
   if (res.ok) {
     const info = await res.json();
+    info._expiresAtMs = Date.now() + ((Number(info.pin_expires_in_sec) || 600) * 1000);
     revealedPairings.set(id, info);
     showToast(refreshPin ? 'Generated fresh 10-minute PIN' : 'Pairing code ready (expires in 10 min)');
     refresh();
   } else {
-    showToast('Could not reveal pairing code');
+    showToast(await extractErrorDetail(res, 'Could not reveal pairing code'));
   }
 }
 
@@ -207,6 +217,8 @@ async function addMember() {
     showToast('Added ' + (created.name || 'phone'));
     if (created.member_id) await revealPairing(created.member_id, false);
     refresh();
+  } else {
+    showToast(await extractErrorDetail(res, 'Could not add phone'));
   }
 }
 
@@ -220,27 +232,41 @@ async function rotateMember(id, name) {
     revealedPairings.delete(id);
     showToast('Rotated credentials for ' + name);
     refresh();
+  } else {
+    showToast(await extractErrorDetail(res, 'Could not rotate key'));
   }
 }
 
 async function revokeMember(id, name) {
   if (!confirm('Revoke pairing and wipe profile data for "' + name + '"?')) return;
-  await fetch('/api/members/' + encodeURIComponent(id), {
+  const res = await fetch('/api/members/' + encodeURIComponent(id), {
     method: 'DELETE',
     headers: apiHeaders()
   });
-  revealedPairings.delete(id);
-  showToast('Revoked ' + name);
-  refresh();
+  if (res.ok) {
+    revealedPairings.delete(id);
+    showToast('Revoked ' + name);
+    refresh();
+  } else {
+    showToast(await extractErrorDetail(res, 'Could not revoke ' + name));
+  }
 }
 
 async function installModels(models) {
+  if (!models || !models.length) {
+    showToast('All selected AI engines are already ready');
+    return;
+  }
   const res = await fetch('/api/models/install', {
     method: 'POST',
     headers: apiHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ models })
   });
-  if (res.ok) showToast('Started local AI engine setup');
+  if (res.ok) {
+    showToast('Started local AI engine setup');
+  } else {
+    showToast(await extractErrorDetail(res, 'Could not start AI engine install'));
+  }
   refresh();
 }
 
@@ -255,9 +281,18 @@ function renderHostPills(data) {
 }
 
 function renderMembers(members) {
+  const liveIds = new Set(members.map((m) => m.member_id));
+  const nowMs = Date.now();
+  for (const key of Array.from(revealedPairings.keys())) {
+    if (!liveIds.has(key)) revealedPairings.delete(key);
+  }
   const list = document.getElementById('membersList');
   const nodes = members.map((m) => {
-    const pairing = revealedPairings.get(m.member_id);
+    let pairing = revealedPairings.get(m.member_id);
+    if (pairing && (!m.pin_active || (pairing._expiresAtMs && nowMs >= pairing._expiresAtMs))) {
+      revealedPairings.delete(m.member_id);
+      pairing = undefined;
+    }
     const card = el('div', 'member');
 
     const top = el('div', 'member-top');
@@ -414,7 +449,8 @@ async function refresh() {
       ' · ' + ((data.hardware && data.hardware.cpu_cores) || 4) + ' Cores';
     renderHostPills(data);
     renderMembers(data.members || []);
-    renderModels(data.models || []);
+    latestModels = data.models || [];
+    renderModels(latestModels);
     renderQueue(data.active_batches || []);
   } catch (err) {
     // Retry on next poll tick
@@ -426,7 +462,11 @@ document.getElementById('newMemberName').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') addMember();
 });
 document.getElementById('installRecBtn').addEventListener('click', () => {
-  installModels(['embeddings', 'speech', 'ocr']);
+  const missing = ['embeddings', 'speech', 'ocr'].filter((id) => {
+    const existing = latestModels.find((m) => m.id === id);
+    return !existing || existing.status !== 'ready';
+  });
+  installModels(missing);
 });
 
 refresh();

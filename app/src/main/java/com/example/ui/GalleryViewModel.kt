@@ -415,7 +415,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
         for (copy in activeCopies) {
             if (copy.sourceKind != "saf_tree") continue
-            if (!copy.mobileUri.startsWith(treePrefix)) continue
+            if (!isSafCopyUnderTree(copy.mobileUri, treePrefix)) continue
             if (copy.mobileUri !in liveUris) {
                 repository.dao.upsertMediaCopy(copy.copy(accessible = false))
                 copy.mediaId?.let { affectedMediaIds.add(it) }
@@ -588,6 +588,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             try {
                 if (preferences.value.localIndexingPaused) {
                     preferencesRepository.setLocalIndexingPaused(false)
+                }
+                // Explicit user retry: allow previously failed_permanent items to retry cleanly
+                withContext(Dispatchers.IO) {
+                    repository.dao.resetProcessingStatusByStageAndState("visual", "failed_permanent")
+                    repository.dao.resetProcessingStatusByStageAndState("local_face", "failed_permanent")
                 }
                 val count = resumePendingAnalysisInternal()
                 if (!isLocalPaused()) {
@@ -904,11 +909,31 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setOnDeviceVisualEnabled(enabled: Boolean) {
-        viewModelScope.launch { preferencesRepository.setOnDeviceVisualEnabled(enabled) }
+        viewModelScope.launch {
+            preferencesRepository.setOnDeviceVisualEnabled(enabled)
+            if (enabled) {
+                withContext(Dispatchers.IO) {
+                    repository.dao.resetProcessingStatusByStageAndState("visual", "skipped")
+                }
+                if (!isLocalPaused()) {
+                    LocalIndexWorker.enqueueImmediatePendingWork(getApplication(), isPaused = false)
+                }
+            }
+        }
     }
 
     fun setOnDeviceFacesEnabled(enabled: Boolean) {
-        viewModelScope.launch { preferencesRepository.setOnDeviceFacesEnabled(enabled) }
+        viewModelScope.launch {
+            preferencesRepository.setOnDeviceFacesEnabled(enabled)
+            if (enabled) {
+                withContext(Dispatchers.IO) {
+                    repository.dao.resetProcessingStatusByStageAndState("local_face", "skipped")
+                }
+                if (!isLocalPaused()) {
+                    LocalIndexWorker.enqueueImmediatePendingWork(getApplication(), isPaused = false)
+                }
+            }
+        }
     }
 
     fun dismissTryAlbumCard() {
@@ -1184,3 +1209,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 }
+
+internal fun isSafCopyUnderTree(copyUri: String, treePrefix: String): Boolean =
+    copyUri == treePrefix ||
+        copyUri.startsWith("$treePrefix/") ||
+        copyUri.startsWith("$treePrefix%2F", ignoreCase = true)
+

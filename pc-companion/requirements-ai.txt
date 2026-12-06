@@ -2,9 +2,10 @@
 # Install automatically from the PC Web Dashboard UI, or manually via:
 #   pip install -r requirements-ai.txt
 
-sentence-transformers==3.3.1
-transformers==4.47.1
-accelerate==1.2.1
+numpy==1.26.4
+sentence-transformers==6.1.0
+transformers==4.51.3
+accelerate==1.6.0
 faster-whisper==1.1.0
 paddleocr==2.9.1
 paddlepaddle==2.6.2

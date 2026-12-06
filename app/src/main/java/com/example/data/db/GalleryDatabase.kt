@@ -24,9 +24,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         PairedPcEntity::class,
         SyncBatchEntity::class,
         SyncUploadEntity::class,
-        MediaEmbeddingEntity::class
+        MediaEmbeddingEntity::class,
+        PendingManualCaptionEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -106,7 +107,30 @@ abstract class GalleryDatabase : RoomDatabase() {
 
         val MIGRATION_3_4 = object : Migration(3, 4) {
             override fun migrate(db: SupportSQLiteDatabase) {
-                // 1. Key sync_batches & sync_uploads by destination pc_id so multiple paired PCs never collide
+                // 1. Key sync_batches & sync_uploads by destination pc_id in strict FK-safe order
+                //    (works cleanly even when PRAGMA foreign_keys = ON is active during migration).
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_uploads_backup` (
+                        `device_id` TEXT NOT NULL,
+                        `pc_id` TEXT NOT NULL DEFAULT '',
+                        `batch_id` TEXT NOT NULL,
+                        `original_sha256` TEXT NOT NULL,
+                        `payload_sha256` TEXT NOT NULL,
+                        `payload_bytes` INTEGER NOT NULL,
+                        `durable_offset` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `sync_uploads_backup` (`device_id`, `pc_id`, `batch_id`, `original_sha256`, `payload_sha256`, `payload_bytes`, `durable_offset`)
+                    SELECT `device_id`, '', `batch_id`, `original_sha256`, `payload_sha256`, `payload_bytes`, `durable_offset`
+                    FROM `sync_uploads`
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `sync_uploads`")
+
                 db.execSQL(
                     """
                     CREATE TABLE IF NOT EXISTS `sync_batches_new` (
@@ -132,9 +156,12 @@ abstract class GalleryDatabase : RoomDatabase() {
                     FROM `sync_batches`
                     """.trimIndent()
                 )
+                db.execSQL("DROP TABLE `sync_batches`")
+                db.execSQL("ALTER TABLE `sync_batches_new` RENAME TO `sync_batches`")
+
                 db.execSQL(
                     """
-                    CREATE TABLE IF NOT EXISTS `sync_uploads_new` (
+                    CREATE TABLE IF NOT EXISTS `sync_uploads` (
                         `device_id` TEXT NOT NULL,
                         `pc_id` TEXT NOT NULL DEFAULT '',
                         `batch_id` TEXT NOT NULL,
@@ -149,15 +176,12 @@ abstract class GalleryDatabase : RoomDatabase() {
                 )
                 db.execSQL(
                     """
-                    INSERT INTO `sync_uploads_new` (`device_id`, `pc_id`, `batch_id`, `original_sha256`, `payload_sha256`, `payload_bytes`, `durable_offset`)
-                    SELECT `device_id`, '', `batch_id`, `original_sha256`, `payload_sha256`, `payload_bytes`, `durable_offset`
-                    FROM `sync_uploads`
+                    INSERT INTO `sync_uploads` (`device_id`, `pc_id`, `batch_id`, `original_sha256`, `payload_sha256`, `payload_bytes`, `durable_offset`)
+                    SELECT `device_id`, `pc_id`, `batch_id`, `original_sha256`, `payload_sha256`, `payload_bytes`, `durable_offset`
+                    FROM `sync_uploads_backup`
                     """.trimIndent()
                 )
-                db.execSQL("DROP TABLE `sync_uploads`")
-                db.execSQL("DROP TABLE `sync_batches`")
-                db.execSQL("ALTER TABLE `sync_batches_new` RENAME TO `sync_batches`")
-                db.execSQL("ALTER TABLE `sync_uploads_new` RENAME TO `sync_uploads`")
+                db.execSQL("DROP TABLE `sync_uploads_backup`")
 
                 // 2. Add model_revision to media_embeddings & invalidate legacy unverified PC-produced vectors
                 db.execSQL("ALTER TABLE `media_embeddings` ADD COLUMN `model_revision` TEXT NOT NULL DEFAULT 'embeddinggemma-2-multimodal-v1'")
@@ -173,12 +197,52 @@ abstract class GalleryDatabase : RoomDatabase() {
                 db.execSQL("DELETE FROM `processing_status` WHERE `stage` IN ('pc_embedding', 'pc_embeddings', 'pc_hd_upgrade')")
                 db.execSQL("UPDATE `media_items` SET `index_tier` = 'mobile_draft' WHERE `index_tier` = 'pc_hd'")
 
-                // 3. Preserve manually authored spoken captions separately from machine transcripts (R03)
+                // 3. Preserve pre-v4 video utterances with unknown authorship ('legacy_unknown') so handwritten
+                //    captions authored on v3 are NEVER deleted by a subsequent PC machine-transcript import.
                 db.execSQL("ALTER TABLE `video_segments` ADD COLUMN `source` TEXT NOT NULL DEFAULT 'machine'")
+                db.execSQL("UPDATE `video_segments` SET `source` = 'legacy_unknown' WHERE `segment_type` = 'utterance'")
 
                 // 4. Add monotonic edit sequence and separate reconciliation timestamp on face_corrections (R18, R19)
                 db.execSQL("ALTER TABLE `face_corrections` ADD COLUMN `edit_sequence` INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE `face_corrections` ADD COLUMN `last_reconciled_at` TEXT")
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Durable queue for manual video captions restored before videos are scanned/indexed
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_manual_captions` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `file_hash` TEXT NOT NULL,
+                        `start_sec` REAL NOT NULL,
+                        `end_sec` REAL NOT NULL,
+                        `transcript` TEXT NOT NULL,
+                        `updated_at` TEXT NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_pending_manual_captions_file_hash` ON `pending_manual_captions` (`file_hash`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_pending_manual_captions_file_hash_start_sec_end_sec_transcript` ON `pending_manual_captions` (`file_hash`, `start_sec`, `end_sec`, `transcript`)")
+
+                // 2. Persist actual uploaded payload quality ('original' | 'proxy_720p') per upload row
+                db.execSQL("ALTER TABLE `sync_uploads` ADD COLUMN `input_kind` TEXT NOT NULL DEFAULT 'original'")
+
+                // 3. Protect any handwritten v3 captions that were previously migrated to v4 as 'machine'
+                //    on items that have no completed PC speech transcription record.
+                db.execSQL(
+                    """
+                    UPDATE `video_segments`
+                    SET `source` = 'legacy_unknown'
+                    WHERE `segment_type` = 'utterance'
+                      AND `source` = 'machine'
+                      AND `media_id` NOT IN (
+                          SELECT `media_id` FROM `processing_status`
+                          WHERE `stage` IN ('speech', 'pc_transcript') AND `state` = 'done'
+                      )
+                    """.trimIndent()
+                )
             }
         }
 
@@ -197,7 +261,10 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
-        private fun buildDatabase(appContext: Context, inMemory: Boolean): GalleryDatabase {
+        internal fun createAtPath(context: Context, dbName: String): GalleryDatabase =
+            buildDatabase(context.applicationContext, inMemory = false, customDbName = dbName)
+
+        private fun buildDatabase(appContext: Context, inMemory: Boolean, customDbName: String = DB_NAME): GalleryDatabase {
             lateinit var dbInstance: GalleryDatabase
             val callback = object : Callback() {
                 override fun onCreate(db: SupportSQLiteDatabase) {
@@ -215,10 +282,11 @@ abstract class GalleryDatabase : RoomDatabase() {
                 Room.inMemoryDatabaseBuilder(appContext, GalleryDatabase::class.java)
                     .allowMainThreadQueries()
             } else {
-                Room.databaseBuilder(appContext, GalleryDatabase::class.java, DB_NAME)
+                Room.databaseBuilder(appContext, GalleryDatabase::class.java, customDbName)
+                    .apply { if (customDbName != DB_NAME) allowMainThreadQueries() }
             }
             dbInstance = builder
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 .addCallback(callback)
                 .build()
             return dbInstance

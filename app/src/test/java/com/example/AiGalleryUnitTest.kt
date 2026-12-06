@@ -157,7 +157,7 @@ class AiGalleryUnitTest {
     @Test
     fun embeddingGemma2PromptMrlTruncationAndCrossDimCosine() {
         assertEquals(
-            "task: search query | text: Haldiram bill in Jaipur",
+            "task: search result | query: Haldiram bill in Jaipur",
             EmbeddingGemmaEngine.formatSearchQueryPrompt("  Haldiram bill in Jaipur ")
         )
         assertEquals(

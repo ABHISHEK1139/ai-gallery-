@@ -168,11 +168,12 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(Unit) {
-        viewModel.autoRefreshConnectedFoldersIfNeeded()
-    }
+    var lastObservedFolders by remember { mutableStateOf<Set<String>?>(null) }
     LaunchedEffect(preferences.connectedFolderUris) {
-        if (preferences.connectedFolderUris.isNotEmpty() && !preferences.localIndexingPaused) {
+        val current = preferences.connectedFolderUris
+        val previous = lastObservedFolders
+        lastObservedFolders = current
+        if (previous != null && current != previous && current.isNotEmpty() && !preferences.localIndexingPaused) {
             viewModel.autoRefreshConnectedFoldersIfNeeded(force = true)
         }
     }

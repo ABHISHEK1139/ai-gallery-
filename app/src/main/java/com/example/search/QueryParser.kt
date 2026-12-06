@@ -95,6 +95,7 @@ class QueryParser {
 
         val personSlots = mutableListOf<PersonSlot>()
         val matchedSlotKeys = mutableSetOf<String>()
+        val personConsumedIndices = mutableSetOf<Int>()
 
         // 1. Match people & relationship aliases using dynamic longest-first token spans up to 8 tokens (R28)
         val maxAliasTokens = aliasTokensToPeople.keys.maxOfOrNull { it.size }?.coerceIn(1, 8) ?: 3
@@ -109,13 +110,14 @@ class QueryParser {
                 if (i + spanLen > tokens.size) continue
                 if ((i until i + spanLen).any { it in consumedIndices }) continue
                 val spanLower = lowerTokens.subList(i, i + spanLen)
-                // Special care for single-token Hinglish "me" ("ayodhya me" = "in ayodhya")
+                // Special care for single-token Hinglish "me" ("diwali me", "2024 me", "ayodhya me" = "in/during ...")
+                // Only treat "me" as Self at query start, after English prepositions/conjunctions, or right after another person.
                 if (spanLen == 1 && spanLower[0] == "me") {
                     val prev = lowerTokens.getOrNull(i - 1)
-                    val looksLikeHindiIn = prev != null && knownPlaces.any { place ->
-                        tokenize(place).map { it.lowercase() }.lastOrNull() == prev
-                    }
-                    if (looksLikeHindiIn) continue
+                    val isEnglishSelfContext = i == 0 ||
+                        prev in ENGLISH_ME_PRECEDERS ||
+                        (i - 1) in personConsumedIndices
+                    if (!isEnglishSelfContext) continue
                 }
                 val matched = aliasTokensToPeople[spanLower]
                 if (!matched.isNullOrEmpty()) {
@@ -137,7 +139,10 @@ class QueryParser {
                             )
                             matchedSlotKeys.add(slotKey)
                         }
-                        for (idx in i until i + spanLen) consumedIndices.add(idx)
+                        for (idx in i until i + spanLen) {
+                            consumedIndices.add(idx)
+                            personConsumedIndices.add(idx)
+                        }
                     }
                     matchedSpanLen = spanLen
                     break
@@ -167,6 +172,33 @@ class QueryParser {
                         consumedIndices.add(idx)
                     }
                     break
+                }
+            }
+        }
+
+        // 2b. Canonical city aliases (e.g., "delhi" -> "New Delhi", "bangalore" -> "Bengaluru") & unambiguous prefixed suffixes
+        if (placeFilter == null && sortedPlaces.isNotEmpty()) {
+            val placeByLower = sortedPlaces.associateBy { it.lowercase() }
+            for (idx in lowerTokens.indices) {
+                if (idx in consumedIndices) continue
+                val tok = lowerTokens[idx]
+                val canonicalTarget = PLACE_CANONICAL_ALIASES[tok]?.let { placeByLower[it] }
+                val candidatePlace = canonicalTarget ?: run {
+                    if (tok.length >= 4) {
+                        val suffixMatches = sortedPlaces.filter { p ->
+                            val pToks = tokenize(p).map { it.lowercase() }
+                            pToks.size == 2 && pToks[0] in PLACE_PREFIX_TOKENS && pToks[1] == tok
+                        }
+                        if (suffixMatches.size == 1) suffixMatches.first() else null
+                    } else null
+                }
+                if (candidatePlace != null) {
+                    val key = "place:${candidatePlace.lowercase()}"
+                    if (key !in droppedFilterKeys) {
+                        placeFilter = candidatePlace
+                        consumedIndices.add(idx)
+                        break
+                    }
                 }
             }
         }
@@ -349,6 +381,34 @@ class QueryParser {
     }
 
     companion object {
+        private val ENGLISH_ME_PRECEDERS = setOf(
+            "with", "and", "or", "of", "for", "by", "to", "from", "near", "beside",
+            "only", "just", "featuring", "showing", "about", "like", "plus", "not", "without", "behind", "around"
+        )
+
+        private val PLACE_PREFIX_TOKENS = setOf(
+            "new", "old", "north", "south", "east", "west", "greater", "navi", "san", "los", "las", "st", "saint"
+        )
+
+        private val PLACE_CANONICAL_ALIASES = mapOf(
+            "delhi" to "new delhi",
+            "bangalore" to "bengaluru",
+            "bombay" to "mumbai",
+            "calcutta" to "kolkata",
+            "madras" to "chennai",
+            "banaras" to "varanasi",
+            "benaras" to "varanasi",
+            "kashi" to "varanasi",
+            "allahabad" to "prayagraj",
+            "baroda" to "vadodara",
+            "poona" to "pune",
+            "trivandrum" to "thiruvananthapuram",
+            "cochin" to "kochi",
+            "mysore" to "mysuru",
+            "gurgaon" to "gurugram",
+            "nyc" to "new york"
+        )
+
         fun tokenize(input: String): List<String> {
             return input.split(Regex("""[^\p{L}\p{M}\p{Nd}]+"""))
                 .map { it.trim() }

@@ -3,6 +3,7 @@ package com.example.data
 import androidx.room.withTransaction
 import com.example.data.db.FaceCorrectionEntity
 import com.example.data.db.MemoryNoteEntity
+import com.example.data.db.PendingManualCaptionEntity
 import com.example.data.db.PersonEntity
 import com.example.data.db.PersonRejectionEntity
 import com.example.data.db.VideoSegmentEntity
@@ -48,7 +49,20 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
 
         internal fun parseUtcIsoToEpochMillis(iso: String?): Long? {
             if (iso.isNullOrBlank()) return null
+            val trimmed = iso.trim()
+            try {
+                return java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+            } catch (_: Exception) {
+            }
+            try {
+                return java.time.Instant.parse(trimmed).toEpochMilli()
+            } catch (_: Exception) {
+            }
             val patterns = listOf(
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                "yyyy-MM-dd'T'HH:mm:ssZ",
                 "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
                 "yyyy-MM-dd'T'HH:mm:ss'Z'"
             )
@@ -58,7 +72,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         timeZone = TimeZone.getTimeZone("UTC")
                         isLenient = false
                     }
-                    val parsed = sdf.parse(iso.trim())
+                    val parsed = sdf.parse(trimmed)
                     if (parsed != null) return parsed.time
                 } catch (_: Exception) {
                 }
@@ -123,12 +137,19 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         val manualCaptions: List<ValidatedManualCaption>
     )
 
+    private data class ExportedCaption(
+        val fileHash: String,
+        val startSec: Double,
+        val endSec: Double,
+        val transcript: String
+    )
+
     private data class BackupSnapshot(
         val people: List<PersonEntity>,
         val notes: List<MemoryNoteEntity>,
         val corrections: List<FaceCorrectionEntity>,
         val rejections: List<PersonRejectionEntity>,
-        val manualCaptions: List<Pair<String, VideoSegmentEntity>>
+        val manualCaptions: List<ExportedCaption>
     )
 
     suspend fun exportBackupJson(deviceId: String): String = withContext(Dispatchers.IO) {
@@ -137,11 +158,23 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             val n = repository.dao.getAllMemoryNotes()
             val c = repository.dao.getAllFaceCorrections()
             val r = repository.dao.getAllPersonRejections()
-            val manualSegs = repository.dao.getAllManualUtterances().mapNotNull { seg ->
-                val hash = repository.dao.getMediaItemById(seg.mediaId)?.fileHash
-                if (hash != null) hash to seg else null
+            val captions = linkedMapOf<String, ExportedCaption>()
+            repository.dao.getAllManualUtterances().forEach { seg ->
+                val hash = repository.dao.getMediaItemById(seg.mediaId)?.fileHash ?: return@forEach
+                val text = seg.transcript.orEmpty().trim()
+                if (text.isNotEmpty()) {
+                    val key = "$hash|${"%.2f".format(java.util.Locale.US, seg.startSec)}|${"%.2f".format(java.util.Locale.US, seg.endSec)}|$text"
+                    captions[key] = ExportedCaption(hash, seg.startSec, seg.endSec, text)
+                }
             }
-            BackupSnapshot(p, n, c, r, manualSegs)
+            repository.dao.getAllPendingManualCaptions().forEach { pending ->
+                val text = pending.transcript.trim()
+                if (text.isNotEmpty()) {
+                    val key = "${pending.fileHash}|${"%.2f".format(java.util.Locale.US, pending.startSec)}|${"%.2f".format(java.util.Locale.US, pending.endSec)}|$text"
+                    captions.putIfAbsent(key, ExportedCaption(pending.fileHash, pending.startSec, pending.endSec, text))
+                }
+            }
+            BackupSnapshot(p, n, c, r, captions.values.toList())
         }
 
         val root = JSONObject().apply {
@@ -205,12 +238,12 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             })
 
             put("manual_captions", JSONArray().apply {
-                snapshot.manualCaptions.forEach { (hash, seg) ->
+                snapshot.manualCaptions.forEach { cap ->
                     put(JSONObject().apply {
-                        put("file_hash", hash)
-                        put("start_sec", seg.startSec)
-                        put("end_sec", seg.endSec)
-                        put("transcript", seg.transcript.orEmpty())
+                        put("file_hash", cap.fileHash)
+                        put("start_sec", cap.startSec)
+                        put("end_sec", cap.endSec)
+                        put("transcript", cap.transcript)
                     })
                 }
             })
@@ -515,7 +548,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         )
                         correctionsApplied++
                         if (repository.dao.getMediaItemByHash(c.fileHash) != null) {
-                            if (preservedStatus != "reverted" && preservedStatus != "superseded") {
+                            if (preservedStatus != "superseded") {
+                                // Include 'reverted' tombstones so a newer undo backup unlocks faces on other devices
                                 hashesToReconcile.add(c.fileHash)
                             }
                         } else {
@@ -532,14 +566,16 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     )
                 }
 
-                // Restore manually authored spoken captions without duplicates (R03)
+                // Restore manually authored spoken captions without duplicates (R03).
+                // If the video has not been scanned yet (restore -> scan order on a replacement phone),
+                // durably queue the caption in pending_manual_captions for automatic reconciliation on scan!
                 for (mc in parsed.manualCaptions) {
                     val item = repository.dao.getMediaItemByHash(mc.fileHash)
                     if (item != null) {
                         val existingSegs = repository.dao.getSegmentsForMedia(item.id)
                         val alreadyExists = existingSegs.any {
                             it.segmentType == "utterance" &&
-                                it.source == "manual" &&
+                                (it.source == "manual" || it.source == "legacy_unknown") &&
                                 kotlin.math.abs(it.startSec - mc.startSec) < 0.25 &&
                                 it.transcript.orEmpty().trim() == mc.transcript
                         }
@@ -554,9 +590,21 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                     source = "manual"
                                 )
                             )
+                            if (item.transcriptStatus != "ready") {
+                                repository.dao.updateMediaItem(item.copy(transcriptStatus = "ready", updatedAt = now))
+                            }
                             touchedMediaIds.add(item.id)
                         }
                     } else {
+                        repository.dao.upsertPendingManualCaption(
+                            PendingManualCaptionEntity(
+                                fileHash = mc.fileHash,
+                                startSec = mc.startSec,
+                                endSec = mc.endSec,
+                                transcript = mc.transcript,
+                                updatedAt = now
+                            )
+                        )
                         waitingHashes.add(mc.fileHash)
                     }
                 }

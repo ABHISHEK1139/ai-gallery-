@@ -120,7 +120,9 @@ class HybridRanker(
             if (hit.matchedCaptionOrLabels) ftsMatchedVisual.add(hit.mediaId)
         }
 
-        // 2. Multimodal Vector Search (aggregate best vector per mediaId BEFORE RRF rank!)
+        val effectiveIncludeScreenshots = includeScreenshots || parsed.explicitlyRequestsScreenshots
+
+        // 2. Multimodal Vector Search (keyset-paginated, filtering hidden screenshots BEFORE Top-K truncation)
         val vectorRrfByMedia = mutableMapOf<Long, Double>()
         val vectorBestCosineByMedia = mutableMapOf<Long, Float>()
         val vectorBestSegmentByMedia = mutableMapOf<Long, Long>()
@@ -136,17 +138,21 @@ class HybridRanker(
         if (queryVec != null && queryVec.isNotEmpty()) {
             val bestPerMedia = mutableMapOf<Long, Pair<Long?, Float>>()
             var dynamicCutoff = minVectorCosine
-            var offset = 0
+            var lastSeenId = 0L
             while (true) {
-                val page = dao.getEligibleEmbeddingsPage(
+                val page = dao.getEligibleEmbeddingsAfterId(
                     modelId = EmbeddingGemmaEngine.MODEL_ID,
                     modelRevision = EmbeddingGemmaEngine.MODEL_REVISION,
-                    limit = VECTOR_PAGE_SIZE,
-                    offset = offset
+                    lastSeenId = lastSeenId,
+                    limit = VECTOR_PAGE_SIZE
                 )
                 if (page.isEmpty()) break
+                lastSeenId = page.last().id
                 for (emb in page) {
-                    if (emb.mediaId !in activeByMediaId) continue
+                    val mediaCopies = activeByMediaId[emb.mediaId] ?: continue
+                    val mediaItem = mediaCopies.firstOrNull()?.item ?: continue
+                    // Filter out hidden screenshots BEFORE Top-K truncation so screenshots never crowd out real photos
+                    if (mediaItem.isScreenshot && !effectiveIncludeScreenshots) continue
                     if (!EmbeddingGemmaEngine.isCompatibleModel(emb.modelId, emb.modelRevision)) continue
                     val vec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
                     val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, vec)
@@ -168,7 +174,6 @@ class HybridRanker(
                     if (floor > dynamicCutoff) dynamicCutoff = floor
                 }
                 if (page.size < VECTOR_PAGE_SIZE) break
-                offset += page.size
             }
             bestPerMedia.entries
                 .sortedByDescending { it.value.second }
@@ -194,7 +199,6 @@ class HybridRanker(
             }
         }
 
-        val effectiveIncludeScreenshots = includeScreenshots || parsed.explicitlyRequestsScreenshots
         val scored = mutableListOf<SearchResultCard>()
 
         for ((mediaId, copies) in activeByMediaId) {
@@ -228,10 +232,12 @@ class HybridRanker(
 
             val dateRef = item.capturedAtUtc ?: item.captureDateOnly ?: ""
             val yearMatches = parsed.yearFilter == null || dateRef.startsWith("${parsed.yearFilter}")
+            // Synthetic album_year dates ("YYYY-01-01") do not carry a real month — never falsely match January!
+            val hasReliableMonth = item.captureTimeSource != "album_year" && dateRef.length >= 7
             val monthMatches = parsed.monthFilter == null ||
-                dateRef.length >= 7 && dateRef.substring(5, 7).toIntOrNull() == parsed.monthFilter
+                (hasReliableMonth && dateRef.substring(5, 7).toIntOrNull() == parsed.monthFilter)
 
-            // Compute direct text overlap fallback (includes OCR bills/signboards, mood tags, album, filename & Devanagari phrases)
+            // Compute direct word-boundary overlap across ALL active copies (albums, filenames, OCR, notes, transcripts)
             val combinedText = buildString {
                 append(item.visualLabels).append(' ')
                 append(item.moodTags).append(' ')
@@ -239,11 +245,14 @@ class HybridRanker(
                 append(item.caption.orEmpty()).append(' ')
                 append(representative.noteBody.orEmpty()).append(' ')
                 append(item.placeName.orEmpty()).append(' ')
-                append(representative.copy.album).append(' ')
-                append(representative.copy.displayName).append(' ')
+                copies.forEach { c ->
+                    append(c.copy.album).append(' ')
+                    append(c.copy.displayName).append(' ')
+                }
                 segments.forEach { append(it.transcript.orEmpty()).append(' ') }
             }.lowercase()
-            val directTermHits = parsed.semanticTerms.count { combinedText.contains(it.lowercase()) }
+            val combinedTokens = QueryParser.tokenize(combinedText).toSet()
+            val directTermHits = parsed.semanticTerms.count { matchesSemanticTerm(combinedText, combinedTokens, it) }
             val hasSemanticMatch = ftsScore > 0.0 || directTermHits > 0 || vectorRrfScore > 0.0
 
             // Require at least one concrete positive signal so unrelated photos NEVER flood results
@@ -299,7 +308,7 @@ class HybridRanker(
                 totalScore -= 0.30
             }
             if (parsed.monthFilter != null && !monthMatches) {
-                missingConstraints.add(if (dateRef.length < 7) "month unknown" else "different month")
+                missingConstraints.add(if (!hasReliableMonth) "month unknown" else "different month")
                 totalScore -= 0.25
             }
             if (parsed.semanticTerms.isNotEmpty() && !hasSemanticMatch) {
@@ -332,13 +341,13 @@ class HybridRanker(
             val visualSnippet = when {
                 mediaId in ftsMatchedNote && !representative.noteBody.isNullOrBlank() ->
                     "Note: ${representative.noteBody.take(48)}"
-                item.ocrText.isNotBlank() && parsed.semanticTerms.any { item.ocrText.contains(it, ignoreCase = true) } ->
+                item.ocrText.isNotBlank() && parsed.semanticTerms.any { matchesTextField(item.ocrText, it) } ->
                     "Text in photo: ${item.ocrText.take(48)}"
-                item.moodTags.isNotBlank() && parsed.semanticTerms.any { item.moodTags.contains(it, ignoreCase = true) } ->
+                item.moodTags.isNotBlank() && parsed.semanticTerms.any { matchesTextField(item.moodTags, it) } ->
                     "Expression: ${item.moodTags}"
-                !item.caption.isNullOrBlank() && parsed.semanticTerms.any { item.caption.contains(it, ignoreCase = true) } ->
+                !item.caption.isNullOrBlank() && parsed.semanticTerms.any { matchesTextField(item.caption, it) } ->
                     item.caption.take(52)
-                item.visualLabels.isNotBlank() && parsed.semanticTerms.any { item.visualLabels.contains(it, ignoreCase = true) } ->
+                item.visualLabels.isNotBlank() && parsed.semanticTerms.any { matchesTextField(item.visualLabels, it) } ->
                     "Visual: ${item.visualLabels.split(",").take(3).joinToString(", ")}"
                 vectorCosine >= minVectorCosine ->
                     "Smart match (${(vectorCosine * 100).toInt()}%)"
@@ -425,6 +434,34 @@ class HybridRanker(
         return false
     }
 
+    private fun matchesTextField(field: String, term: String): Boolean {
+        val lowerField = field.lowercase()
+        val tokens = QueryParser.tokenize(lowerField).toSet()
+        return matchesSemanticTerm(lowerField, tokens, term)
+    }
+
+    /**
+     * Word-boundary semantic matcher so short ASCII words like "art" NEVER falsely match "party",
+     * while preserving exact tokens, multi-word phrases, Devanagari/non-ASCII inflections, and >= 5-char prefixes.
+     */
+    private fun matchesSemanticTerm(combinedText: String, combinedTokens: Set<String>, term: String): Boolean {
+        val lower = term.lowercase().trim()
+        if (lower.isEmpty()) return false
+        if (lower in combinedTokens) return true
+        val termTokens = QueryParser.tokenize(lower)
+        if (termTokens.size > 1) {
+            return termTokens.all { it in combinedTokens } && combinedText.contains(lower)
+        }
+        val isAscii = lower.all { it.code < 128 }
+        return if (!isAscii) {
+            combinedTokens.any { it.contains(lower) }
+        } else if (lower.length >= 5) {
+            combinedTokens.any { it.startsWith(lower) }
+        } else {
+            false
+        }
+    }
+
     private fun selectBestTranscriptSegment(
         segments: List<VideoSegmentEntity>,
         ftsSegmentId: Long?,
@@ -437,10 +474,12 @@ class HybridRanker(
         val utterances = segments.filter { it.segmentType == "utterance" && !it.transcript.isNullOrBlank() }
         return utterances.maxByOrNull { seg ->
             val lower = seg.transcript.orEmpty().lowercase()
-            semanticTerms.count { lower.contains(it.lowercase()) }
+            val tokens = QueryParser.tokenize(lower).toSet()
+            semanticTerms.count { matchesSemanticTerm(lower, tokens, it) }
         }?.takeIf { seg ->
             val lower = seg.transcript.orEmpty().lowercase()
-            semanticTerms.any { lower.contains(it.lowercase()) }
+            val tokens = QueryParser.tokenize(lower).toSet()
+            semanticTerms.any { matchesSemanticTerm(lower, tokens, it) }
         }
     }
 

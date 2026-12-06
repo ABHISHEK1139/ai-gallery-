@@ -1,0 +1,248 @@
+AI Gallery audit — third review, including future failure cases
+Repository: https://github.com/ABHISHEK1139/ai-gallery-
+
+Reviewed commit: b35a85f286be477129f346c45ad2827ace834cd3, feat: add legacy bucket ID and model revision tracking.
+
+Comparison: second audit, commit 6e8f427d8e2aa6cddcbe9936ada3188ce7c00a9b. The historical reports and scripts are preserved. Application source was not edited; no commits, pushes, or published issues were made.
+
+This review identifies 23 actionable findings: 5 P1 and 18 P2. These include incomplete repairs, remaining defects, and previously unreported failure cases. “First reported now” does not mean a defect was necessarily introduced in this commit. P1 prioritizes primary workflow failure, authored-data loss, and privacy controls; P2 covers significant correctness, recovery, and build failures. Counts describe this review, not every possible bug.
+
+Of the previous 28 findings, 16 are repaired in source, 11 are partially addressed or have a residual limitation, and 1 remains unchanged. The complete disposition table is below. Source repair is not an Android test pass.
+
+Evidence and verification limits
+The validation harness confirmed 33/33 observations, covering repairs, defect scenarios, and one migration boundary. PASS means the stated observation was confirmed, including when that observation is a defect. Results identify evidence per observation. Upstream evidence records the model/package compatibility metadata inspected during this run.
+
+Executed work includes real companion endpoint handlers through an in-process ASGI client, temporary member/upload/ledger storage, actual migration and DAO SQL against reduced SQLite fixtures, deterministic simulations of selected Android algorithms, and inspection of an official Python wheel in memory. Optional model constructors, OCR, and installer subprocesses are substituted explicitly. The quota fixture lowers the server cap to one file. It is a boundary reproduction, not a measurement of production batch size.
+
+Reproduction command, using the prepared audit environment:
+
+& 'C:\Users\ak612\AppData\Local\Temp\opencode\ai-gallery-audit-venv\Scripts\python.exe' 'ai-gallery-audit-v3-validation.py' --upstream
+--upstream reads small public configuration/source files and package metadata; it downloads no weights and installs nothing. Omitting it runs the 30 local observations. The harness refuses a different checkout commit.
+
+Android unit tests and lint were attempted with java -classpath gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain :app:testDebugUnitTest :app:lintDebug --console=plain. Gradle stopped before execution with SDK location not found. Android compilation, Room schema validation, Robolectric tests, APK signing/install, real provider behavior, native inference, Media3 transcoding, and clean-machine frozen builds remain unverified.
+
+Correction to an interim observation: the v4 migration fails if SQLite foreign keys are already ON when it copies the new upload table. It executes all 16 extracted statements with them OFF. Room 2.7.0's normal open path migrates before the generated delegate's onOpen, where foreign keys are normally enabled. Consequently, this is not counted as a demonstrated app upgrade/startup defect. Full Room migration validation still needs the SDK. The repository's new migration test uses a reduced manually created schema and calls migrate directly; it does not replace a full Room migration/schema test.
+
+Highest-priority findings
+T01 — P1: The PC embedding pack pins libraries that cannot load its selected model
+Source: app.py:426, warm-up at 615, loader at 895; pc-companion/requirements-ai.txt:5–7.
+
+The loader now requests google/embeddinggemma-2, repairing the previous MPNet substitution. But installation pins SentenceTransformers 3.3.1 and Transformers 4.47.1. The selected model declares model_type=embedding_gemma2, which that Transformers release does not map, and supplies no auto_map fallback. Its modules.json references sentence_transformers.base... modules absent from the official 3.3.1 wheel. Its current configuration explicitly requires SentenceTransformers >=6.1.0.
+
+Trigger/effect: install the embeddings pack using the supplied installer or requirements file. Package installation can succeed, but the required model verification cannot load this architecture/module graph. The pack remains in error and PC image embeddings cannot become ready through this setup.
+
+Evidence: Executed upstream configuration/source/wheel inspection; no heavyweight package installation or inference. This is a concrete dependency incompatibility, not an inference-quality guess.
+
+Repair: choose and test mutually compatible pinned libraries and a pinned model artifact. Verify real image encoding and text retrieval before advertising readiness.
+
+T02 — P1: Finishing sync overwrites changed privacy settings and can restore a forgotten pairing
+Source: PcSyncClient.kt:1368, fallback reads at 789/1049/1160; GalleryRepository.kt:987.
+
+Sync captures pc, then finally saves pc.copy(hostHint=..., lastSyncUtc=..., lastSyncedCount=...) as a complete pairing row. Album selection, video mode, charging consent, and token come from the old snapshot. If those settings change during processing, finishing sync writes the old values back. If the user forgets the PC, fallback reads continue using the captured pairing and the final upsert recreates it.
+
+Reproduce: start a slow sync, restrict selected albums or turn off automatic sync, then let it finish. The old selection/consent returns. Alternatively forget the pairing during processing and observe it reappear on completion.
+
+Evidence: Source-confirmed control flow plus a reduced SQLite fixture showing the stale full-row upsert. No Android UI race was executed.
+
+Repair: update only sync statistics/host on an existing, version-checked pairing. Treat a deleted pairing or changed credential/consent generation as cancellation; do not fall back to old authorization.
+
+T03 — P1: Existing manual spoken captions are still classified as machine output during upgrade
+Source: GalleryDatabase.kt:176; PcSyncClient.kt:1728; BackupRestoreManager.kt manual-caption export.
+
+New captions correctly use source='manual', and machine transcript replacement preserves them. Migration nevertheless assigns every existing segment source='machine'. Captions authored before v4 therefore remain deletable by the next PC transcript import and are omitted from the new manual-caption backup selection.
+
+Evidence: Executed the actual migration SQL and production deletion predicate against a reduced pre-v4 caption fixture; its authored row was deleted. The harness separately confirms that a new manual row survives.
+
+Repair: conservatively preserve ambiguous legacy utterances or recover provenance from available historical metadata. A fix protecting only captions created after upgrading does not protect existing authored text.
+
+T04 — P1: Restoring manual captions before the originals silently drops their text
+Source: BackupRestoreManager.kt:535, missing-original branch at 559; preview at 380.
+
+For notes and corrections, restore persists hash-addressed rows even when media is absent. For a manual caption, the missing-media branch only adds its hash to an in-memory waitingHashes set. There is no pending-caption insertion. Restore reports a waiting count but discards the caption itself when the function returns; importing the original later cannot recover it. Preview also does not show caption linked/waiting counts.
+
+Reproduce: export a video with a manual caption; restore on an empty installation; import that video afterward. The caption remains absent unless the user repeats restore after import.
+
+Evidence: Source-confirmed parser, write branches, outcome, schema, and later ingestion paths. Android restore was not executed.
+
+Repair: persist pending manual captions keyed by file hash and stable caption identity, link on ingestion, and expose their preview/outcome counts.
+
+T12 — P1: Revoking an album after a job is queued does not stop PC processing
+Source: app.py:1869, worker snapshot at 1370; GalleryRepository.kt:297–298; GalleryDao.kt:768–772; PcSyncClient.kt:1441–1511,1612–1613.
+
+Fresh authorization before upload/trigger improves the receiving path. Once queued, however, trigger-upgrade returns immediately before examining revoked_file_hashes. Album exclusion only cancels local receiving rows; no server cancellation/revocation is sent for queued/processing jobs. An ongoing file transfer also has no authorization check between chunks. Pre-commit eligibility protects local search, but does not stop delivery or inference on the PC. Results already ready on the PC are not revoked by this path either.
+
+Evidence: Executed upload → queue → second trigger containing the file's revocation: HTTP 200, still queued, uploaded file still present. Android exclusion/stream behavior is source-confirmed. No claim of retroactively erasing data someone already observed is made.
+
+Repair: define a durable cancellation/revocation operation for all job states, check authorization between chunks/stages, and enforce current PC album selection before commit as well as global album eligibility.
+
+Recovery and state correctness
+T05 — P2: A newer restored undo tombstone leaves an already-applied assignment on the face
+Source: BackupRestoreManager.kt:496, reconciliation scheduling at 517; GalleryRepository.kt:893–895.
+
+Restore correctly preserves incoming reverted status, but schedules reconciliation only for active corrections. If a device already applied Bob's assignment, restoring the newer reverted row updates only the correction table. The face remains assigned to Bob and manually locked; merely calling the current reconciler would skip that row too. The undo state does not converge between devices.
+
+Reproduce: restore/apply an assignment backup on B; undo it on A; export A again; restore that newer backup on B. B retains the assignment.
+
+Evidence: Source plus a reduced state fixture. Repair: persist sufficient authored state to apply an undo to existing faces, including a replacement/effective assignment or a deliberate return to automatic recognition, and rebuild associated search/crop state.
+
+T06 — P2: Edit sequences lose chronological order across clock rollback, process restart, or restore
+Source: GalleryRepository.kt:1008; GalleryDao.kt:618; BackupRestoreManager.kt:479–486.
+
+The shared AtomicLong fixes same-process same-second ordering. It initializes from the current wall clock and never observes the maximum persisted/restored sequence. After importing a backup from a phone whose clock was ahead, or restarting after clock correction, newly authored edits can have lower sequences than old corrections. Reconciliation orders by sequence before timestamp and may supersede the user's latest edit.
+
+Evidence: Reduced deterministic ordering fixture plus production generator/query/restore comparison. Repair: allocate persisted logical revisions transactionally and advance the local clock above imported revisions. Include origin identity/conflict handling for independent writers.
+
+T07 — P2: Re-pairing to another family profile still selects the previous profile's batch
+Source: Entities.kt:319; GalleryDao.kt:756–766; PcSyncClient.kt:809,877–892; app.py:1611–1620,1702–1705.
+
+Batch identity now includes pc_id, fixing distinct-PC collisions, but not member/profile identity or a credential generation. All family profiles on one companion share that PC ID. Forgetting/re-pairing does not retire their old local batches. A new member token consequently tries to ACK or resume the old member's batch and receives 403 repeatedly.
+
+Evidence: Actual endpoint cross-member rejection, plus Android identity/storage/caller trace. Server isolation works; recovery on the phone is incomplete. Repair: persist stable member identity and pairing generation, scope open work by both, and explicitly retire incompatible jobs when re-pairing.
+
+T08 — P2: A video over 2 GiB is skipped before the selected 720p proxy can be created
+Source: PcSyncClient.kt:313, planning at 838, skip message at 859, conversion at 1071.
+
+Initial partitioning compares original copy.sizeBytes to the 2 GiB per-file limit without considering proxy mode. Oversized videos never reach conversion even if their proxy would fit. The advice to switch to 720p therefore cannot resolve this skip for known-size originals.
+
+Evidence: Source and reduced 3 GiB partition predicate; no Media3 execution. Repair: plan proxy candidates using the actual proxy payload or defer original-size rejection until the selected payload exists.
+
+T09 — P2: Resumption does not bind offsets or input quality to the exact payload
+Source: PcSyncClient.kt:1034, digest/offset at 1100–1140, offset parser at 1412, proxy cleanup at 1155; app.py:1808–1849.
+
+Android retains only server offset/completion, ignoring payload digest/length when deciding reuse. Partial proxies are deleted and regenerated; a changed encoding resumes over the old prefix and can fail checksum. A completed entry is skipped before its input kind is restored. The later trigger defaults that entry to the current video mode: a completed 720p proxy can be called original, including after an explicit Send original retry. That can mark speech as original-quality and suppress the intended upgrade.
+
+Evidence: Real endpoint upload/resume/trigger accepts synthetic proxy bytes subsequently labeled original; phone skip/default paths are source-confirmed. Repair: persist exact payload identity, quality, and reusable proxy bytes; reset incompatible server payloads explicitly and send original only after a verified original transfer.
+
+T10 — P2: Resumed batches use a newly computed partition instead of their original manifest
+Source: PcSyncClient.kt:838, old-ID reuse at 875–883, trigger metadata at 1185; app.py:1909–1916,1370–1381.
+
+The client rebuilds pending partitions and attaches the latest open batch ID to the first current partition. It does not persist that batch's original membership. If pending work changes while paused, server-retained files can be absent from the current partition metadata. The worker still processes every retained file and defaults missing metadata to media_type='image', input_kind='original'. A retained video may therefore be decoded as an image. Accumulated old membership can also defeat bounded planning after enough changes/retries.
+
+Evidence: Real trigger accepts a completed retained file omitted from media_items, leaving it in files without metadata. A one-file-cap fixture also confirms retained membership can reject an added file. Current normal batches are conservatively capped at 250 files/2 GiB, so this is not a claim that an unchanged 251-photo library hits the server's 2,000-file limit.
+
+Repair: persist and resume a stable authorized manifest, reconcile/remove retained files before adding replacements, and reject incomplete metadata for processing rather than defaulting a video to an image.
+
+T11 — P2: An expired server receipt permanently blocks the phone's committed-ACK recovery
+Source: PcSyncClient.kt:809; app.py:1295–1309,1950–1954.
+
+The initial ACK retry now correctly preserves the committed receipt. But when the companion's TTL reaper removes that batch, ACK returns 404. The client treats every non-success as temporary and returns before building fresh work. Every future sync selects the same committed receipt and repeats the same 404. A successfully stored local upgrade can block later sync indefinitely after a sufficiently long cleanup interruption.
+
+Evidence: Executed actual expiry, then batch-state/ACK: both 404; Android retry loop is source-confirmed. Repair: retain durable acknowledgment tombstones or define authenticated expired/unknown-batch recovery that archives the local receipt safely and permits new work.
+
+T13 — P2: Undo merge does not undo the new crop and rejection ownership migrations
+Source: GalleryRepository.kt:545, undo at 795–858; GalleryDao.kt:503–517.
+
+Merge now moves source reference crops to the target and rewrites/deletes source rejection pairs. The undo snapshot and implementation restore people, faces, corrections, aliases, and cover, but not crop ownership or rejection pairs. After undo, source crops still belong to the target. The avatar crop query checks the crop owner and source-face eligibility without requiring that face's current person match the crop owner, so the wrong person's crop can display. Lookalike rejections also stay attached to the merged target.
+
+Evidence: Source-confirmed forward/undo asymmetry and avatar SQL. Repair: snapshot/restore all migrated ownership/rejection state and enforce consistent source-face ownership in crop selection.
+
+T14 — P2: A successful empty re-analysis leaves old machine transcripts and OCR searchable
+Source: PcSyncClient.kt:1728, OCR parsing at 1618, update at 1792.
+
+Machine utterances are replaced only when the incoming array is nonempty. A successful silent result changes transcript status to silent while retaining old machine words and their vectors. Similarly a completed OCR stage with no text becomes null during parsing and falls back to existing OCR text. This matters when a repaired/newer engine or original-quality retry corrects earlier false output; search continues returning the obsolete words despite successful completion.
+
+Evidence: Source-confirmed stage outputs, replacement guards, retained fields, and FTS rebuild. Repair: distinguish stage missing/failed from completed-empty, replace that producer's old output on successful completion, and preserve manual rows separately.
+
+Future upgrade, indexing, and search failures
+T15 — P2: The advertised model revision is not tied to immutable weights
+Source: app.py:901, warm-up at 620, external loader at 988/1038; EmbeddingGemmaEngine.kt:610–618.
+
+Both sides advertise a fixed embeddinggemma-2-multimodal-v1 label. PC model constructors never pass an immutable hub revision, Android resolves its artifact from main, and its release checksum pin is empty. Two installations made before/after a model repository update can have different artifacts under the same accepted compatibility label. The new checks reject different labels but cannot detect this case.
+
+Evidence: Executed loader with a constructor double captures missing revision; Android URLs/pins source-confirmed. No current cross-artifact quality divergence is claimed. Repair: pin actual PC/Android release artifacts and preprocessing/task contract; derive a compatibility version from that tested pair and invalidate incompatible vectors on change.
+
+T16 — P2: Android's verified sidecar does not detect later same-size model corruption
+Source: EmbeddingGemmaEngine.kt:94, sidecar writing at 117, failed native initialization at 455–464.
+
+The staged native initialization is a real improvement. Subsequent readiness, however, only validates the sidecar's model label, size, and the syntax of its stored SHA-256. It never compares that SHA-256 to current file bytes; recorded modification time is unused too. A same-length damaged/replaced file remains Ready offline, and failed native initialization does not invalidate its sidecar. Search then repeatedly fails initialization while the UI still reports readiness.
+
+Evidence: Source-confirmed; no native corruption experiment executed. Repair: verify content when loading/after relevant file changes and invalidate readiness on native-load failure. Avoid hashing a large file on every hot-path query.
+
+T17 — P2: Three transient decode failures permanently suppress local analysis without a recovery path
+Source: OnDeviceAnalyzer.kt:750; GalleryDao.kt:82–95; status-reset callers in GalleryRepository.kt:266.
+
+The new retries repair the previous first-failure completion. After three provider/codec failures, visual status becomes failed_permanent. The selector excludes the entire item even if face work is absent. Later restoration of access, a codec update, or Analyze Now does not clear that status; the reviewed normal re-import/refresh path does not reset it either. The only broad status deletion found is explicit derived-data purge.
+
+Evidence: Executed actual selection SQL with an accessible failed-permanent item and missing face status; it remains excluded. Repair: provide explicit retry/reset and reset failure state when access/content/decoder conditions change, while retaining backoff for unchanged poison files.
+
+T18 — P2: Raw URI-prefix deletion reconciliation conflates sibling SAF roots
+Source: GalleryViewModel.kt:410.
+
+Reconciliation identifies copies belonging to a tree using mobileUri.startsWith(treeUri.toString()). A tree ending primary%3ADCIM is also a prefix of a different tree ending primary%3ADCIM2. A complete scan of DCIM can mark DCIM2 copies inaccessible because they are absent from DCIM's live URI set. The new completeness guard does not distinguish tree ownership.
+
+Evidence: Executed exact string predicate with valid-shaped sibling tree/document URIs; Android provider traversal not run. Repair: persist exact grant/root identity or compare parsed authority/tree document IDs with proper boundaries.
+
+T19 — P2: Vector candidates are truncated before hidden screenshots are filtered
+Source: HybridRanker.kt:173, screenshot filtering at 200–205, evidence admission at 247–259.
+
+The streaming pass now sees later vector pages, but keeps only the global best 80 media before screenshot filtering. With 80 higher-scoring hidden screenshots and one relevant ordinary photo at rank 81, all vector candidates are later discarded. If the photo has no matching text/other signal, it never enters results. Adding screenshots to a larger library can therefore make an otherwise valid semantic result disappear.
+
+Evidence: Reduced deterministic fixture reproducing the exact top-80/filter ordering; no Kotlin ranker execution. Repair: apply eligibility filters before candidate selection or refill candidates after filtering. Validate recall under filtered large libraries, not just a single vector on page two.
+
+T20 — P2: Restart recovery trusts verified ledger flags without checking retained payload files
+Source: app.py:1263, file writes at 1823, trigger checks at 1888.
+
+The upload writes/closes bytes and then persists a ledger claiming complete/verified, without synchronizing payload data to durable storage. Restart loads those flags without validating existence, actual size, or digest. Power loss/storage damage can leave a shorter/missing file with a complete ledger entry. Trigger checks only the flags, so it queues that payload; handshake also advertises it as reusable/complete. This can cause processing failure or incomplete analysis after an apparently successful upload.
+
+Evidence: Executed real upload, deliberately truncated the retained file, saved/reloaded the real ledger, and called trigger: HTTP 200. This injects the durability divergence; it is not a physical power-loss test. Repair: synchronize file data before committing durable offsets and validate/reconcile filesystem state during restart/resume before trusting completion.
+
+T21 — P2: A clean debug APK build still requires an absent checkout-specific keystore
+Source: app/build.gradle.kts:35, debug assignment at 52–55.
+
+Debug signing still requires root debug.keystore; no key or generation step is tracked. A developer outside the environment that injects this file cannot sign that configured debug APK. The missing SDK blocked the attempted checks earlier, so this is a source/configuration finding, not the observed Gradle error. Windows also still lacks a tracked gradlew.bat; direct Java wrapper invocation works up to SDK configuration.
+
+Repair: provide an AI Studio-compatible documented generation/fallback for development keys while keeping release secrets external.
+
+T22 — P2: Re-enabling visual or face analysis does not requeue previously skipped items
+Source: GalleryDao.kt:86; OnDeviceAnalyzer.kt:897,1044–1055; GalleryViewModel.kt:906–912; PreferencesRepository.kt:130–135.
+
+Disabled stages are stored as skipped, and the selector treats skipped the same as done. The setting handlers only change preferences. An item imported with faces disabled and visual work completed remains ineligible after the user enables faces; Analyze Now still uses that selector. Switching capabilities later does not deliver the promised analysis for existing media.
+
+Evidence: Executed actual DAO selection SQL with skipped visual/face statuses and an otherwise eligible item; no rows selected. Setter/reset behavior source-confirmed. Repair: include current stage settings/version in eligibility or reset skipped states and schedule appropriate work when features are enabled.
+
+T23 — P2: Query/document task formatting does not match the selected model's published contract
+Source: EmbeddingGemmaEngine.kt:684; app.py:1226,1039.
+
+Android formats queries as task: search query | text: .... The selected model's published SearchQuery prompt is task: search result | query: .... PC transcript encoding calls raw encode(full_text, ...) without Document formatting; the published SentenceTransformers configuration has default_prompt_name=null, so that call does not automatically add title: none | text: .... Matching model labels/dimensions alone does not verify the retrieval task contract.
+
+Evidence: Executed upstream prompt-configuration comparison and source trace. Real retrieval quality and the Android converted artifact's own task behavior were not measured. Repair: define/test an explicit common task contract for the actual artifacts, apply required document/query prompts, and compare real cross-device retrieval against a correctly formatted reference.
+
+Disposition of every second-audit finding
+Previous finding	Status at this commit	Evidence / remaining limitation
+R01 Wrong PC embedding model	Partial	Correct loader identity and legacy PC-vector invalidation confirmed; incompatible pins T01, unpinned artifacts T15, task formatting T23.
+R02 Partial stage suppresses retry	Repaired in source	pc_partial, per-stage selection, and independent local face eligibility added. Actual empty-OCR/missing-embedding output checked.
+R03 Manual captions deleted	Partial	Actual DAO SQL preserves new manual captions; upgraded captions T03 and missing-original restore T04 remain.
+R04 Legacy SAF exclusions ignored	Repaired in source	Ingestion checks old/new bucket identity and copies matching exclusions conservatively. Ambiguous old name collisions can over-exclude; provider migration not device-tested.
+R05 Undo resurrected by restore	Partial	Local undo tombstones and incoming retired statuses preserved; restoring undo onto existing faces still T05.
+R06 Frozen app uses wrong interpreter	Repaired in source	External AI worker added. No clean frozen-build integration pass; installation compatibility T01 remains independent.
+R07 Partial traversal treated as deletion	Repaired in source	Error/depth tracking plus isComplete gate prevents reconciliation after incomplete scans. Separate root-identity defect T18.
+R08 Refresh reactivates removed copy	Repaired in source	Refresh filter and ingestion preserve removal state/time.
+R09 Batches not scoped to PC/profile	Partial	Distinct PC IDs scoped; member generation T07 and stable manifest T10 missing.
+R10 Failed batch reused forever	Repaired in source	Failed terminal state is persisted and excluded from open selection, permitting a fresh next attempt.
+R11 Whole-library batch exceeds quotas	Partial	Normal partitioning now 250 files/2 GiB; proxy-size exclusion T08 remains.
+R12 Premature ACK shreds originals	Repaired; executed	Real uploading-state ACK returns 409; first-ready digest and repeated ACK checked.
+R13 Failed ACK loses committed receipt	Partial	Receipt retained on ordinary failure and acked state terminal; expiry T11 still blocks recovery.
+R14 Concurrent auto/manual sync	Repaired in source	Shared per-device/PC mutex serializes callers within this process.
+R15 Proxy failure uploads original	Partial	Explicit conversion failure/cancellation handling added; resumed payload/quality T09 incomplete.
+R16 Failed warm-up becomes Ready	Repaired; executed	Verified marker required; mocked warm-up failure remains error on actual refresh.
+R17 Empty OCR considered no analysis	Repaired for original symptom	Server records stage completion; Android considers blank completed OCR partial output. Missing embeddings remain retryable. Completed-empty replacement still T14.
+R18 Same-second random edit order	Partial	Atomic sequence fixes same-process tie; restart/restored clock ordering T06 remains.
+R19 Reconcile changes authored time	Repaired in source	lastReconciledAt separated; failure/supersession paths preserve authored sequence/time.
+R20 Duplicate video frame rows	Repaired in source	Timestamp lookup/reuse inside serialized commits and stale unlocked-crop cleanup added. No scheduling/device stress pass.
+R21 Locked box suppresses later frames	Repaired in source	Locked comparisons include a one-second timestamp window. Temporal accuracy not measured.
+R22 Text vector blocks visual backfill	Repaired in source	Selection now asks for missing compatible image/video-frame modality, independently of text vectors.
+R23 Decode error treated completed	Partial	First two failures retry; third has no normal recovery, T17.
+R24 Model readiness checks only size	Partial	Staged native initialization and download digest added; later file integrity T16 still incomplete.
+R25 Auto-sync uses stale DHCP host	Repaired in source	Worker now runs bounded mDNS discovery and uses identity/fingerprint matching, with name fallback still protected by certificate pinning.
+R26 Missing debug key	Unchanged	T21.
+R27 Preview/apply validation differs	Repaired in source	Both use shared typed parsing for people, rejections, corrections, and captions. Portability of caption storage is separate, T04.
+R28 Person alias limited to 3 words	Partial / narrower limit	Dynamic matching now supports up to eight words, but the explicit coerceIn(1,8) still excludes longer alias-only names. Not separately counted among T01–T23.
+Validation to run on Android and packaged releases
+Run full v2→v3→v4 and v3→v4 Room migrations against exported historical schemas, then open the resulting database with the generated Room implementation. Include existing manual utterances and committed receipts.
+Exercise real models with compatible pinned runtimes: one image, Hindi/English OCR, spoken/silent video, and reference query/document retrieval on both devices. Include the task-prompt comparison in T23.
+Test a paired-PC settings change and Forget during upload, queue wait, processing, and ACK; verify network delivery, retained PC files, and final pairing settings.
+Test >2 GiB originals in proxy mode, interrupted regenerated proxies, switching to original mid-resume, changed pending partitions, profile re-pairing, and expired receipts.
+Test restore-before-original captions, two-device undo propagation, clock skew/restart, merge/undo crop ownership, and analysis toggles after import.
+Use provider fixtures for sibling/overlapping roots, revoked grants, null child cursors, transient decoder failures, and re-enabling access. Root grant revocation policy and descriptor-quality compatibility still need device/accuracy evaluation.
+Build and run a clean frozen companion with installed AI packs. The external worker has a five-minute per-file subprocess timeout and reloads models for each file; long-clip behavior and resource/performance limits need measurement.
+Recommended first repairs: T01, T02/T12, T03/T04, then T05–T11 and T13. Follow with immutable model/task contracts, stage requeue rules, and the search/storage recovery cases. The reported triggers are concrete test targets; no audit can guarantee that all future bugs have been discovered.
