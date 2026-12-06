@@ -701,7 +701,7 @@ class GalleryRepository(
                 refreshPersonCentroidInTransaction(
                     personId = oldPersonId,
                     now = now,
-                    clearWhenNoEmbeddings = !face.embeddingJson.isNullOrBlank()
+                    clearWhenNoEmbeddings = !face.faceDescriptorJson.isNullOrBlank()
                 )
             }
             newPersonId?.let { targetPid ->
@@ -888,7 +888,7 @@ class GalleryRepository(
                             refreshPersonCentroidInTransaction(
                                 personId = it,
                                 now = now,
-                                clearWhenNoEmbeddings = !face.embeddingJson.isNullOrBlank()
+                                clearWhenNoEmbeddings = !face.faceDescriptorJson.isNullOrBlank()
                             )
                         }
                         oldPid?.let {
