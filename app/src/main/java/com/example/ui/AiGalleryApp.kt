@@ -237,23 +237,6 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
             }
         }
 
-        val exportCompanionLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.CreateDocument("text/x-python")
-        ) { uri ->
-            if (uri != null) {
-                scope.launch {
-                    runCatching {
-                        val text = viewModel.buildCompanionExportText()
-                        context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray(Charsets.UTF_8)) }
-                    }.onSuccess {
-                        viewModel.showMessage("Saved PC Companion script")
-                    }.onFailure {
-                        viewModel.showMessage("Export failed: ${it.localizedMessage ?: "error"}")
-                    }
-                }
-            }
-        }
-
         fun shareUris(uris: List<String>) {
             if (uris.isEmpty()) return
             runCatching {
@@ -341,9 +324,6 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                     onChooseAlbums = {
                         backStack = listOf(AppDestination.RootTabs)
                         activeTab = PrimaryTab.ALBUMS
-                    },
-                    onExportCompanionScript = {
-                        exportCompanionLauncher.launch("ai_gallery_pc_companion.py")
                     }
                 )
             }

@@ -1,6 +1,6 @@
 # Android ↔ PC API handoff
 
-This directory is the developer handoff for protocol **3**, result schema **2**. The PC performs inference. Android owns original media, people UUIDs, names, manual face assignments, import receipts, gallery counts and offline search.
+This directory is the shared developer handoff for protocol **3**, result schema **2**, and **768D full L2-normalized EmbeddingGemma 2** vectors. The PC performs inference. Android owns original media, people UUIDs, names, manual face assignments, import receipts, gallery counts and offline search.
 
 Read these documents in order:
 
@@ -13,7 +13,7 @@ Read these documents in order:
 | [generated/phone.openapi.json](generated/phone.openapi.json) | Generated phone route/query/header inventory |
 | [generated/pc.openapi.json](generated/pc.openapi.json) | Generated localhost developer API inventory |
 
-JSON bodies parsed manually by the server are specified in the written contract. OpenAPI alone is insufficient. A reference transport client is provided in [examples/phone_sync_client.py](../../examples/phone_sync_client.py); it demonstrates upload/import durability and is not an Android database implementation.
+JSON bodies parsed manually by the server are specified in the written contract. OpenAPI alone is insufficient. A reference transport client is provided in `pc-companion/examples/phone_sync_client.py`; it demonstrates upload/import durability alongside the production Android implementation in `app/`.
 
 ## Startup sequence
 
@@ -36,5 +36,3 @@ JSON bodies parsed manually by the server are specified in the written contract.
 | Split | Phone / per-observation decisions | Clear obsolete aliases and reassign moved faces; never guess the moved set |
 | Semantic vector | Matching model/profile / 768D | Different from the private face-recognition signature |
 | Delivery | Batch + exact delta digest | Acknowledge only after durable import; cleanup frees reservations |
-
-The phone must implement its outbox, reference selection, Room import, merge/split UI and original/segment mapping. These backend documents and simulated-client tests do not establish physical Android interoperability or recognition accuracy.

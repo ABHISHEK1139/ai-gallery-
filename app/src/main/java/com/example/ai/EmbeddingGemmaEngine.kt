@@ -23,11 +23,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -45,17 +47,18 @@ data class EmbeddingModelStatus(
     val downloadProgress: Float = 0f,
     val activeBackend: String = "Not loaded",
     val deviceRamGb: Int = 8,
-    val statusMessage: String = "Optional · Improves offline meaning search (~485 MB)"
+    val statusMessage: String = "Optional · Compact text-only query model (~165 MB)",
+    val lastError: String? = null
 )
 
 /**
- * On-device **EmbeddingGemma 2 740M Omnimodal** engine powered by Google AI Edge LiteRT-LM
+ * On-device **EmbeddingGemma 2 Text 270M** query-only encoder powered by Google AI Edge LiteRT-LM
  * (`com.google.ai.edge.litertlm.EmbeddingEngine`).
  *
- * Maps text (100+ languages including English, Hinglish, and Devanagari), images, video frames,
- * and raw audio into a single unified 768-dim vector space (stored compactly as MRL-256d or 768d
- * L2-normalized float32 blobs) that is 100% vector-compatible with the Home PC companion running
- * `google/embeddinggemma-2` (`embeddinggemma-2-multimodal-v1`).
+ * Strips the vision (170M) and audio (300M) towers that only the Home PC needs, shrinking the
+ * optional phone pack from ~485 MB to **~165 MB** while projecting search queries (100+ languages
+ * including English, Hinglish, and Devanagari) into the **exact same unified 768D vector space**
+ * produced by the Home PC Companion running `google/embeddinggemma-2`.
  */
 class EmbeddingGemmaEngine(private val context: Context) {
 
@@ -149,16 +152,17 @@ class EmbeddingGemmaEngine(private val context: Context) {
             statusMessage = if (installed) {
                 "Installed ($sizeMb MB) · Ready offline"
             } else {
-                "Optional · Improves offline meaning search (~485 MB)"
-            }
+                "Optional · Compact text-only query model (~165 MB)"
+            },
+            lastError = if (installed) null else current.lastError
         )
     }
 
     /**
-     * Downloads `embeddinggemma-2-740m.litertlm` once strictly from Google's official AI Edge
-     * repository into app-private storage (`filesDir/models/`) using a unique `.part` file,
-     * exact-host HTTPS redirect checks, streaming SHA-256 digest verification, staged runtime
-     * initialization check, and atomic swap (SEC-C1 / R24 / AI-NEW-H1 / AI-NEW-L3).
+     * Downloads `embeddinggemma-2-text-270m.litertlm` (~165 MB, text-only tower in the exact same
+     * 768D vector space as the PC's multimodal EmbeddingGemma 2) once strictly from Google's official
+     * AI Edge repository into app-private storage (`filesDir/models/`) with exact-host HTTPS redirect
+     * checks, LFS SHA-256 digest verification, staged runtime initialization check, and atomic swap.
      */
     suspend fun downloadModelOnce(
         downloadUrl: String = DEFAULT_OFFICIAL_GOOGLE_URL,
@@ -174,7 +178,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 _status.value = _status.value.copy(
                     isDownloading = false,
                     downloadProgress = 0f,
-                    statusMessage = msg
+                    statusMessage = msg,
+                    lastError = msg
                 )
                 return@withContext Result.failure(SecurityException(msg))
             }
@@ -183,39 +188,42 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 _status.value = _status.value.copy(
                     isDownloading = false,
                     downloadProgress = 0f,
-                    statusMessage = msg
+                    statusMessage = msg,
+                    lastError = msg
                 )
                 return@withContext Result.failure(IllegalStateException(msg))
             }
             _status.value = _status.value.copy(
                 isDownloading = true,
                 downloadProgress = 0f,
-                statusMessage = "Connecting to official Google AI Edge source..."
+                statusMessage = "Connecting to official Google AI Edge source...",
+                lastError = null
             )
 
+            val resolvedSpec = resolveOfficialDownloadSpec(downloadUrl, expectedSha256)
             var computedSha256 = ""
-            var serverLinkedSha256: String? = null
+            var serverLinkedSha256: String? = resolvedSpec.expectedSha256
 
             withTimeout(DOWNLOAD_OVERALL_TIMEOUT_MS) {
-                executeValidatedDownload(downloadUrl) { response ->
+                executeValidatedDownload(resolvedSpec.downloadUrl) { response, hopLinkedSha256, hopLinkedSize ->
                     val body = response.body ?: throw IllegalStateException("Empty download stream.")
-                    val declaredLength = body.contentLength()
-                    if (declaredLength > MAX_MODEL_BYTES) {
-                        throw SecurityException("Model download exceeds safety size limit.")
+                    val responseLength = body.contentLength()
+                    val declaredLength = when {
+                        responseLength > 0L -> responseLength
+                        hopLinkedSize != null && hopLinkedSize > 0L -> hopLinkedSize
+                        resolvedSpec.expectedSizeBytes != null && resolvedSpec.expectedSizeBytes > 0L -> resolvedSpec.expectedSizeBytes
+                        else -> -1L
                     }
-                    // Hugging Face LFS responses expose the canonical SHA-256 in X-Linked-Etag / ETag
-                    val rawEtag = (response.header("X-Linked-Etag") ?: response.header("ETag"))
-                        ?.trim()
-                        ?.removeSurrounding("\"")
-                        ?.removePrefix("W/")
-                        ?.removeSurrounding("\"")
-                        ?.lowercase()
-                    if (rawEtag != null && isValidSha256Hex(rawEtag)) {
-                        serverLinkedSha256 = rawEtag
+                    if (declaredLength > MAX_MODEL_BYTES) {
+                        throw SecurityException("Model download exceeds safety size limit (${declaredLength / (1024L * 1024L)} MB).")
+                    }
+                    if (serverLinkedSha256 == null && hopLinkedSha256 != null) {
+                        serverLinkedSha256 = hopLinkedSha256
                     }
 
                     val progressDenominator = declaredLength.coerceAtLeast(1L)
                     var downloaded = 0L
+                    var lastProgressEmitMs = 0L
                     val buffer = ByteArray(64 * 1024)
                     val digest = MessageDigest.getInstance("SHA-256")
                     val headerSample = ByteArrayOutputStream(64)
@@ -234,28 +242,32 @@ class EmbeddingGemmaEngine(private val context: Context) {
                                 }
                                 digest.update(buffer, 0, read)
                                 output.write(buffer, 0, read)
-                                val fraction = if (declaredLength > 0L) {
-                                    (downloaded.toFloat() / progressDenominator.toFloat()).coerceIn(0f, 1f)
-                                } else 0f
-                                val mbDone = downloaded / (1024L * 1024L)
-                                val mbTotal = if (declaredLength > 0L) declaredLength / (1024L * 1024L) else 0L
-                                _status.value = _status.value.copy(
-                                    isDownloading = true,
-                                    downloadProgress = fraction,
-                                    statusMessage = if (mbTotal > 0L) {
-                                        "Downloading official Google pack: $mbDone / $mbTotal MB"
-                                    } else {
-                                        "Downloading official Google pack: $mbDone MB"
-                                    }
-                                )
+                                val nowMs = System.currentTimeMillis()
+                                if (nowMs - lastProgressEmitMs >= 200L || (declaredLength > 0L && downloaded >= declaredLength)) {
+                                    lastProgressEmitMs = nowMs
+                                    val fraction = if (declaredLength > 0L) {
+                                        (downloaded.toFloat() / progressDenominator.toFloat()).coerceIn(0f, 1f)
+                                    } else 0f
+                                    val mbDone = downloaded / (1024L * 1024L)
+                                    val mbTotal = if (declaredLength > 0L) declaredLength / (1024L * 1024L) else 0L
+                                    _status.value = _status.value.copy(
+                                        isDownloading = true,
+                                        downloadProgress = fraction,
+                                        statusMessage = if (mbTotal > 0L) {
+                                            "Downloading official Google pack: $mbDone / $mbTotal MB"
+                                        } else {
+                                            "Downloading official Google pack: $mbDone MB"
+                                        }
+                                    )
+                                }
                                 read = input.read(buffer)
                             }
                             output.fd.sync()
                         }
                     }
 
-                    if (declaredLength > 0L && downloaded != declaredLength) {
-                        throw IllegalStateException("Incomplete download ($downloaded / $declaredLength bytes). Please retry.")
+                    if (responseLength > 0L && downloaded != responseLength) {
+                        throw IllegalStateException("Incomplete download ($downloaded / $responseLength bytes). Please retry.")
                     }
                     if (downloaded < MIN_VALID_MODEL_BYTES) {
                         throw IllegalStateException("Downloaded file is too small to be a valid model pack ($downloaded bytes).")
@@ -271,7 +283,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
 
                     computedSha256 = digest.digest().joinToString("") { "%02x".format(it) }
                     val effectiveExpectedSha = expectedSha256?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
-                        ?: if (downloadUrl.trim() == DEFAULT_OFFICIAL_GOOGLE_URL && PINNED_MODEL_SHA256.isNotBlank()) {
+                        ?: if (resolvedSpec.downloadUrl.trim() == DEFAULT_OFFICIAL_GOOGLE_URL && PINNED_MODEL_SHA256.isNotBlank()) {
                             PINNED_MODEL_SHA256.lowercase()
                         } else {
                             null
@@ -281,7 +293,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     }
                     val linkedPin = serverLinkedSha256
                     if (linkedPin != null && computedSha256 != linkedPin) {
-                        throw SecurityException("Model pack integrity check failed against official digest header.")
+                        throw SecurityException("Model pack integrity check failed against official SHA-256 digest.")
                     }
                 }
             }
@@ -330,35 +342,104 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 downloadProgress = 1f,
                 isInstalled = true,
                 installedSizeMb = sizeMb,
-                statusMessage = "Installed ($sizeMb MB) · Ready offline"
+                statusMessage = "Installed ($sizeMb MB) · Ready offline",
+                lastError = null
             )
             Result.success(modelFile)
         } catch (te: TimeoutCancellationException) {
             partFile.delete()
+            val msg = "Download timed out — retry on Wi-Fi"
             _status.value = _status.value.copy(
                 isDownloading = false,
                 downloadProgress = 0f,
-                statusMessage = "Download timed out — retry on Wi-Fi"
+                statusMessage = msg,
+                lastError = msg
             )
             Result.failure(te)
         } catch (ce: CancellationException) {
             partFile.delete()
+            val msg = "Download paused — retry on Wi-Fi"
             _status.value = _status.value.copy(
                 isDownloading = false,
                 downloadProgress = 0f,
-                statusMessage = "Download paused — retry on Wi-Fi"
+                statusMessage = msg,
+                lastError = msg
             )
             throw ce
         } catch (e: Exception) {
+            Log.e(TAG, "Embedding model download failed", e)
             partFile.delete()
+            val msg = e.localizedMessage?.takeIf { it.isNotBlank() } ?: "Download interrupted — retry on Wi-Fi"
             _status.value = _status.value.copy(
                 isDownloading = false,
                 downloadProgress = 0f,
-                statusMessage = e.localizedMessage ?: "Download interrupted — retry on Wi-Fi"
+                statusMessage = msg,
+                lastError = msg
             )
             Result.failure(e)
         } finally {
             downloadMutex.unlock()
+        }
+    }
+
+    private data class ResolvedDownloadSpec(
+        val downloadUrl: String,
+        val expectedSha256: String?,
+        val expectedSizeBytes: Long?
+    )
+
+    /**
+     * Resolves the exact official `.litertlm` artifact path and canonical Git-LFS SHA-256 from
+     * Hugging Face's Hub API for the default text-only EmbeddingGemma 2 repo, falling back cleanly
+     * to [requestedUrl] if the metadata endpoint is temporarily unreachable.
+     */
+    private fun resolveOfficialDownloadSpec(
+        requestedUrl: String,
+        callerExpectedSha256: String?
+    ): ResolvedDownloadSpec {
+        val cleanRequested = requestedUrl.trim()
+        val cleanCallerSha = callerExpectedSha256?.trim()?.lowercase()?.takeIf { isValidSha256Hex(it) }
+        if (cleanRequested != DEFAULT_OFFICIAL_GOOGLE_URL) {
+            return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
+        }
+        return try {
+            val apiClient = downloadHttpClient.newBuilder()
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(DEFAULT_OFFICIAL_TREE_API_URL)
+                .header("User-Agent", "AI-Gallery-Android/2.0")
+                .header("Accept", "application/json")
+                .build()
+            apiClient.newCall(req).execute().use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    throw IllegalStateException("Official model repository requires authorization (HTTP ${resp.code}).")
+                }
+                if (!resp.isSuccessful) {
+                    return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
+                }
+                val bodyStr = resp.body?.string().orEmpty()
+                val artifact = selectBestLiteRtLmArtifact(bodyStr)
+                    ?: return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
+                val encodedPath = artifact.path.split("/")
+                    .joinToString("/") { segment ->
+                        URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+                    }
+                val resolvedUrl = "$DEFAULT_OFFICIAL_REPO_RESOLVE_PREFIX$encodedPath"
+                if (!isOfficialGoogleModelUrl(resolvedUrl)) {
+                    return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
+                }
+                ResolvedDownloadSpec(
+                    downloadUrl = resolvedUrl,
+                    expectedSha256 = cleanCallerSha ?: artifact.lfsSha256,
+                    expectedSizeBytes = artifact.sizeBytes.takeIf { it > 0L }
+                )
+            }
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "HF tree discovery skipped, using default model URL", e)
+            ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
         }
     }
 
@@ -372,15 +453,19 @@ class EmbeddingGemmaEngine(private val context: Context) {
             probe = EmbeddingEngine(
                 EmbeddingEngineConfig(
                     modelPath = stagedFile.absolutePath,
-                    backend = Backend.CPU(),
-                    visionBackend = Backend.CPU(),
-                    audioBackend = Backend.CPU()
+                    backend = Backend.CPU()
                 )
             )
             probe.initialize()
         } catch (e: Throwable) {
             Log.e(TAG, "Staged model validation failed for ${stagedFile.name}", e)
-            throw IllegalStateException("Downloaded model pack failed verification and was rejected.")
+            val detail = e.localizedMessage?.trim()?.take(120)?.takeIf { it.isNotBlank() }
+            val msg = if (detail != null) {
+                "Downloaded model failed runtime verification: $detail"
+            } else {
+                "Downloaded model pack failed verification and was rejected."
+            }
+            throw IllegalStateException(msg)
         } finally {
             try {
                 probe?.close()
@@ -390,8 +475,14 @@ class EmbeddingGemmaEngine(private val context: Context) {
         }
     }
 
-    private fun executeValidatedDownload(initialUrl: String, consume: (Response) -> Unit) {
+    private fun executeValidatedDownload(
+        initialUrl: String,
+        consume: (response: Response, linkedSha256: String?, linkedSizeBytes: Long?) -> Unit
+    ) {
         var currentUrl = initialUrl
+        var capturedLinkedSha256: String? = null
+        var capturedLinkedSize: Long? = null
+
         for (hop in 0..MAX_REDIRECT_HOPS) {
             val allowed = if (hop == 0) {
                 isOfficialGoogleModelUrl(currentUrl)
@@ -399,13 +490,26 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 isAllowedModelRedirectUrl(currentUrl)
             }
             if (!allowed) {
-                throw SecurityException("Blocked redirect to untrusted host.")
+                val blockedHost = runCatching { URI(currentUrl).host }.getOrNull().orEmpty().ifBlank { "unknown" }
+                throw SecurityException("Blocked redirect to untrusted host ($blockedHost).")
             }
+            val currentHost = runCatching { URI(currentUrl).host?.lowercase().orEmpty() }.getOrDefault("")
             val request = Request.Builder()
                 .url(currentUrl)
                 .header("User-Agent", "AI-Gallery-Android/2.0")
+                .header("Accept", "*/*")
                 .build()
             downloadHttpClient.newCall(request).execute().use { response ->
+                // Hugging Face exposes the canonical Git-LFS SHA-256 in X-Linked-Etag (on the 302 or 200 from huggingface.co).
+                // Never treat a CDN/XetHub ETag header as SHA-256 because XetHub uses 64-hex Merkle/CAS hashes.
+                if (currentHost == "huggingface.co" || currentHost == "hf.co") {
+                    extractLinkedSha256Header(response.header("X-Linked-Etag"))?.let { sha ->
+                        if (capturedLinkedSha256 == null) capturedLinkedSha256 = sha
+                    }
+                    response.header("X-Linked-Size")?.trim()?.toLongOrNull()?.takeIf { it > 0L }?.let { sz ->
+                        if (capturedLinkedSize == null) capturedLinkedSize = sz
+                    }
+                }
                 if (response.code in 300..399) {
                     val location = response.header("Location")?.trim()
                         ?: throw IllegalStateException("Redirect missing Location header.")
@@ -418,9 +522,14 @@ class EmbeddingGemmaEngine(private val context: Context) {
                         throw IllegalStateException("Too many redirects while downloading model pack.")
                     }
                 } else if (!response.isSuccessful) {
-                    throw IllegalStateException("Official download failed (HTTP ${response.code}). Check Wi-Fi and try again.")
+                    val hint = when (response.code) {
+                        401, 403 -> "Access denied (HTTP ${response.code}). Check network/proxy or repository access."
+                        404 -> "Model file not found at official source (HTTP 404)."
+                        else -> "Official download failed (HTTP ${response.code}). Check Wi-Fi and try again."
+                    }
+                    throw IllegalStateException(hint)
                 } else {
-                    consume(response)
+                    consume(response, capturedLinkedSha256, capturedLinkedSize)
                     return
                 }
             }
@@ -432,6 +541,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
             closeActiveEngineLocked()
             verifiedDigestCacheKey = null
             if (modelFile.exists()) modelFile.delete()
+            val legacyFile = File(modelDirectory, LEGACY_MULTIMODAL_MODEL_FILE)
+            if (legacyFile.exists()) legacyFile.delete()
             if (verifiedSidecarFile.exists()) verifiedSidecarFile.delete()
         }
         refreshStatus()
@@ -493,19 +604,15 @@ class EmbeddingGemmaEngine(private val context: Context) {
         if (!verifyInstalledModelDigestLocked()) return null
         activeEngine?.let { return it }
 
-        // Prefer GPU acceleration on 8GB+ devices, with automatic clean CPU fallback
+        // Text-only query encoder: no vision/audio subgraphs loaded on phone; prefer GPU with CPU fallback
         val candidates = listOf(
             "GPU" to EmbeddingEngineConfig(
                 modelPath = modelFile.absolutePath,
-                backend = Backend.GPU(),
-                visionBackend = Backend.GPU(),
-                audioBackend = Backend.GPU()
+                backend = Backend.GPU()
             ),
             "CPU" to EmbeddingEngineConfig(
                 modelPath = modelFile.absolutePath,
-                backend = Backend.CPU(),
-                visionBackend = Backend.CPU(),
-                audioBackend = Backend.CPU()
+                backend = Backend.CPU()
             )
         )
 
@@ -519,7 +626,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 _status.value = _status.value.copy(
                     isInstalled = true,
                     activeBackend = activeBackendName,
-                    statusMessage = "EmbeddingGemma 2 740M active on $label"
+                    statusMessage = "EmbeddingGemma 2 Text 270M active on $label"
                 )
                 return engine
             } catch (e: Throwable) {
@@ -673,7 +780,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
             statusMessage = if (installed) {
                 "Installed ($sizeMb MB) · Ready offline"
             } else {
-                "Optional · Official Google download (~485 MB)"
+                "Optional · Compact text-only model (~165 MB)"
             }
         )
     }
@@ -698,29 +805,105 @@ class EmbeddingGemmaEngine(private val context: Context) {
         private const val TAG = "EmbeddingGemmaEngine"
         const val MODEL_ID = "google/embeddinggemma-2"
         const val MODEL_REVISION = "embeddinggemma-2-multimodal-v1"
-        const val DEFAULT_MODEL_FILE = "embeddinggemma-2-740m.litertlm"
+        /** Pinned Hugging Face commit exported by the Home PC Companion (`google/embeddinggemma-2`). */
+        const val HUB_REVISION = "f9972ac22e696a105c482202646979e33e4b5a1e"
+        val COMPATIBLE_REVISIONS: List<String> = listOf(MODEL_REVISION, HUB_REVISION)
+        const val DEFAULT_MODEL_FILE = "embeddinggemma-2-text-270m.litertlm"
+        private const val LEGACY_MULTIMODAL_MODEL_FILE = "embeddinggemma-2-740m.litertlm"
         private const val VERIFIED_SIDECAR_FILE = ".model_verified.json"
-        /** Official Google AI Edge LiteRT-LM repository for EmbeddingGemma 2 740M. */
+        const val DEFAULT_OFFICIAL_REPO_RESOLVE_PREFIX =
+            "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/"
+        private const val DEFAULT_OFFICIAL_TREE_API_URL =
+            "https://huggingface.co/api/models/litert-community/embeddinggemma-2-text-270m-litert-lm/tree/main"
+        /** Official Google AI Edge LiteRT-LM repository for text-only EmbeddingGemma 2 270M (~165 MB). */
         const val DEFAULT_OFFICIAL_GOOGLE_URL =
-            "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm"
-        /** Release-pinned SHA-256 digest of official embeddinggemma-2-740m.litertlm (rev 6bd134d). */
-        const val PINNED_MODEL_SHA256 = "e7a8a2204b91e0f96e92960e84a09a89212e1633dcb7575a9bf3378b4df77f4c"
+            "${DEFAULT_OFFICIAL_REPO_RESOLVE_PREFIX}embeddinggemma-2-text-270m.litertlm"
+        /** Optional release-pinned SHA-256 override; verified against official Hugging Face LFS SHA-256. */
+        const val PINNED_MODEL_SHA256 = ""
         const val FULL_DIMS = 768
-        const val DEFAULT_MRL_DIMS = 256
+        const val LEGACY_MRL_DIMS = 256
+        /** Standard full 768D EmbeddingGemma 2 vector length aligned with the PC Companion. */
+        const val DEFAULT_MRL_DIMS = FULL_DIMS
 
-        fun isCompatibleModel(modelId: String?, modelRevision: String?): Boolean =
-            modelId == MODEL_ID && modelRevision == MODEL_REVISION
+        internal data class DiscoveredModelArtifact(
+            val path: String,
+            val sizeBytes: Long,
+            val lfsSha256: String?
+        )
+
+        fun isCompatibleModel(modelId: String?, modelRevision: String?): Boolean {
+            if (modelId != MODEL_ID) return false
+            val rev = modelRevision?.trim().orEmpty()
+            return rev == MODEL_REVISION || rev == HUB_REVISION
+        }
 
         internal fun isValidSha256Hex(value: String): Boolean =
             value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 
+        internal fun extractLinkedSha256Header(rawHeader: String?): String? {
+            val cleaned = rawHeader
+                ?.trim()
+                ?.removeSurrounding("\"")
+                ?.removePrefix("W/")
+                ?.removeSurrounding("\"")
+                ?.lowercase()
+                ?: return null
+            return cleaned.takeIf { isValidSha256Hex(it) }
+        }
+
+        /**
+         * Selects the best generic CPU/GPU `.litertlm` artifact from a Hugging Face `/tree/main` JSON array,
+         * avoiding vendor-locked NPU-only builds when a standard cross-device `.litertlm` build exists.
+         */
+        internal fun selectBestLiteRtLmArtifact(treeJson: String): DiscoveredModelArtifact? {
+            val arr = try {
+                JSONArray(treeJson)
+            } catch (_: Exception) {
+                return null
+            }
+            val candidates = mutableListOf<DiscoveredModelArtifact>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.optString("type", "") != "file") continue
+                val path = obj.optString("path", "").trim()
+                if (!path.endsWith(".litertlm", ignoreCase = true)) continue
+                val lfs = obj.optJSONObject("lfs")
+                val size = lfs?.optLong("size", 0L)?.takeIf { it > 0L } ?: obj.optLong("size", 0L)
+                if (size > 0L && (size < MIN_VALID_MODEL_BYTES || size > MAX_MODEL_BYTES)) continue
+                val oid = lfs?.optString("oid", "")?.trim()?.lowercase()?.takeIf { isValidSha256Hex(it) }
+                candidates.add(DiscoveredModelArtifact(path = path, sizeBytes = size, lfsSha256 = oid))
+            }
+            if (candidates.isEmpty()) return null
+
+            val vendorTokens = listOf("qnn", "qualcomm", "mediatek", "mtk", "npu", "tpu", "tensor", "sm8", "dimensity")
+            return candidates.minWithOrNull(
+                compareBy<DiscoveredModelArtifact>(
+                    { candidate ->
+                        val lower = candidate.path.lowercase()
+                        if (vendorTokens.any { lower.contains(it) }) 1 else 0
+                    },
+                    { candidate ->
+                        val lower = candidate.path.lowercase()
+                        when {
+                            lower == DEFAULT_MODEL_FILE -> 0
+                            lower.contains("int4") || lower.contains("q4") -> 1
+                            lower.contains("int8") || lower.contains("q8") -> 2
+                            else -> 3
+                        }
+                    },
+                    { candidate -> if (candidate.sizeBytes > 0L) candidate.sizeBytes else Long.MAX_VALUE }
+                )
+            )
+        }
+
         private const val MIN_VALID_MODEL_BYTES = 10L * 1024L * 1024L // >= 10 MB sanity guard
-        private const val MAX_MODEL_BYTES = 850L * 1024L * 1024L // 850 MB safety cap
-        private const val MAX_REDIRECT_HOPS = 5
+        private const val MAX_MODEL_BYTES = 550L * 1024L * 1024L // 550 MB safety cap for text-only pack
+        private const val MAX_REDIRECT_HOPS = 6
         private const val DOWNLOAD_OVERALL_TIMEOUT_MS = 20L * 60L * 1000L // 20 minutes
         private const val INFERENCE_TIMEOUT_MS = 15_000L
 
         private val OFFICIAL_GOOGLE_URL_PREFIXES = listOf(
+            "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/",
             "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/",
             "https://huggingface.co/litert-community/embeddinggemma-2-300m/resolve/",
             "https://huggingface.co/google/embeddinggemma-2/resolve/",
@@ -731,17 +914,24 @@ class EmbeddingGemmaEngine(private val context: Context) {
         )
 
         /**
-         * Exact pinned CDN redirect hosts (no wildcard *.storage.googleapis.com or *.hf.co suffixes
-         * so attacker-controlled buckets/subdomains can never be used as redirect targets).
+         * Trusted CDN/storage hosts reachable ONLY via an HTTPS redirect issued directly by an
+         * official Google / Hugging Face origin (supports Hugging Face XetHub, regional CDN edges,
+         * CloudFront, S3, R2, and Google Storage while blocking arbitrary hosts and private IPs).
          */
         private val ALLOWED_REDIRECT_EXACT_HOSTS = setOf(
             "huggingface.co",
-            "cdn-lfs.hf.co",
-            "cdn-lfs-us-1.hf.co",
-            "cdn-lfs-eu-1.hf.co",
-            "cas-bridge.xethub.hf.co",
+            "hf.co",
             "dl.google.com",
             "storage.googleapis.com"
+        )
+
+        private val ALLOWED_REDIRECT_HOST_SUFFIXES = listOf(
+            ".hf.co",
+            ".huggingface.co",
+            ".cloudfront.net",
+            ".amazonaws.com",
+            ".r2.cloudflarestorage.com",
+            ".googleusercontent.com"
         )
 
         private fun hasUnsafeUrlCharactersOrAuthority(normalized: String): Boolean {
@@ -792,7 +982,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 return false
             }
             val host = parsed.host?.lowercase().orEmpty()
-            return host in ALLOWED_REDIRECT_EXACT_HOSTS
+            if (host in ALLOWED_REDIRECT_EXACT_HOSTS) return true
+            return ALLOWED_REDIRECT_HOST_SUFFIXES.any { suffix -> host.endsWith(suffix) && host.length > suffix.length }
         }
 
         fun formatSearchQueryPrompt(query: String): String =
@@ -851,7 +1042,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
 
         /**
          * Computes cosine similarity across compatible MRL prefix lengths
-         * (e.g., a 256d query vector can cleanly score against a 768d PC vector using the shared 256d MRL prefix).
+         * (e.g., 768d vs 768d full precision, or gracefully falling back to 256d prefix for legacy vectors).
          */
         fun cosineSimilarityMrl(a: FloatArray, b: FloatArray): Float {
             val n = min(a.size, b.size)
@@ -860,12 +1051,58 @@ class EmbeddingGemmaEngine(private val context: Context) {
             var na = 0f
             var nb = 0f
             for (i in 0 until n) {
-                dot += a[i] * b[i]
-                na += a[i] * a[i]
-                nb += b[i] * b[i]
+                val ai = a[i]
+                val bi = b[i]
+                dot += ai * bi
+                na += ai * ai
+                nb += bi * bi
             }
             val denom = sqrt(na) * sqrt(nb)
             return if (denom <= 1e-6f) 0f else dot / denom
+        }
+
+        /**
+         * Zero-allocation exact float32 cosine similarity directly against a little-endian float32 BLOB.
+         * Avoids allocating a temporary FloatArray/ByteBuffer for every candidate across 20,000+ vectors.
+         */
+        fun cosineSimilarityLittleEndianBytes(queryVec: FloatArray, blob: ByteArray): Float {
+            val blobDims = blob.size / 4
+            val n = min(queryVec.size, blobDims)
+            if (n <= 0) return 0f
+            var dot = 0f
+            var na = 0f
+            var nb = 0f
+            var offset = 0
+            for (i in 0 until n) {
+                val bits = (blob[offset].toInt() and 0xFF) or
+                    ((blob[offset + 1].toInt() and 0xFF) shl 8) or
+                    ((blob[offset + 2].toInt() and 0xFF) shl 16) or
+                    ((blob[offset + 3].toInt() and 0xFF) shl 24)
+                val bv = Float.fromBits(bits)
+                val av = queryVec[i]
+                dot += av * bv
+                na += av * av
+                nb += bv * bv
+                offset += 4
+            }
+            val denom = sqrt(na) * sqrt(nb)
+            return if (denom <= 1e-6f) 0f else dot / denom
+        }
+
+        /**
+         * Unpacks a little-endian float32 BLOB directly into [dest] starting at [destOffset]
+         * without allocating intermediate arrays or ByteBuffers.
+         */
+        fun unpackLittleEndianInto(blob: ByteArray, dest: FloatArray, destOffset: Int, count: Int) {
+            var byteOffset = 0
+            for (i in 0 until count) {
+                val bits = (blob[byteOffset].toInt() and 0xFF) or
+                    ((blob[byteOffset + 1].toInt() and 0xFF) shl 8) or
+                    ((blob[byteOffset + 2].toInt() and 0xFF) shl 16) or
+                    ((blob[byteOffset + 3].toInt() and 0xFF) shl 24)
+                dest[destOffset + i] = Float.fromBits(bits)
+                byteOffset += 4
+            }
         }
 
         fun isNetworkAvailable(context: Context): Boolean {

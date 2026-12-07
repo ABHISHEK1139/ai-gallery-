@@ -173,6 +173,8 @@ data class PersonEntity(
     @ColumnInfo(name = "aliases_json") val aliasesJson: String = "[]",
     @ColumnInfo(name = "cover_face_id") val coverFaceId: Long? = null,
     @ColumnInfo(name = "is_ignored") val isIgnored: Boolean = false,
+    @ColumnInfo(name = "merged_into_uuid") val mergedIntoUuid: String? = null,
+    val deleted: Boolean = false,
     @ColumnInfo(name = "sync_pending") val syncPending: Boolean = false,
     @ColumnInfo(name = "updated_at") val updatedAt: String
 )
@@ -236,6 +238,7 @@ data class PcPersonLinkEntity(
         Index(value = ["person_id", "media_id"]),
         Index(value = ["moment_id"]),
         Index(value = ["pc_id", "pc_person_id"]),
+        Index(value = ["pc_id", "observation_id"]),
         Index(value = ["review_state"])
     ]
 )
@@ -247,6 +250,13 @@ data class FaceEntity(
     @ColumnInfo(name = "moment_id") val momentId: Long? = null,
     @ColumnInfo(name = "pc_id") val pcId: String? = null,
     @ColumnInfo(name = "pc_person_id") val pcPersonId: String? = null,
+    @ColumnInfo(name = "observation_id") val observationId: String? = null,
+    /**
+     * PC v3 identity provenance: "decision" | "link" | "suggestion" | "cluster" | "unresolved"
+     */
+    @ColumnInfo(name = "identity_basis") val identityBasis: String = "unresolved",
+    @ColumnInfo(name = "decision_id") val decisionId: String? = null,
+    @ColumnInfo(name = "decision_revision") val decisionRevision: Int = 0,
     @ColumnInfo(name = "bbox_norm_json") val bboxNormJson: String, // "[x1,y1,x2,y2]"
     @ColumnInfo(name = "start_sec") val startSec: Double = 0.0,
     @ColumnInfo(name = "end_sec") val endSec: Double = 0.0,
@@ -275,8 +285,10 @@ data class FaceCorrectionEntity(
     @ColumnInfo(name = "bbox_norm_json") val bboxNormJson: String,
     @ColumnInfo(name = "person_uuid") val personUuid: String? = null,
     @ColumnInfo(name = "pc_person_id") val pcPersonId: String? = null,
+    @ColumnInfo(name = "observation_id") val observationId: String? = null,
     val action: String, // "assign" | "unassign" | "reject" | "ignore"
     val status: String = "applied", // "applied" | "needs_review" | "reverted" | "superseded"
+    @ColumnInfo(name = "edit_revision") val editRevision: Int = 1,
     @ColumnInfo(name = "updated_at") val updatedAt: String,
     @ColumnInfo(name = "edit_sequence") val editSequence: Long = 0L
 )
@@ -425,7 +437,15 @@ data class PairedPcEntity(
     @ColumnInfo(name = "last_sync_utc") val lastSyncUtc: String? = null,
     @ColumnInfo(name = "last_synced_count") val lastSyncedCount: Int = 0,
     @ColumnInfo(name = "last_synced_edit_seq") val lastSyncedEditSeq: Long = 0L,
-    @ColumnInfo(name = "protocol_version") val protocolVersion: Int = 1
+    @ColumnInfo(name = "protocol_version") val protocolVersion: Int = 3,
+    @ColumnInfo(name = "last_synced_identity_version") val lastSyncedIdentityVersion: Int = 0,
+    @ColumnInfo(name = "max_chunk_bytes") val maxChunkBytes: Int = 4 * 1024 * 1024,
+    @ColumnInfo(name = "max_open_batches") val maxOpenBatches: Int = 4,
+    @ColumnInfo(name = "image_group_items") val imageGroupItems: Int = 64,
+    @ColumnInfo(name = "video_group_items") val videoGroupItems: Int = 8,
+    @ColumnInfo(name = "image_batch_bytes") val imageBatchBytes: Long = 256L * 1024L * 1024L,
+    @ColumnInfo(name = "video_batch_bytes") val videoBatchBytes: Long = 1024L * 1024L * 1024L,
+    @ColumnInfo(name = "embedding_dimensions") val embeddingDimensions: Int = 768
 )
 
 @Entity(
@@ -491,7 +511,8 @@ data class SyncUploadEntity(
         Index(value = ["media_id"]),
         Index(value = ["moment_id"]),
         Index(value = ["media_id", "modality", "moment_key"], unique = true),
-        Index(value = ["model_id", "model_revision"])
+        Index(value = ["model_id", "model_revision"]),
+        Index(value = ["model_id", "model_revision", "media_id"])
     ]
 )
 data class MediaEmbeddingEntity(

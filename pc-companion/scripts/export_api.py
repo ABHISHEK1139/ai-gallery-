@@ -7,9 +7,11 @@ from pathlib import Path
 
 def main():
     root = Path(__file__).parent.parent
-    destination = root / "docs/api/generated"
+    destination = root.parent / "docs/api/generated"
     destination.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="api-export-", dir=root / "test_artifacts") as temporary:
+    artifacts_dir = root / "test_artifacts"
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="api-export-", dir=artifacts_dir) as temporary:
         os.environ["AI_GALLERY_DATA_DIR"] = temporary
         os.environ["AI_GALLERY_SKIP_VENV"] = "1"
         from ai_gallery_pc import server

@@ -36,7 +36,6 @@ import com.example.search.HybridRanker
 import com.example.search.SearchResponse
 import com.example.sync.DiscoveredPcHost
 import com.example.sync.PcAutoSyncWorker
-import com.example.sync.PcCompanionScriptGenerator
 import com.example.sync.PcConnectionUiState
 import com.example.sync.PcStageProgress
 import com.example.sync.PcSyncClient
@@ -74,7 +73,9 @@ data class PcSyncUiModel(
     val disconnectedWhileProcessing: Boolean = false,
     val discoveredPcs: List<DiscoveredPcHost> = emptyList(),
     val activePinProbe: PinCertificateProbe? = null,
-    val activePinPcName: String = "Home PC"
+    val activePinPcName: String = "Home PC",
+    val currentStage: String? = null,
+    val activeBatches: Int = 0
 )
 
 class GalleryViewModel(application: Application) : AndroidViewModel(application) {
@@ -197,7 +198,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             disconnectedWhileProcessing = progress?.disconnectedWhileProcessing ?: false,
             discoveredPcs = discovered,
             activePinProbe = _activePinProbe.value,
-            activePinPcName = _activePinPcName.value
+            activePinPcName = _activePinPcName.value,
+            currentStage = progress?.currentStage,
+            activeBatches = progress?.activeBatches ?: 0
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PcSyncUiModel())
 
@@ -871,8 +874,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             showMessage("Disconnected PC from this phone")
         }
     }
-
-    fun buildCompanionExportText(): String = PcCompanionScriptGenerator.generateRunnablePythonServer(appContext)
 
     // --- Backup & Restore ---
     suspend fun buildBackupJson(): String {

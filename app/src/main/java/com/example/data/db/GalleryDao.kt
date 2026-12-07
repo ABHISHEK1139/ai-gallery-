@@ -74,13 +74,24 @@ data class CandidateMediaRow(
 data class AuthorizedPersonReferenceRow(
     @ColumnInfo(name = "person_id") val personId: Long,
     @ColumnInfo(name = "person_uuid") val personUuid: String,
+    @ColumnInfo(name = "face_uuid") val faceUuid: String,
     @ColumnInfo(name = "file_hash") val fileHash: String,
     @ColumnInfo(name = "segment_time_sec") val segmentTimeSec: Double,
     @ColumnInfo(name = "bbox_norm_json") val bboxNormJson: String,
     @ColumnInfo(name = "quality_score") val qualityScore: Float,
+    @ColumnInfo(name = "source_pc_id") val sourcePcId: String?,
     @ColumnInfo(name = "source_pc_person_id") val sourcePcPersonId: String?,
+    @ColumnInfo(name = "observation_id") val observationId: String?,
+    @ColumnInfo(name = "decision_id") val decisionId: String?,
+    @ColumnInfo(name = "decision_revision") val decisionRevision: Int,
     @ColumnInfo(name = "manual_lock") val manualLock: Boolean,
     @ColumnInfo(name = "captured_sort_key") val capturedSortKey: String?
+)
+
+data class EmbeddingCacheFingerprint(
+    @ColumnInfo(name = "row_count") val rowCount: Int = 0,
+    @ColumnInfo(name = "max_id") val maxId: Long = 0L,
+    @ColumnInfo(name = "max_updated_at") val maxUpdatedAt: String? = null
 )
 
 @Dao
@@ -549,13 +560,15 @@ interface GalleryDao {
         LEFT JOIN media_items mi ON mi.id = f.media_id
         LEFT JOIN media_copies mc ON mc.media_id = mi.id
         WHERE p.is_ignored = 0
+          AND p.deleted = 0
+          AND p.merged_into_uuid IS NULL
         GROUP BY p.id
         ORDER BY (p.display_name IS NULL) ASC, media_count DESC, p.display_name ASC
         """
     )
     fun observeConfirmedPeopleWithCounts(): Flow<List<PersonWithCount>>
 
-    @Query("SELECT * FROM people WHERE is_ignored = 1 ORDER BY display_name ASC")
+    @Query("SELECT * FROM people WHERE is_ignored = 1 AND deleted = 0 AND merged_into_uuid IS NULL ORDER BY display_name ASC")
     fun observeHiddenPeople(): Flow<List<PersonEntity>>
 
     // --- Independent PC Person Links ("Needs a name" groups & confirmed PC links) ---
@@ -619,6 +632,12 @@ interface GalleryDao {
 
     @Query("SELECT * FROM faces WHERE pc_id = :pcId AND pc_person_id = :pcPersonId ORDER BY quality_score DESC")
     suspend fun getFacesForPcGroup(pcId: String, pcPersonId: String): List<FaceEntity>
+
+    @Query("SELECT * FROM faces WHERE pc_id = :pcId AND observation_id = :observationId LIMIT 1")
+    suspend fun getFaceByObservationId(pcId: String, observationId: String): FaceEntity?
+
+    @Query("SELECT * FROM faces WHERE pc_id = :pcId")
+    suspend fun getFacesForPc(pcId: String): List<FaceEntity>
 
     @Query(
         """
@@ -756,17 +775,24 @@ interface GalleryDao {
         SELECT
             f.person_id AS person_id,
             p.person_uuid AS person_uuid,
+            f.face_uuid AS face_uuid,
             mi.file_hash AS file_hash,
             f.start_sec AS segment_time_sec,
             f.bbox_norm_json AS bbox_norm_json,
             f.quality_score AS quality_score,
+            f.pc_id AS source_pc_id,
             f.pc_person_id AS source_pc_person_id,
+            f.observation_id AS observation_id,
+            f.decision_id AS decision_id,
+            f.decision_revision AS decision_revision,
             f.manual_lock AS manual_lock,
             COALESCE(mi.captured_at_utc, mi.capture_date_only, mi.updated_at) AS captured_sort_key
         FROM faces f
         INNER JOIN people p ON p.id = f.person_id
         INNER JOIN media_items mi ON mi.id = f.media_id
         WHERE p.is_ignored = 0
+          AND p.deleted = 0
+          AND p.merged_into_uuid IS NULL
           AND p.display_name IS NOT NULL
           AND TRIM(p.display_name) != ''
           AND f.review_state IN ('confirmed', 'pc_auto')
@@ -859,6 +885,46 @@ interface GalleryDao {
         lastSyncedEditSeq: Long
     ): Int
 
+    @Query(
+        """
+        UPDATE paired_pcs
+        SET protocol_version = :protocolVersion,
+            max_chunk_bytes = :maxChunkBytes,
+            max_open_batches = :maxOpenBatches,
+            image_group_items = :imageGroupItems,
+            video_group_items = :videoGroupItems,
+            image_batch_bytes = :imageBatchBytes,
+            video_batch_bytes = :videoBatchBytes,
+            embedding_dimensions = :embeddingDimensions
+        WHERE pc_id = :pcId AND session_token = :sessionToken
+        """
+    )
+    suspend fun updatePairedPcCapabilities(
+        pcId: String,
+        sessionToken: String,
+        protocolVersion: Int,
+        maxChunkBytes: Int,
+        maxOpenBatches: Int,
+        imageGroupItems: Int,
+        videoGroupItems: Int,
+        imageBatchBytes: Long,
+        videoBatchBytes: Long,
+        embeddingDimensions: Int
+    ): Int
+
+    @Query(
+        """
+        UPDATE paired_pcs
+        SET last_synced_identity_version = :identityVersion
+        WHERE pc_id = :pcId AND session_token = :sessionToken
+        """
+    )
+    suspend fun updatePairedPcIdentityVersion(
+        pcId: String,
+        sessionToken: String,
+        identityVersion: Int
+    ): Int
+
     @Query("SELECT * FROM paired_pcs ORDER BY last_sync_utc DESC")
     fun observePairedPcs(): Flow<List<PairedPcEntity>>
 
@@ -887,6 +953,16 @@ interface GalleryDao {
         """
     )
     suspend fun getLatestOpenSyncBatchForPc(deviceId: String, pcId: String): SyncBatchEntity?
+
+    @Query(
+        """
+        SELECT * FROM sync_batches
+        WHERE device_id = :deviceId AND pc_id = :pcId
+          AND status IN ('uploading', 'queued', 'processing', 'ready', 'cleanup_pending')
+        ORDER BY created_at ASC
+        """
+    )
+    suspend fun getAllOpenSyncBatchesForPc(deviceId: String, pcId: String): List<SyncBatchEntity>
 
     @Query("UPDATE sync_batches SET status = 'cancelled' WHERE pc_id = :pcId AND status IN ('uploading', 'queued', 'processing', 'ready', 'cleanup_pending')")
     suspend fun cancelOpenBatchesForPc(pcId: String)
@@ -923,11 +999,52 @@ interface GalleryDao {
 
     @Query(
         """
+        SELECT * FROM media_embeddings
+        WHERE media_id IN (:mediaIds)
+          AND model_id = :modelId
+          AND model_revision IN (:modelRevisions)
+        """
+    )
+    suspend fun getEmbeddingsForMediaIdsCompatible(
+        mediaIds: List<Long>,
+        modelId: String,
+        modelRevisions: List<String>
+    ): List<MediaEmbeddingEntity>
+
+    @Query(
+        """
         SELECT DISTINCT e.media_id FROM media_embeddings e
         WHERE e.model_id = :modelId AND e.model_revision = :modelRevision
         """
     )
     suspend fun getCompatibleEmbeddingMediaIds(modelId: String, modelRevision: String): List<Long>
+
+    @Query(
+        """
+        SELECT DISTINCT e.media_id FROM media_embeddings e
+        WHERE e.model_id = :modelId AND e.model_revision IN (:modelRevisions)
+        """
+    )
+    suspend fun getCompatibleEmbeddingMediaIdsForRevisions(
+        modelId: String,
+        modelRevisions: List<String>
+    ): List<Long>
+
+    @Query(
+        """
+        SELECT
+            COUNT(*) AS row_count,
+            COALESCE(MAX(id), 0) AS max_id,
+            MAX(updated_at) AS max_updated_at
+        FROM media_embeddings
+        WHERE model_id = :modelId
+          AND model_revision IN (:modelRevisions)
+        """
+    )
+    suspend fun getEmbeddingCacheFingerprint(
+        modelId: String,
+        modelRevisions: List<String>
+    ): EmbeddingCacheFingerprint
 
     @Query(
         """
@@ -954,6 +1071,52 @@ interface GalleryDao {
     suspend fun getEligibleEmbeddingsAfterId(
         modelId: String,
         modelRevision: String,
+        lastSeenId: Long,
+        limit: Int
+    ): List<MediaEmbeddingEntity>
+
+    @Query(
+        """
+        SELECT e.* FROM media_embeddings e
+        INNER JOIN media_items mi ON mi.id = e.media_id
+        WHERE e.id > :lastSeenId
+          AND e.model_id = :modelId
+          AND e.model_revision IN (:modelRevisions)
+          AND mi.pc_analysis_state != 'excluded'
+          AND EXISTS (
+              SELECT 1 FROM media_copies mc
+              WHERE mc.media_id = mi.id
+                AND mc.accessible = 1
+                AND mc.copy_removal_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM excluded_albums ea
+                    WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+                )
+          )
+        ORDER BY e.id ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun getEligibleEmbeddingsAfterIdCompatible(
+        modelId: String,
+        modelRevisions: List<String>,
+        lastSeenId: Long,
+        limit: Int
+    ): List<MediaEmbeddingEntity>
+
+    @Query(
+        """
+        SELECT * FROM media_embeddings
+        WHERE id > :lastSeenId
+          AND model_id = :modelId
+          AND model_revision IN (:modelRevisions)
+        ORDER BY id ASC
+        LIMIT :limit
+        """
+    )
+    suspend fun getAllEmbeddingsAfterIdCompatible(
+        modelId: String,
+        modelRevisions: List<String>,
         lastSeenId: Long,
         limit: Int
     ): List<MediaEmbeddingEntity>

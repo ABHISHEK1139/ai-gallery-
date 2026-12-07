@@ -28,7 +28,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncUploadEntity::class,
         MediaEmbeddingEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class GalleryDatabase : RoomDatabase() {

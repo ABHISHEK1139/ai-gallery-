@@ -4,6 +4,7 @@ import android.os.SystemClock
 import com.example.ai.EmbeddingGemmaEngine
 import com.example.data.GalleryRepository
 import com.example.data.db.CandidateMediaRow
+import com.example.data.db.EmbeddingCacheFingerprint
 import com.example.data.db.FaceEntity
 import com.example.data.db.FtsHit
 import com.example.data.db.PersonEntity
@@ -11,10 +12,13 @@ import com.example.data.db.TimelineMediaItem
 import com.example.data.db.VideoMomentEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
 import kotlin.math.min
+import kotlin.math.sqrt
 
 data class SearchMatchCard(
     val timelineItem: TimelineMediaItem,
@@ -77,10 +81,18 @@ class HybridRanker(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<SearchCacheKey, SearchResponse>?): Boolean = size > 24
     }
 
+    private val vectorCacheMutex = Mutex()
+    @Volatile
+    private var packedVectorCache: PackedVectorCache? = null
+
     fun clearCaches() {
         synchronized(queryVectorCache) { queryVectorCache.clear() }
         synchronized(resultCache) { resultCache.clear() }
+        packedVectorCache = null
     }
+
+    internal fun cachedVectorCount(): Int =
+        packedVectorCache?.let { it.packedCount + it.nonStandardRows.size } ?: 0
 
     suspend fun search(
         rawQuery: String,
@@ -456,7 +468,8 @@ class HybridRanker(
         }
         val computed = when {
             queryVectorProvider != null -> queryVectorProvider.invoke(semanticQuery)
-            embeddingEngine != null && embeddingEngine.isModelReady() -> embeddingEngine.embedSearchQuery(semanticQuery)
+            embeddingEngine != null && embeddingEngine.isModelReady() ->
+                embeddingEngine.embedSearchQuery(semanticQuery, mrlDims = EmbeddingGemmaEngine.FULL_DIMS)
             else -> null
         }
         if (computed != null && computed.isNotEmpty()) {
@@ -465,25 +478,151 @@ class HybridRanker(
         return computed
     }
 
+    private suspend fun getOrBuildPackedVectorCache(): PackedVectorCache? {
+        val fingerprint = repository.dao.getEmbeddingCacheFingerprint(
+            modelId = EmbeddingGemmaEngine.MODEL_ID,
+            modelRevisions = EmbeddingGemmaEngine.COMPATIBLE_REVISIONS
+        )
+        if (fingerprint.rowCount <= 0) {
+            packedVectorCache = null
+            return null
+        }
+
+        val existing = packedVectorCache
+        if (existing != null && existing.fingerprint == fingerprint) {
+            return existing
+        }
+
+        val maxHeapBytes = Runtime.getRuntime().maxMemory().coerceAtLeast(128L * 1024L * 1024L)
+        val estimatedBytes = fingerprint.rowCount.toLong() * EmbeddingGemmaEngine.FULL_DIMS.toLong() * 4L
+        if (fingerprint.rowCount > MAX_PACKED_VECTORS || estimatedBytes > (maxHeapBytes * 35L) / 100L) {
+            // Very large library or tight heap: use zero-allocation keyset streaming fallback
+            packedVectorCache = null
+            return null
+        }
+
+        return vectorCacheMutex.withLock {
+            val recheck = packedVectorCache
+            if (recheck != null && recheck.fingerprint == fingerprint) {
+                return@withLock recheck
+            }
+
+            val dim = EmbeddingGemmaEngine.FULL_DIMS
+            val capacity = fingerprint.rowCount
+            val packed = FloatArray(capacity * dim)
+            val mediaIds = LongArray(capacity)
+            val momentIds = LongArray(capacity)
+            val nonStandard = ArrayList<NonStandardVectorRow>()
+            val packedIndexBuckets = HashMap<Long, ArrayList<Int>>()
+            val nonStandardByMedia = HashMap<Long, ArrayList<NonStandardVectorRow>>()
+
+            var packedCount = 0
+            var lastId = 0L
+            while (true) {
+                coroutineContext.ensureActive()
+                val page = repository.dao.getAllEmbeddingsAfterIdCompatible(
+                    modelId = EmbeddingGemmaEngine.MODEL_ID,
+                    modelRevisions = EmbeddingGemmaEngine.COMPATIBLE_REVISIONS,
+                    lastSeenId = lastId,
+                    limit = 500
+                )
+                if (page.isEmpty()) break
+                for (emb in page) {
+                    lastId = emb.id
+                    val blobDims = emb.vectorBlob.size / 4
+                    if (blobDims <= 0) continue
+                    if (blobDims == dim && packedCount < capacity) {
+                        val rowIdx = packedCount
+                        val base = rowIdx * dim
+                        EmbeddingGemmaEngine.unpackLittleEndianInto(emb.vectorBlob, packed, base, dim)
+                        // Pre-normalize full 768D rows in place so 768D queries reduce to pure dot products
+                        var normSq = 0f
+                        var i = 0
+                        while (i < dim) {
+                            val v = packed[base + i]
+                            normSq += v * v
+                            i++
+                        }
+                        if (normSq > 1e-12f) {
+                            val invNorm = 1f / sqrt(normSq)
+                            var j = 0
+                            while (j < dim) {
+                                packed[base + j] *= invNorm
+                                j++
+                            }
+                        }
+                        mediaIds[rowIdx] = emb.mediaId
+                        momentIds[rowIdx] = emb.momentId ?: -1L
+                        packedIndexBuckets.getOrPut(emb.mediaId) { ArrayList(2) }.add(rowIdx)
+                        packedCount++
+                    } else {
+                        val rawVec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
+                        if (rawVec.isNotEmpty()) {
+                            val row = NonStandardVectorRow(
+                                mediaId = emb.mediaId,
+                                momentId = emb.momentId,
+                                vector = rawVec
+                            )
+                            nonStandard.add(row)
+                            nonStandardByMedia.getOrPut(emb.mediaId) { ArrayList(2) }.add(row)
+                        }
+                    }
+                }
+                if (page.size < 500) break
+            }
+
+            val rowsByMediaId = HashMap<Long, IntArray>(packedIndexBuckets.size * 4 / 3 + 1)
+            for ((mid, list) in packedIndexBuckets) {
+                val arr = IntArray(list.size)
+                for (k in list.indices) arr[k] = list[k]
+                rowsByMediaId[mid] = arr
+            }
+
+            val built = PackedVectorCache(
+                fingerprint = fingerprint,
+                dim = dim,
+                packedCount = packedCount,
+                packedVectors = if (packedCount == capacity) packed else packed.copyOf(packedCount * dim),
+                mediaIds = if (packedCount == capacity) mediaIds else mediaIds.copyOf(packedCount),
+                momentIds = if (packedCount == capacity) momentIds else momentIds.copyOf(packedCount),
+                rowsByMediaId = rowsByMediaId,
+                nonStandardRows = nonStandard,
+                nonStandardByMediaId = nonStandardByMedia
+            )
+            packedVectorCache = built
+            built
+        }
+    }
+
     private suspend fun scoreVectorsWithinCandidates(
         queryVec: FloatArray,
         candidateIds: Set<Long>,
         hasStructuredFilters: Boolean,
         outMap: MutableMap<Long, VectorHit>
     ) {
+        val cache = getOrBuildPackedVectorCache()
+        if (cache != null) {
+            scoreAgainstPackedCache(
+                cache = cache,
+                queryVec = queryVec,
+                candidateIds = candidateIds,
+                hasStructuredFilters = hasStructuredFilters,
+                outMap = outMap
+            )
+            return
+        }
+
+        // Streaming fallback when library exceeds packed memory budget (zero FloatArray allocations)
         if (hasStructuredFilters || candidateIds.size <= CANDIDATE_DIRECT_VECTOR_LIMIT) {
-            // Direct candidate-scoped vector fetch (guarantees zero global Top-K truncation!)
             for (chunk in candidateIds.chunked(500)) {
                 coroutineContext.ensureActive()
-                val embeddings = repository.dao.getEmbeddingsForMediaIds(
+                val embeddings = repository.dao.getEmbeddingsForMediaIdsCompatible(
                     mediaIds = chunk,
                     modelId = EmbeddingGemmaEngine.MODEL_ID,
-                    modelRevision = EmbeddingGemmaEngine.MODEL_REVISION
+                    modelRevisions = EmbeddingGemmaEngine.COMPATIBLE_REVISIONS
                 )
                 for (emb in embeddings) {
-                    val vec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
-                    if (vec.isEmpty()) continue
-                    val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, vec)
+                    val sim = EmbeddingGemmaEngine.cosineSimilarityLittleEndianBytes(queryVec, emb.vectorBlob)
                     if (sim < MIN_RELATED_VECTOR_SIM) continue
                     val prev = outMap[emb.mediaId]
                     if (prev == null || sim > prev.similarity) {
@@ -492,13 +631,12 @@ class HybridRanker(
                 }
             }
         } else {
-            // Keyset-paged scan for huge unfiltered 5,000–20,000 libraries (bounded memory)
             var lastId = 0L
             while (true) {
                 coroutineContext.ensureActive()
-                val page = repository.dao.getEligibleEmbeddingsAfterId(
+                val page = repository.dao.getEligibleEmbeddingsAfterIdCompatible(
                     modelId = EmbeddingGemmaEngine.MODEL_ID,
-                    modelRevision = EmbeddingGemmaEngine.MODEL_REVISION,
+                    modelRevisions = EmbeddingGemmaEngine.COMPATIBLE_REVISIONS,
                     lastSeenId = lastId,
                     limit = 500
                 )
@@ -506,9 +644,7 @@ class HybridRanker(
                 for (emb in page) {
                     lastId = emb.id
                     if (emb.mediaId !in candidateIds) continue
-                    val vec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
-                    if (vec.isEmpty()) continue
-                    val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, vec)
+                    val sim = EmbeddingGemmaEngine.cosineSimilarityLittleEndianBytes(queryVec, emb.vectorBlob)
                     if (sim < MIN_RELATED_VECTOR_SIM) continue
                     val prev = outMap[emb.mediaId]
                     if (prev == null || sim > prev.similarity) {
@@ -516,6 +652,125 @@ class HybridRanker(
                     }
                 }
                 if (page.size < 500) break
+            }
+        }
+    }
+
+    private fun scoreAgainstPackedCache(
+        cache: PackedVectorCache,
+        queryVec: FloatArray,
+        candidateIds: Set<Long>,
+        hasStructuredFilters: Boolean,
+        outMap: MutableMap<Long, VectorHit>
+    ) {
+        val dim = cache.dim
+        val isFullDimQuery = queryVec.size == dim
+        val normalizedQuery: FloatArray = if (isFullDimQuery) {
+            val out = FloatArray(dim)
+            var sumSq = 0f
+            for (i in 0 until dim) {
+                val v = queryVec[i]
+                out[i] = v
+                sumSq += v * v
+            }
+            if (sumSq > 1e-12f) {
+                val inv = 1f / sqrt(sumSq)
+                for (i in 0 until dim) out[i] *= inv
+            }
+            out
+        } else {
+            queryVec
+        }
+
+        val packed = cache.packedVectors
+        val mediaIds = cache.mediaIds
+        val momentIds = cache.momentIds
+
+        fun scorePackedRow(rowIdx: Int): Float {
+            val base = rowIdx * dim
+            return if (isFullDimQuery) {
+                var dot = 0f
+                var i = 0
+                while (i < dim) {
+                    dot += normalizedQuery[i] * packed[base + i]
+                    i++
+                }
+                dot
+            } else {
+                val n = min(queryVec.size, dim)
+                if (n <= 0) return 0f
+                var dot = 0f
+                var na = 0f
+                var nb = 0f
+                var i = 0
+                while (i < n) {
+                    val a = queryVec[i]
+                    val b = packed[base + i]
+                    dot += a * b
+                    na += a * a
+                    nb += b * b
+                    i++
+                }
+                val denom = sqrt(na) * sqrt(nb)
+                if (denom <= 1e-6f) 0f else dot / denom
+            }
+        }
+
+        // Candidate-indexed scan when filtered pool is smaller than scanning the whole flat matrix
+        if (hasStructuredFilters || candidateIds.size * 2 < cache.packedCount) {
+            for (mid in candidateIds) {
+                val rows = cache.rowsByMediaId[mid]
+                if (rows != null) {
+                    var bestSim = outMap[mid]?.similarity ?: Float.NEGATIVE_INFINITY
+                    var bestMomentId = outMap[mid]?.momentId
+                    var updated = false
+                    for (rowIdx in rows) {
+                        val sim = scorePackedRow(rowIdx)
+                        if (sim >= MIN_RELATED_VECTOR_SIM && sim > bestSim) {
+                            bestSim = sim
+                            val mId = momentIds[rowIdx]
+                            bestMomentId = if (mId >= 0L) mId else null
+                            updated = true
+                        }
+                    }
+                    if (updated) {
+                        outMap[mid] = VectorHit(bestSim, bestMomentId)
+                    }
+                }
+                val extra = cache.nonStandardByMediaId[mid]
+                if (extra != null) {
+                    for (row in extra) {
+                        val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, row.vector)
+                        if (sim < MIN_RELATED_VECTOR_SIM) continue
+                        val prev = outMap[mid]
+                        if (prev == null || sim > prev.similarity) {
+                            outMap[mid] = VectorHit(sim, row.momentId)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Sequential flat scan over contiguous 768D memory (cache-line optimal for 20,000+ vectors)
+            val count = cache.packedCount
+            for (rowIdx in 0 until count) {
+                val mid = mediaIds[rowIdx]
+                if (mid !in candidateIds) continue
+                val sim = scorePackedRow(rowIdx)
+                if (sim < MIN_RELATED_VECTOR_SIM) continue
+                val prev = outMap[mid]
+                if (prev == null || sim > prev.similarity) {
+                    val mId = momentIds[rowIdx]
+                    outMap[mid] = VectorHit(sim, if (mId >= 0L) mId else null)
+                }
+            }
+            for (row in cache.nonStandardRows) {
+                if (row.mediaId !in candidateIds) continue
+                val sim = EmbeddingGemmaEngine.cosineSimilarityMrl(queryVec, row.vector)
+                if (sim < MIN_RELATED_VECTOR_SIM) continue
+                val prev = outMap[row.mediaId]
+                if (prev == null || sim > prev.similarity) {
+                    outMap[row.mediaId] = VectorHit(sim, row.momentId)
+                }
             }
         }
     }
@@ -682,6 +937,24 @@ class HybridRanker(
         )
     }
 
+    private data class NonStandardVectorRow(
+        val mediaId: Long,
+        val momentId: Long?,
+        val vector: FloatArray
+    )
+
+    private class PackedVectorCache(
+        val fingerprint: EmbeddingCacheFingerprint,
+        val dim: Int,
+        val packedCount: Int,
+        val packedVectors: FloatArray,
+        val mediaIds: LongArray,
+        val momentIds: LongArray,
+        val rowsByMediaId: HashMap<Long, IntArray>,
+        val nonStandardRows: List<NonStandardVectorRow>,
+        val nonStandardByMediaId: HashMap<Long, ArrayList<NonStandardVectorRow>>
+    )
+
     private data class VectorHit(
         val similarity: Float,
         val momentId: Long?
@@ -704,6 +977,7 @@ class HybridRanker(
 
     companion object {
         const val DEFAULT_MAX_RESULTS = 60
+        private const val MAX_PACKED_VECTORS = 25_000
         private const val CANDIDATE_DIRECT_VECTOR_LIMIT = 4000
         private const val VECTOR_SHORTLIST_LIMIT = 120
         private const val EVALUATION_SHORTLIST_CAP = 260

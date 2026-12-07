@@ -1122,8 +1122,8 @@ class RealAiPipeline:
     def process_pc_file(self, library_id, file_path, file_hash, media_type, input_kind, metadata, authorized):
         return _pc_engine().process(library_id, file_path, file_hash, media_type, input_kind, metadata, authorized)
 
-    def process_pc_batch(self, library_id, items, on_complete=None):
-        return _pc_engine().process_many(library_id, items, on_complete)
+    def process_pc_batch(self, library_id, items, on_complete=None, on_stage_progress=None):
+        return _pc_engine().process_many(library_id, items, on_complete, on_stage_progress)
 
     def _get_embed_model(self):
         with self._lock:
@@ -1636,6 +1636,7 @@ def _embedding_profile(dimensions=None):
 BATCHES: Dict[str, dict] = {}
 BATCHES_LOCK = threading.Lock()
 UPLOAD_FILE_LOCKS: Dict[Tuple[str, str], threading.Lock] = {}
+DELTA_BYTES_CACHE: Dict[str, Tuple[str, bytes]] = {}
 JOB_QUEUE: "queue.Queue[str]" = queue.Queue()
 ACTIVE_JOB: Dict[str, Optional[str]] = {"batch_id": None, "member_name": None}
 
@@ -1961,8 +1962,33 @@ def family_worker_loop() -> None:
                     with BATCHES_LOCK:
                         current = BATCHES.get(batch_id)
                         if current:
-                            current.update(progress=round(completed_files / total, 3), updated_at=time.time())
-                processed = PIPELINE.process_pc_batch(member_id, work, progress)
+                            current.update(
+                                progress=round(completed_files / total, 3),
+                                completed_items=completed_files,
+                                total_items=len(work),
+                                updated_at=time.time(),
+                            )
+                def stage_progress_cb(active_stage, stage_fractions, done_count, total_count):
+                    with BATCHES_LOCK:
+                        current = BATCHES.get(batch_id)
+                        if current:
+                            current.update(
+                                current_stage=active_stage,
+                                completed_items=done_count,
+                                total_items=total_count,
+                                stage_progress={
+                                    **stage_fractions,
+                                    "people": stage_fractions.get("faces", 0.0),
+                                    "scenes": stage_fractions.get("captions", 0.0),
+                                    "text": stage_fractions.get("ocr", 0.0),
+                                    "subtitles": stage_fractions.get("speech", 0.0),
+                                },
+                                updated_at=time.time(),
+                            )
+                try:
+                    processed = PIPELINE.process_pc_batch(member_id, work, progress, stage_progress_cb)
+                except TypeError:
+                    processed = PIPELINE.process_pc_batch(member_id, work, progress)
             else:
                 processed = []
                 for item in work:
@@ -1980,6 +2006,8 @@ def family_worker_loop() -> None:
                         items_out.append(res)
                     if cur_b is not None:
                         cur_b["progress"] = round(idx / total, 3)
+                        cur_b["completed_items"] = idx
+                        cur_b["total_items"] = len(work)
                         cur_b["updated_at"] = time.time()
 
             with BATCHES_LOCK:
@@ -1996,6 +2024,9 @@ def family_worker_loop() -> None:
                         "schema_version": SCHEMA_VERSION,
                         "protocol_version": PROTOCOL_VERSION,
                         "embedding_profile": _embedding_profile(result_dimensions),
+                        "embedding_model": EMBEDDING_MODEL_ID,
+                        "embedding_revision": EMBEDDING_MODEL_REVISION,
+                        "embedding_hub_revision": EMBEDDING_MODEL_HUB_REVISION,
                         "embedding_dimensions": result_dimensions,
                         "embedding_normalization": "l2",
                         "available_models": PIPELINE.available_models(),
@@ -2003,16 +2034,22 @@ def family_worker_loop() -> None:
                         "people_updates": PC_STORE.people_updates(member_id, {it["file_hash"] for it in filtered_items}),
                         "result_contract": "pc-stages-v1",
                     }
-                    _, delta_sha256 = _canonical_delta_bytes(delta_payload)
+                    raw_delta_bytes, delta_sha256 = _canonical_delta_bytes(delta_payload)
                     BATCHES[batch_id]["result_delta"] = delta_payload
                     BATCHES[batch_id]["delta_sha256"] = delta_sha256
+                    DELTA_BYTES_CACHE[batch_id] = (delta_sha256, raw_delta_bytes)
                     BATCHES[batch_id]["state"] = "ready"
                     BATCHES[batch_id]["progress"] = 1.0
+                    BATCHES[batch_id]["stage_progress"] = {
+                        "prepare": 1.0, "faces": 1.0, "captions": 1.0, "ocr": 1.0, "speech": 1.0, "embedding": 1.0,
+                        "people": 1.0, "scenes": 1.0, "text": 1.0, "subtitles": 1.0,
+                    }
                     BATCHES[batch_id]["updated_at"] = time.time()
                     _save_batches_ledger_locked()
             MEMBER_STORE.record_sync_complete(member_id, upgraded_count)
         except Exception as exc:
             with BATCHES_LOCK:
+                DELTA_BYTES_CACHE.pop(batch_id, None)
                 if batch_id in BATCHES:
                     mid = BATCHES[batch_id].get("member_id", "")
                     BATCHES[batch_id]["state"] = "failed"
@@ -2518,6 +2555,7 @@ async def sync_handshake(request: Request, member: dict = Depends(authenticate_m
         "embedding_profile": _embedding_profile(),
         "embedding_model": EMBEDDING_MODEL_ID,
         "embedding_revision": EMBEDDING_MODEL_REVISION,
+        "embedding_hub_revision": EMBEDDING_MODEL_HUB_REVISION,
         "embedding_dimensions": int(_pc_engine().runner.config.get("embedding_dimensions", 768)),
         "embedding_normalization": "l2",
         "max_batch_files": MAX_BATCH_FILES,
@@ -2759,26 +2797,28 @@ def _store_upload_chunk(batch, member, x_batch_id, clean_hash, clean_input_kind,
             batch["total_batch_bytes"] = int(batch.get("total_batch_bytes", 0)) + delta_bytes
             reserved_delta = delta_bytes
             batch["active_uploads"] = int(batch.get("active_uploads", 0)) + 1
-            # Reserve the whole file durably before writing its first chunk. Partial files
-            # can always finish even when the remaining shared buffer fills up.
+            # Reserve the whole file durably on chunk 0 so partial files can finish even if buffer fills.
+            is_new_reservation = (x_byte_offset == 0 or existing_meta is None)
             batch["files"][clean_hash] = {"path": str(target), "bytes_received": current_size,
                 "total_bytes": x_total_bytes, "expected_sha256": expected_sha256,
                 "input_kind": clean_input_kind, "source_file_hash": source_hash, "complete": False, "sha256_verified": False}
-            _save_batches_ledger_locked()
+            if is_new_reservation:
+                _save_batches_ledger_locked()
 
         try:
             mode = "r+b" if target.exists() else "wb"
+            new_size = current_size + delta_bytes
+            complete = new_size == x_total_bytes
             with target.open(mode) as f:
                 f.seek(x_byte_offset)
                 f.write(body)
                 f.flush()
-                try:
-                    os.fsync(f.fileno())
-                except Exception:
-                    pass
+                if complete:
+                    try:
+                        os.fsync(f.fileno())
+                    except Exception:
+                        pass
 
-            new_size = current_size + delta_bytes
-            complete = new_size == x_total_bytes
             sha_verified = False
             actual_sha = ""
             if complete:
@@ -2819,7 +2859,8 @@ def _store_upload_chunk(batch, member, x_batch_id, clean_hash, clean_input_kind,
                 "sha256_verified": sha_verified,
             }
             batch["updated_at"] = time.time()
-            _save_batches_ledger_locked()
+            if complete or is_new_reservation:
+                _save_batches_ledger_locked()
 
     return {
         "ok": True,
@@ -2880,44 +2921,67 @@ def _revoke_hashes_from_batch_locked(batch: dict, hashes: List[str]) -> int:
         delta["items"] = [it for it in delta["items"] if str(it.get("file_hash", "")).lower() not in revoked_set]
         delta["people_updates"] = PC_STORE.people_updates(batch["member_id"], {it["file_hash"] for it in delta["items"]})
         if len(delta["items"]) != orig_len:
-            _, new_digest = _canonical_delta_bytes(delta)
+            new_raw, new_digest = _canonical_delta_bytes(delta)
             batch["delta_sha256"] = new_digest
+            for bid_key, b_val in BATCHES.items():
+                if b_val is batch:
+                    DELTA_BYTES_CACHE[bid_key] = (new_digest, new_raw)
+                    break
     return removed_count
 
 
-def _revoke_library_items_locked(batch, hashes):
-    # Exclusions apply to every pending delivery in this paired library, including earlier batches.
-    hashes = {_validate_hash(h.strip()) for h in hashes if isinstance(h, str) and h.strip()}
-    expanded = hashes | PC_STORE.source_segments(batch["member_id"], hashes)
+def _revoke_library_hashes_locked(member_id: str, hashes):
+    # Exclusions & external deletions apply across the paired library and every active batch.
+    clean_hashes = {_validate_hash(h.strip()) for h in hashes if isinstance(h, str) and h.strip()}
+    if not clean_hashes:
+        return 0
+    expanded = clean_hashes | PC_STORE.source_segments(member_id, clean_hashes)
     for other in BATCHES.values():
-        if other.get("member_id") != batch.get("member_id"):
+        if other.get("member_id") != member_id:
             continue
-        expanded.update(h for h, meta in other.get("files", {}).items() if meta.get("source_file_hash") in hashes)
+        expanded.update(h for h, meta in other.get("files", {}).items() if meta.get("source_file_hash") in clean_hashes)
         expanded.update(h for h, meta in other.get("media_meta", {}).items()
-            if isinstance(meta.get("video_segment"), dict) and meta["video_segment"].get("source_file_hash") in hashes)
+            if isinstance(meta.get("video_segment"), dict) and meta["video_segment"].get("source_file_hash") in clean_hashes)
+    PC_STORE.revoke(member_id, expanded)
     removed = 0
     for other in BATCHES.values():
-        if other.get("member_id") == batch.get("member_id"):
+        if other.get("member_id") == member_id:
             removed += _revoke_hashes_from_batch_locked(other, expanded)
-    return removed
+    return max(removed, len(expanded))
+
+
+def _revoke_library_items_locked(batch, hashes):
+    return _revoke_library_hashes_locked(batch["member_id"], hashes)
 
 
 @sync_app.post("/sync/revoke-items")
 async def sync_revoke_items(request: Request, member: dict = Depends(authenticate_member)):
-    """Immediately shreds revoked media from any active batch state (uploading/queued/processing/ready/cleanup_pending)."""
+    """Immediately shreds revoked/deleted media across the paired library and any active batches (batch_id optional)."""
     body = await _read_json_body(request, max_bytes=MAX_JSON_BODY_BYTES)
-    batch_id = _validate_id(str(body.get("batch_id", "")), "batch_id")
+    raw_batch_id = str(body.get("batch_id") or "").strip()
     hashes_raw = body.get("file_hashes")
     if hashes_raw is None:
         hashes_raw = []
     if not isinstance(hashes_raw, list):
         raise HTTPException(status_code=400, detail="file_hashes must be a list")
-    batch = verify_batch_owner(batch_id, member)
+
+    batch = None
+    if raw_batch_id:
+        _validate_id(raw_batch_id, "batch_id")
+        with BATCHES_LOCK:
+            existing = BATCHES.get(raw_batch_id)
+            if existing is not None:
+                if existing["member_id"] != member["member_id"]:
+                    raise HTTPException(status_code=403, detail="Batch belongs to a different family profile")
+                batch = existing
+
     with BATCHES_LOCK:
-        removed = _revoke_library_items_locked(batch, hashes_raw)
-        batch["updated_at"] = time.time()
+        removed = _revoke_library_hashes_locked(member["member_id"], hashes_raw)
+        now = time.time()
+        if batch is not None:
+            batch["updated_at"] = now
         _save_batches_ledger_locked()
-    return {"ok": True, "batch_id": batch_id, "revoked_count": removed}
+    return {"ok": True, "batch_id": raw_batch_id or None, "revoked_count": removed}
 
 
 @sync_app.post("/sync/upload-edits")
@@ -3118,6 +3182,10 @@ def sync_status(batch_id: str, member: dict = Depends(authenticate_member)):
             "batch_id": batch_id,
             "state": batch["state"],
             "progress": batch.get("progress", 0.0),
+            "current_stage": batch.get("current_stage"),
+            "completed_items": batch.get("completed_items", 0),
+            "total_items": batch.get("total_items", len(batch.get("files", {}))),
+            "stage_progress": batch.get("stage_progress"),
             "error": batch.get("error"),
             "active_member": ACTIVE_JOB["member_name"],
             "queue_depth": JOB_QUEUE.qsize(),
@@ -3132,7 +3200,13 @@ def sync_pull_delta(batch_id: str, member: dict = Depends(authenticate_member)):
             raise HTTPException(status_code=500, detail=batch.get("error") or "Batch processing failed")
         if batch["state"] != "ready" or batch.get("result_delta") is None:
             raise HTTPException(status_code=409, detail=f"Batch not ready (state={batch['state']})")
-        raw_bytes, digest = _canonical_delta_bytes(batch["result_delta"])
+        expected_digest = (batch.get("delta_sha256") or "").lower()
+        cached = DELTA_BYTES_CACHE.get(batch_id)
+        if cached is not None and cached[0] == expected_digest:
+            digest, raw_bytes = cached
+        else:
+            raw_bytes, digest = _canonical_delta_bytes(batch["result_delta"])
+            DELTA_BYTES_CACHE[batch_id] = (digest, raw_bytes)
     return Response(
         content=raw_bytes,
         media_type="application/json",
@@ -3187,6 +3261,7 @@ async def sync_ack(request: Request, member: dict = Depends(authenticate_member)
         batch["state"] = "acked"
         batch["acked_digest"] = expected_digest
         batch["result_delta"] = None
+        DELTA_BYTES_CACHE.pop(batch_id, None)
         batch["files"] = {}
         batch["cleanup_files"] = {}
         batch["total_batch_bytes"] = 0

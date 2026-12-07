@@ -94,8 +94,7 @@ import java.util.concurrent.Executors
 fun PcSyncControlCenterScreen(
     viewModel: GalleryViewModel,
     onBack: () -> Unit,
-    onChooseAlbums: () -> Unit,
-    onExportCompanionScript: () -> Unit
+    onChooseAlbums: () -> Unit
 ) {
     val pcSyncUi by viewModel.pcSyncUi.collectAsStateWithLifecycle()
     val pairedPcs by viewModel.pairedPcs.collectAsStateWithLifecycle()
@@ -108,6 +107,7 @@ fun PcSyncControlCenterScreen(
 
     var showQrScanner by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
+    var showCompanionSetupDialog by remember { mutableStateOf(false) }
     var pinHost by remember { mutableStateOf("") }
     var pinPort by remember { mutableStateOf("8765") }
     var pinCode by remember { mutableStateOf("") }
@@ -346,11 +346,31 @@ fun PcSyncControlCenterScreen(
                             )
 
                             HorizontalDivider()
-                            Text("PC analysis stages", style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("PC analysis stages", style = MaterialTheme.typography.titleSmall)
+                                val stageLabel = buildList {
+                                    pcSyncUi.currentStage?.takeIf { it.isNotBlank() }?.let { add(it.replace('_', ' ')) }
+                                    if (pcSyncUi.activeBatches > 0) {
+                                        add("${pcSyncUi.activeBatches} ${if (pcSyncUi.activeBatches == 1) "batch" else "batches"}")
+                                    }
+                                }.joinToString(" · ")
+                                if (stageLabel.isNotBlank()) {
+                                    Text(
+                                        text = stageLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
                             StageProgressRow("People", pcSyncUi.stageProgress.peopleFraction)
                             StageProgressRow("Scenes", pcSyncUi.stageProgress.scenesFraction)
                             StageProgressRow("Text", pcSyncUi.stageProgress.textFraction)
                             StageProgressRow("Subtitles", pcSyncUi.stageProgress.subtitlesFraction)
+                            StageProgressRow("Search index (768D)", pcSyncUi.stageProgress.embeddingsFraction)
                         }
                     }
                 }
@@ -486,21 +506,53 @@ fun PcSyncControlCenterScreen(
                 }
             }
 
-            // 6. Export Companion Script
+            // 6. PC Companion Setup Guide
             item {
                 OutlinedButton(
-                    onClick = onExportCompanionScript,
+                    onClick = { showCompanionSetupDialog = true },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
-                        .testTag("pc_sync_export_script_button")
+                        .testTag("pc_sync_setup_guide_button")
                 ) {
-                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Filled.Computer, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Export Home PC companion script")
+                    Text("How to set up Home PC Companion")
                 }
             }
         }
+    }
+
+    // PC Companion Setup Guide Dialog
+    if (showCompanionSetupDialog) {
+        AlertDialog(
+            onDismissRequest = { showCompanionSetupDialog = false },
+            title = { Text("Home PC Companion setup") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "1. Open the pc-companion folder on your Windows or Linux PC on the same local Wi-Fi.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "2. Start the companion server (run_backend.bat on Windows, or python -m ai_gallery_pc.server).",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "3. Tap Scan QR or Use PIN above and confirm the security code shown on your PC.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "Protocol v3 with full 768D semantic embeddings and automatic pipelined batching is negotiated automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showCompanionSetupDialog = false }) { Text("Got it") }
+            }
+        )
     }
 
     // QR Scanner Dialog
@@ -781,11 +833,11 @@ fun SettingsScreen(
                 SettingsSectionCard(title = "Offline search") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(
-                            text = "Optional semantic query model (~485 MB)",
+                            text = "Optional text-only query model (~165 MB)",
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
-                            text = "All people, dates, locations, text, and spoken words search instantly without this pack. Download it once over Wi-Fi to also run conceptual vector queries offline.",
+                            text = "Your PC handles all photo and video analysis. People, dates, places, text, and speech already search instantly offline—download this compact text-only encoder once to also match conceptual queries against your PC's 768D vectors.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -810,12 +862,32 @@ fun SettingsScreen(
                                 }
                             }
                             modelStatus.isDownloading -> {
-                                LinearProgressIndicator(
-                                    progress = { modelStatus.downloadProgress.coerceIn(0f, 1f) },
-                                    modifier = Modifier.fillMaxWidth()
+                                if (modelStatus.downloadProgress > 0f) {
+                                    LinearProgressIndicator(
+                                        progress = { modelStatus.downloadProgress.coerceIn(0f, 1f) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                Text(
+                                    text = modelStatus.statusMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.testTag("settings_model_progress_text")
                                 )
                             }
                             else -> {
+                                modelStatus.lastError?.let { errorText ->
+                                    Text(
+                                        text = errorText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.testTag("settings_model_error_text")
+                                    )
+                                }
                                 OutlinedButton(
                                     onClick = { viewModel.downloadEmbeddingModel() },
                                     modifier = Modifier
@@ -825,7 +897,10 @@ fun SettingsScreen(
                                 ) {
                                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(8.dp))
-                                    Text("Download semantic query pack")
+                                    Text(
+                                        if (modelStatus.lastError != null) "Retry download"
+                                        else "Download semantic query pack"
+                                    )
                                 }
                             }
                         }

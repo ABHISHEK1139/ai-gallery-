@@ -175,9 +175,19 @@ class PcEngine:
         finally:
             job.close()
 
-    def process_many(self, library, items, on_complete=None):
+    def process_many(self, library, items, on_complete=None, on_stage_progress=None):
         """Stage-major execution, bounded scratch, immediate per-stage durable commits."""
         results = {}
+        total_items = max(len(items), 1)
+        completed_count = 0
+        stage_done_counts = {stage: 0 for stage in STAGES}
+
+        def emit_stage_progress(active_stage):
+            if on_stage_progress is None:
+                return
+            fractions = {s: round(min(1.0, stage_done_counts[s] / total_items), 3) for s in STAGES}
+            on_stage_progress(active_stage, fractions, completed_count, len(items))
+
         for entries in media_groups(items, self.runner.config):
             jobs, pending, completed = [], {}, {}
             try:
@@ -188,10 +198,15 @@ class PcEngine:
                         pending[index] = next(job)
                     except StopIteration as done:
                         completed[index] = done.value
+                        completed_count += 1
+                        for s in STAGES:
+                            stage_done_counts[s] = min(total_items, stage_done_counts[s] + 1)
                         if on_complete:
                             on_complete(done.value)
+                        emit_stage_progress("embedding")
                 while pending:
                     stage = min((entry[0] for entry in pending.values()), key=STAGES.index)
+                    emit_stage_progress(stage)
                     # Test/custom adapters can keep their existing single-request implementation.
                     grouped = type(self.runner).run is StageRunner.run
                     context = self.runner.stage_group(stage) if grouped else contextlib.nullcontext()
@@ -225,13 +240,16 @@ class PcEngine:
                                     payload["_execution_elapsed_sec"] = time.perf_counter() - started
                             except Exception as exc:
                                 payload = exc
+                            stage_done_counts[stage] = min(total_items, stage_done_counts[stage] + 1)
                             try:
                                 pending[index] = jobs[index].send(payload)
                             except StopIteration as done:
                                 completed[index] = done.value
+                                completed_count += 1
                                 del pending[index]
                                 if on_complete:
                                     on_complete(done.value)
+                            emit_stage_progress(stage)
                 results.update({entries[index][0]: completed[index] for index in range(len(jobs))})
             finally:
                 for job in jobs:

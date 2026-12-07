@@ -1,0 +1,21 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI Gallery PC Companion — Family Web Dashboard",
+    "version": "3.0.0"
+  },
+  "paths": {
+    "/": {"get": {"summary": "Serve Dashboard", "operationId": "serve_dashboard__get", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/dashboard": {"get": {"summary": "Api Dashboard", "operationId": "api_dashboard_api_dashboard_get", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/members": {"post": {"summary": "Api Create Member", "operationId": "api_create_member_api_members_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/members/{member_id}/reveal-pairing": {"post": {"summary": "Api Reveal Member Pairing", "operationId": "api_reveal_member_pairing_api_members__member_id__reveal_pairing_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/members/{member_id}/rotate": {"post": {"summary": "Api Rotate Member", "operationId": "api_rotate_member_api_members__member_id__rotate_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/members/{member_id}": {"delete": {"summary": "Api Delete Member", "operationId": "api_delete_member_api_members__member_id__delete", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/settings": {"get": {"summary": "Api Settings", "operationId": "api_settings_api_settings_get", "responses": {"200": {"description": "Successful Response"}}}, "post": {"summary": "Api Save Settings", "operationId": "api_save_settings_api_settings_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/libraries/{member_id}": {"get": {"summary": "Api Library", "operationId": "api_library_api_libraries__member_id__get", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/libraries/{member_id}/search": {"get": {"summary": "Api Pc Search", "operationId": "api_pc_search_api_libraries__member_id__search_get", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/local-jobs": {"post": {"summary": "Api Local Job", "operationId": "api_local_job_api_local_jobs_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/jobs/{batch_id}/result": {"get": {"summary": "Api Local Result", "operationId": "api_local_result_api_jobs__batch_id__result_get", "responses": {"200": {"description": "Successful Response"}}}},
+    "/api/jobs/{batch_id}/clear": {"post": {"summary": "Api Clear Local Job", "operationId": "api_clear_local_job_api_jobs__batch_id__clear_post", "responses": {"200": {"description": "Successful Response"}}}}
+  }
+}

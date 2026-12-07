@@ -4,9 +4,15 @@ import hashlib
 import json
 import math
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None
 
 
 def canonical(value):
@@ -39,6 +45,8 @@ class PcStore:
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._face_cache_lock = threading.Lock()
+        self._face_ref_cache = {}
         with self.connection() as db:
             db.executescript("""
                 PRAGMA journal_mode=WAL;
@@ -83,11 +91,22 @@ class PcStore:
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.execute("PRAGMA cache_size=-32768")
         try:
             with db:
                 yield db
         finally:
             db.close()
+
+    def _invalidate_face_cache(self, library=None):
+        with self._face_cache_lock:
+            if library is None:
+                self._face_ref_cache.clear()
+            else:
+                for key in [k for k in self._face_ref_cache if k[0] == library]:
+                    self._face_ref_cache.pop(key, None)
 
     def authorize(self, library, file_hash, metadata):
         with self.connection() as db:
@@ -108,6 +127,7 @@ class PcStore:
                     DO UPDATE SET authorized=0,generation=generation+1""", (library, file_hash))
                 for table in ("tasks", "observations", "media_fts"):
                     db.execute(f"DELETE FROM {table} WHERE library=? AND hash=?", (library, file_hash))
+        self._invalidate_face_cache(library)
 
     def source_segments(self, library, source_hashes):
         with self.connection() as db:
@@ -123,6 +143,7 @@ class PcStore:
         with self.connection() as db:
             for table in ("media", "tasks", "people", "observations", "phone_people", "decisions", "notes", "edit_history", "receipts", "media_fts", "identity_versions"):
                 db.execute(f"DELETE FROM {table} WHERE library=?", (library,))
+        self._invalidate_face_cache(library)
 
     def cached(self, library, file_hash, stage, provenance):
         with self.connection() as db:
@@ -278,9 +299,20 @@ class PcStore:
             row = db.execute("SELECT generation FROM media WHERE library=? AND hash=? AND authorized=1", (library, file_hash)).fetchone()
             if not row or row[0] != generation:
                 return []
-            references = db.execute("""SELECT o.* FROM observations o JOIN media m
-                ON o.library=m.library AND o.hash=m.hash WHERE o.library=? AND o.model=? AND m.authorized=1""", (library, model)).fetchall()
-            refs = [(r["pc_id"], json.loads(r["vector"]), r["id"]) for r in references]
+            cache_key = (library, model)
+            with self._face_cache_lock:
+                cached_refs = self._face_ref_cache.get(cache_key)
+            if cached_refs is None:
+                references = db.execute("""SELECT o.id, o.hash, o.pc_id, o.vector FROM observations o JOIN media m
+                    ON o.library=m.library AND o.hash=m.hash WHERE o.library=? AND o.model=? AND m.authorized=1""", (library, model)).fetchall()
+                refs = [(r["pc_id"], json.loads(r["vector"]), r["id"], r["hash"]) for r in references]
+            else:
+                refs = list(cached_refs)
+            # Pre-pack NumPy matrix when available for fast exact cosine similarity on large galleries
+            use_numpy = _np is not None and len(refs) >= 16 and len({len(r[1]) for r in refs}) == 1
+            ref_matrix = _np.asarray([r[1] for r in refs], dtype=_np.float64) if use_numpy else None
+            ref_pcs = [r[0] for r in refs]
+            extra_refs = []
             output = []
             occupied = {}
             for observation in observations:
@@ -295,8 +327,16 @@ class PcStore:
                     pc_id = existing[0]
                 else:
                     scores = {}
-                    for pc, ref, ref_id in refs:
-                        scores.setdefault(pc, []).append(similarity(vector, ref))
+                    if use_numpy and ref_matrix is not None and ref_matrix.shape[1] == len(vector):
+                        q = _np.asarray(vector, dtype=_np.float64)
+                        dots = (ref_matrix @ q).tolist()
+                        for pc, score in zip(ref_pcs, dots):
+                            scores.setdefault(pc, []).append(score)
+                        for pc, ref_vec in extra_refs:
+                            scores.setdefault(pc, []).append(similarity(vector, ref_vec))
+                    else:
+                        for pc, ref_vec, _, _ in refs:
+                            scores.setdefault(pc, []).append(similarity(vector, ref_vec))
                     # Two views, where available, must support a match; one lucky outlier cannot merge relatives.
                     ranked = sorted(((sum(sorted(v, reverse=True)[:2]) / min(2, len(v)), pc) for pc, v in scores.items()), reverse=True)
                     certain = ranked and ranked[0][0] >= 0.62 and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 0.08)
@@ -306,15 +346,21 @@ class PcStore:
                     db.execute("INSERT OR IGNORE INTO people VALUES(?,?,?)", (library, pc_id, model))
                 obs.update(observation_id=obs_id, pc_person_id=pc_id, file_hash=file_hash, face_model_revision=model)
                 db.execute("INSERT OR REPLACE INTO observations VALUES(?,?,?,?,?,?,?)", (library, obs_id, file_hash, pc_id, model, canonical(obs), canonical(vector)))
-                refs.append((pc_id, vector, obs_id))
+                refs.append((pc_id, vector, obs_id, file_hash))
+                extra_refs.append((pc_id, vector))
                 occupied.setdefault(obs.get("timestamp_sec"), set()).add(pc_id)
                 output.append(obs)
             # Replace observations only for this model. Keep previous model results usable until a successful rebuild.
             keep = {o["observation_id"] for o in output}
-            for old in references:
-                if old["hash"] == file_hash and old["id"] not in keep:
-                    db.execute("DELETE FROM observations WHERE library=? AND id=?", (library, old["id"]))
+            filtered_refs = []
+            for pc_id, vec, rid, rhash in refs:
+                if rhash == file_hash and rid not in keep:
+                    db.execute("DELETE FROM observations WHERE library=? AND id=?", (library, rid))
+                else:
+                    filtered_refs.append((pc_id, vec, rid, rhash))
             self._bump_identity(db, library)
+        with self._face_cache_lock:
+            self._face_ref_cache[cache_key] = filtered_refs
         return self.annotate_faces(library, output)
 
     def people_updates(self, library, hashes=None):

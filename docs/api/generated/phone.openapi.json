@@ -1,0 +1,25 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AI Gallery PC Companion — HTTPS Sync API",
+    "version": "3.0.0"
+  },
+  "paths": {
+    "/health": {"get": {"summary": "Backend Health", "operationId": "backend_health_health_get", "responses": {"200": {"description": "Successful Response"}}}},
+    "/pair/exchange-pin": {"post": {"summary": "Pair Exchange Pin", "operationId": "pair_exchange_pin_pair_exchange_pin_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/handshake": {"post": {"summary": "Sync Handshake", "operationId": "sync_handshake_sync_handshake_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/batch-state": {"get": {"summary": "Sync Batch State", "operationId": "sync_batch_state_sync_batch_state_get", "parameters": [{"name": "batch_id", "in": "query", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/plan": {"post": {"summary": "Sync Plan", "operationId": "sync_plan_sync_plan_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/people": {"get": {"summary": "Sync People", "operationId": "sync_people_sync_people_get", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/identity-state": {"get": {"summary": "Sync Identity State", "operationId": "sync_identity_state_sync_identity_state_get", "parameters": [{"name": "entity", "in": "query", "schema": {"type": "string", "default": "people"}}, {"name": "after_id", "in": "query", "schema": {"type": "string", "default": ""}}, {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 200}}, {"name": "expected_version", "in": "query", "schema": {"type": ["integer", "null"]}}], "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/buffer": {"get": {"summary": "Sync Buffer", "operationId": "sync_buffer_sync_buffer_get", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/identity-decisions": {"post": {"summary": "Sync Identity Decisions", "operationId": "sync_identity_decisions_sync_identity_decisions_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/upload-drafts": {"post": {"summary": "Sync Upload Drafts", "operationId": "sync_upload_drafts_sync_upload_drafts_post", "parameters": [{"name": "X-Batch-Id", "in": "header", "required": true, "schema": {"type": "string"}}, {"name": "X-File-Hash", "in": "header", "required": true, "schema": {"type": "string"}}, {"name": "X-Byte-Offset", "in": "header", "schema": {"type": "integer", "default": 0}}, {"name": "X-Total-Bytes", "in": "header", "schema": {"type": "integer", "default": 0}}, {"name": "X-Payload-Sha256", "in": "header", "schema": {"type": "string"}}, {"name": "X-Input-Kind", "in": "header", "schema": {"type": "string", "default": "original"}}, {"name": "X-Source-File-Hash", "in": "header", "schema": {"type": "string"}}], "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/revoke-items": {"post": {"summary": "Sync Revoke Items", "description": "Revokes media hashes across the paired library and any open batches (batch_id optional).", "operationId": "sync_revoke_items_sync_revoke_items_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/upload-edits": {"post": {"summary": "Sync Upload Edits", "operationId": "sync_upload_edits_sync_upload_edits_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/trigger-upgrade": {"post": {"summary": "Sync Trigger Upgrade", "operationId": "sync_trigger_upgrade_sync_trigger_upgrade_post", "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/status": {"get": {"summary": "Sync Status", "description": "Returns batch state, overall progress, current_stage, completed_items, total_items, and live per-stage progress.", "operationId": "sync_status_sync_status_get", "parameters": [{"name": "batch_id", "in": "query", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/pull-delta": {"get": {"summary": "Sync Pull Delta", "operationId": "sync_pull_delta_sync_pull_delta_get", "parameters": [{"name": "batch_id", "in": "query", "required": true, "schema": {"type": "string"}}], "responses": {"200": {"description": "Successful Response"}}}},
+    "/sync/ack": {"post": {"summary": "Sync Ack", "operationId": "sync_ack_sync_ack_post", "responses": {"200": {"description": "Successful Response"}}}}
+  }
+}
