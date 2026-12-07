@@ -2,6 +2,7 @@ package com.example.data
 
 import androidx.room.withTransaction
 import com.example.data.db.AlbumSummary
+import com.example.data.db.AuthorizedPersonReferenceRow
 import com.example.data.db.ExcludedAlbumEntity
 import com.example.data.db.FaceCorrectionEntity
 import com.example.data.db.FaceEntity
@@ -14,7 +15,9 @@ import com.example.data.db.PairedPcEntity
 import com.example.data.db.PcPersonLinkEntity
 import com.example.data.db.PersonEditLogEntity
 import com.example.data.db.PersonEntity
+import com.example.data.db.PersonMergeEventEntity
 import com.example.data.db.PersonRejectionEntity
+import com.example.data.db.PersonSplitEventEntity
 import com.example.data.db.TimelineMediaItem
 import com.example.data.db.UncertainFaceReviewItem
 import com.example.data.db.VideoMomentEntity
@@ -47,6 +50,12 @@ data class PcObservationSample(
     val mobileUri: String?,
     val bboxNorm: FloatArray?,
     val startSec: Double = 0.0
+)
+
+data class ExternalDeletionResult(
+    val removedCopyCount: Int = 0,
+    val purgedMediaItemCount: Int = 0,
+    val purgedFileHashes: List<String> = emptyList()
 )
 
 /**
@@ -397,10 +406,189 @@ class GalleryRepository(val database: GalleryDatabase) {
         bumpLibraryRevision()
     }
 
+    /**
+     * Permanently deletes local metadata, FTS entries, faces, embeddings, video moments,
+     * memory notes, face corrections, and PC task history for photos/videos that were
+     * deleted by another app and are no longer available on the device.
+     *
+     * If another copy with the same SHA-256 hash still exists elsewhere on the phone,
+     * only the missing copy row is removed and the surviving item's FTS index is refreshed.
+     */
+    suspend fun purgeExternallyDeletedCopies(missingUris: List<String>): ExternalDeletionResult {
+        val uniqueUris = missingUris.distinct().filter { it.isNotBlank() }
+        if (uniqueUris.isEmpty()) return ExternalDeletionResult()
+
+        val purgedHashes = mutableListOf<String>()
+        var removedCopies = 0
+        var purgedItems = 0
+        val now = nowUtcIso()
+
+        database.withTransaction {
+            val affectedMediaIds = LinkedHashSet<Long>()
+            for (uri in uniqueUris) {
+                val copy = dao.getMediaCopyByUri(uri) ?: continue
+                copy.mediaId?.let { affectedMediaIds.add(it) }
+                removedCopies++
+            }
+            if (removedCopies == 0) return@withTransaction
+
+            uniqueUris.chunked(400).forEach { chunk ->
+                dao.deleteMediaCopiesByUris(chunk)
+            }
+
+            val db = database.openHelper.writableDatabase
+            val purgedHashSet = LinkedHashSet<String>()
+
+            for (mediaId in affectedMediaIds) {
+                val remainingCopies = dao.getCopiesForMedia(mediaId)
+                if (remainingCopies.isNotEmpty()) {
+                    // Another copy of this exact file still exists on device; keep item & refresh FTS
+                    rebuildFtsForMediaInTx(mediaId)
+                    continue
+                }
+
+                val item = dao.getMediaItemById(mediaId) ?: continue
+                val faces = dao.getFacesForMedia(mediaId)
+                if (faces.isNotEmpty()) {
+                    faces.map { it.id }.chunked(400).forEach { faceChunk ->
+                        dao.clearCoverFaceIds(faceChunk)
+                    }
+                }
+
+                // Remove FTS rows first, then delete MediaItem (cascades faces, moments, embeddings)
+                ftsManager.deleteAllForMedia(db, mediaId)
+                dao.deleteMediaItemById(mediaId)
+
+                // Clean up hash-keyed tables that do not carry a foreign key to media_items.id
+                val fileHash = item.fileHash
+                dao.deleteMemoryNoteByHash(fileHash)
+                dao.deletePendingManualCaptionsForHash(fileHash)
+                dao.deleteFaceCorrectionsForHash(fileHash)
+                dao.deleteTaskHistoryForHash(fileHash)
+                dao.deleteSyncUploadsForHash(fileHash)
+
+                purgedHashSet.add(fileHash)
+                purgedHashes.add(fileHash)
+                purgedItems++
+            }
+
+            // Scrub deleted file hashes out of pc_person_links sample previews & drop empty unnamed clusters
+            if (purgedHashSet.isNotEmpty()) {
+                val allLinks = dao.getAllPcPersonLinks()
+                for (link in allLinks) {
+                    val remainingFaces = dao.getFacesForPcGroup(link.pcId, link.pcPersonId)
+                        .count { it.reviewState != "rejected" }
+                    val existingSamples = runCatching { JSONArray(link.sampleObservationsJson) }
+                        .getOrDefault(JSONArray())
+                    val filteredSamples = JSONArray()
+                    var changed = false
+                    for (i in 0 until existingSamples.length()) {
+                        val obj = existingSamples.optJSONObject(i) ?: continue
+                        val sampleHash = obj.optString("file_hash", "")
+                        if (sampleHash in purgedHashSet) {
+                            changed = true
+                        } else {
+                            filteredSamples.put(obj)
+                        }
+                    }
+
+                    if (link.linkState == "unnamed" && remainingFaces == 0 && filteredSamples.length() == 0) {
+                        dao.deletePcPersonLink(link.pcId, link.pcPersonId)
+                    } else if (changed || link.observationCount != remainingFaces) {
+                        dao.upsertPcPersonLink(
+                            link.copy(
+                                observationCount = remainingFaces,
+                                sampleObservationsJson = filteredSamples.toString(),
+                                updatedAt = now
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        if (removedCopies > 0 || purgedItems > 0) {
+            bumpLibraryRevision()
+        }
+        return ExternalDeletionResult(
+            removedCopyCount = removedCopies,
+            purgedMediaItemCount = purgedItems,
+            purgedFileHashes = purgedHashes.distinct()
+        )
+    }
+
     // --- People, PC Person Links, Review & Full Undo ---
 
     private suspend fun nextEditSequenceInTx(): Long {
-        return (dao.getMaxFaceCorrectionEditSequence() ?: 0L) + 1L
+        val maxCorr = dao.getMaxFaceCorrectionEditSequence() ?: 0L
+        val maxMerge = dao.getMaxMergeEditSequence() ?: 0L
+        val maxSplit = dao.getMaxSplitEditSequence() ?: 0L
+        return maxOf(maxCorr, maxMerge, maxSplit) + 1L
+    }
+
+    suspend fun getMaxEditSequence(): Long {
+        val maxCorr = dao.getMaxFaceCorrectionEditSequence() ?: 0L
+        val maxMerge = dao.getMaxMergeEditSequence() ?: 0L
+        val maxSplit = dao.getMaxSplitEditSequence() ?: 0L
+        return maxOf(maxCorr, maxMerge, maxSplit)
+    }
+
+    /**
+     * One-shot startup People & Face ID bootstrap selector.
+     * Queries all authorized faces once, groups by named person, and selects up to [maxRefsPerPerson]
+     * (default 15) diverse high-quality faces using round-robin stratification across distinct
+     * `source_pc_person_id` clusters so merged people always contribute balanced references from
+     * every merged cluster while strictly excluding faces from excluded albums.
+     */
+    suspend fun selectStratifiedReferenceFaces(
+        maxRefsPerPerson: Int = 15,
+        allowedFileHashes: Set<String>? = null
+    ): Map<String, List<AuthorizedPersonReferenceRow>> {
+        val limit = maxRefsPerPerson.coerceIn(1, 30)
+        val allRows = dao.getAuthorizedFacesForBootstrap()
+        if (allRows.isEmpty()) return emptyMap()
+
+        val filtered = if (allowedFileHashes == null) {
+            allRows
+        } else {
+            allRows.filter { it.fileHash in allowedFileHashes }
+        }
+        val byPerson = filtered.groupBy { it.personUuid }
+        val result = LinkedHashMap<String, List<AuthorizedPersonReferenceRow>>(byPerson.size)
+
+        for ((personUuid, rows) in byPerson) {
+            // Deduplicate identical (fileHash, roundedSec) observations, keeping highest priority
+            val deduped = rows
+                .sortedWith(
+                    compareByDescending<AuthorizedPersonReferenceRow> { it.manualLock }
+                        .thenByDescending { it.qualityScore }
+                        .thenByDescending { it.capturedSortKey.orEmpty() }
+                )
+                .distinctBy { "${it.fileHash}::${(it.segmentTimeSec * 2.0).toLong()}" }
+
+            // Partition by source cluster (so merged people pull evenly from all absorbed clusters)
+            val clusterBuckets = deduped
+                .groupBy { it.sourcePcPersonId?.takeIf { s -> s.isNotBlank() } ?: "manual" }
+                .values
+                .sortedByDescending { bucket -> bucket.size }
+                .map { ArrayDeque(it) }
+
+            val picked = ArrayList<AuthorizedPersonReferenceRow>(min(limit, deduped.size))
+            while (picked.size < limit) {
+                var addedInRound = false
+                for (bucket in clusterBuckets) {
+                    if (picked.size >= limit) break
+                    val next = bucket.removeFirstOrNull() ?: continue
+                    picked.add(next)
+                    addedInRound = true
+                }
+                if (!addedInRound) break
+            }
+            if (picked.isNotEmpty()) {
+                result[personUuid] = picked
+            }
+        }
+        return result
     }
 
     suspend fun namePcPersonGroup(
@@ -570,12 +758,27 @@ class GalleryRepository(val database: GalleryDatabase) {
             dao.assignUnlockedFacesForPcGroup(pcId, pcPersonId, target.id)
             touchedMedia.forEach { rebuildFtsForMediaInTx(it) }
 
+            val mergeEventUuid = UUID.randomUUID().toString()
+            val mergeSeq = nextEditSequenceInTx()
+            dao.upsertPersonMergeEvent(
+                PersonMergeEventEntity(
+                    mergeEventUuid = mergeEventUuid,
+                    targetPersonUuid = target.personUuid,
+                    absorbedPersonUuidsJson = "[]",
+                    absorbedPcPersonIdsJson = JSONArray(listOf(pcPersonId)).toString(),
+                    editSequence = mergeSeq,
+                    reverted = false,
+                    createdAt = now
+                )
+            )
+
             val payload = JSONObject().apply {
                 put("pc_id", pcId)
                 put("pc_person_id", pcPersonId)
                 put("prev_link_state", prevLinkState)
                 put("prev_link_uuid", prevLinkUuid ?: JSONObject.NULL)
                 put("prev_link_rev", prevLinkRev)
+                put("merge_event_uuid", mergeEventUuid)
                 put("faces", prevFaces)
             }
             dao.insertEditLog(
@@ -611,6 +814,7 @@ class GalleryRepository(val database: GalleryDatabase) {
             }
             val groupFaces = dao.getFacesForPcGroup(pcId, pcPersonId)
             val prevFaces = JSONArray()
+            val movedFacesArr = JSONArray()
             val touchedMedia = mutableSetOf<Long>()
             val seqStart = nextEditSequenceInTx()
             var seqOffset = 0L
@@ -632,6 +836,13 @@ class GalleryRepository(val database: GalleryDatabase) {
                     )
                 )
                 dao.getMediaItemById(f.mediaId)?.let { media ->
+                    movedFacesArr.put(
+                        JSONObject().apply {
+                            put("file_hash", media.fileHash)
+                            put("segment_time_sec", f.startSec)
+                            put("bbox_norm", runCatching { JSONArray(f.bboxNormJson) }.getOrElse { JSONArray() })
+                        }
+                    )
                     dao.upsertFaceCorrection(
                         FaceCorrectionEntity(
                             correctionUuid = UUID.randomUUID().toString(),
@@ -651,12 +862,28 @@ class GalleryRepository(val database: GalleryDatabase) {
             }
             touchedMedia.forEach { rebuildFtsForMediaInTx(it) }
 
+            val splitEventUuid = UUID.randomUUID().toString()
+            dao.upsertPersonSplitEvent(
+                PersonSplitEventEntity(
+                    splitEventUuid = splitEventUuid,
+                    sourcePersonUuid = prevLinkUuid,
+                    sourcePcPersonId = pcPersonId,
+                    newPersonUuid = null,
+                    movedFacesJson = movedFacesArr.toString(),
+                    recheckUnlockedFaces = true,
+                    editSequence = seqStart + seqOffset,
+                    reverted = false,
+                    createdAt = now
+                )
+            )
+
             val payload = JSONObject().apply {
                 put("pc_id", pcId)
                 put("pc_person_id", pcPersonId)
                 put("prev_link_state", prevLinkState)
                 put("prev_link_uuid", prevLinkUuid ?: JSONObject.NULL)
                 put("prev_link_rev", prevLinkRev)
+                put("split_event_uuid", splitEventUuid)
                 put("faces", prevFaces)
             }
             dao.insertEditLog(
@@ -770,10 +997,13 @@ class GalleryRepository(val database: GalleryDatabase) {
             val sourcesSnapshot = JSONArray()
             val redirectedFacesSnapshot = JSONArray()
             val redirectedLinksSnapshot = JSONArray()
+            val absorbedPersonUuids = linkedSetOf<String>()
+            val absorbedPcPersonIds = linkedSetOf<String>()
             val touchedMediaIds = mutableSetOf<Long>()
 
             for (srcId in distinctSources) {
                 val src = dao.getPersonById(srcId) ?: continue
+                absorbedPersonUuids.add(src.personUuid)
                 src.displayName?.takeIf { it.isNotBlank() }?.let { mergedAliases.add(it) }
                 mergedAliases.addAll(parseAliases(src.aliasesJson))
 
@@ -794,6 +1024,7 @@ class GalleryRepository(val database: GalleryDatabase) {
 
                 val srcFaces = dao.getFacesForPerson(src.id)
                 for (f in srcFaces) {
+                    f.pcPersonId?.takeIf { it.isNotBlank() }?.let { absorbedPcPersonIds.add(it) }
                     redirectedFacesSnapshot.put(
                         JSONObject().apply {
                             put("face_id", f.id)
@@ -806,6 +1037,7 @@ class GalleryRepository(val database: GalleryDatabase) {
 
                 val srcLinks = dao.getPcLinksForPersonUuid(src.personUuid)
                 for (lnk in srcLinks) {
+                    absorbedPcPersonIds.add(lnk.pcPersonId)
                     redirectedLinksSnapshot.put(
                         JSONObject().apply {
                             put("pc_id", lnk.pcId)
@@ -829,10 +1061,25 @@ class GalleryRepository(val database: GalleryDatabase) {
             touchedMediaIds.addAll(dao.getMediaIdsForPerson(target.id))
             touchedMediaIds.forEach { rebuildFtsForMediaInTx(it) }
 
+            val mergeEventUuid = UUID.randomUUID().toString()
+            val mergeSeq = nextEditSequenceInTx()
+            dao.upsertPersonMergeEvent(
+                PersonMergeEventEntity(
+                    mergeEventUuid = mergeEventUuid,
+                    targetPersonUuid = target.personUuid,
+                    absorbedPersonUuidsJson = JSONArray(absorbedPersonUuids.toList()).toString(),
+                    absorbedPcPersonIdsJson = JSONArray(absorbedPcPersonIds.toList()).toString(),
+                    editSequence = mergeSeq,
+                    reverted = false,
+                    createdAt = now
+                )
+            )
+
             val payload = JSONObject().apply {
                 put("target_person_id", target.id)
                 put("target_prev_aliases", target.aliasesJson)
                 put("target_prev_rev", target.editRevision)
+                put("merge_event_uuid", mergeEventUuid)
                 put("sources", sourcesSnapshot)
                 put("faces", redirectedFacesSnapshot)
                 put("links", redirectedLinksSnapshot)
@@ -918,6 +1165,7 @@ class GalleryRepository(val database: GalleryDatabase) {
         database.withTransaction {
             val face = dao.getFaceById(faceId) ?: return@withTransaction
             val media = dao.getMediaItemById(face.mediaId) ?: return@withTransaction
+            val prevPerson = face.personId?.let { dao.getPersonById(it) }
             val targetPerson = targetPersonId?.let { dao.getPersonById(it) }
             val corrUuid = UUID.randomUUID().toString()
             val seq = nextEditSequenceInTx()
@@ -960,6 +1208,50 @@ class GalleryRepository(val database: GalleryDatabase) {
                     editSequence = seq
                 )
             )
+
+            // Moving a face away from a previously assigned person signals the PC to rebuild clean
+            // centroids and re-check unlocked faces in that mixed cluster.
+            if (prevPerson != null && prevPerson.id != targetPerson?.id) {
+                dao.updatePerson(prevPerson.copy(syncPending = true, updatedAt = now))
+                if (targetPerson != null) {
+                    val canonicalRej = PersonRejectionEntity.canonical(
+                        prevPerson.personUuid,
+                        targetPerson.personUuid,
+                        now
+                    )
+                    val alreadyRejected = dao.getAllPersonRejections().any {
+                        it.personAUuid == canonicalRej.personAUuid && it.personBUuid == canonicalRej.personBUuid
+                    }
+                    if (!alreadyRejected) {
+                        dao.insertPersonRejection(canonicalRej)
+                        prevPayload.put("added_rejection_a", canonicalRej.personAUuid)
+                        prevPayload.put("added_rejection_b", canonicalRej.personBUuid)
+                    }
+                }
+                val splitEventUuid = UUID.randomUUID().toString()
+                val movedArr = JSONArray().put(
+                    JSONObject().apply {
+                        put("file_hash", media.fileHash)
+                        put("segment_time_sec", face.startSec)
+                        put("bbox_norm", runCatching { JSONArray(face.bboxNormJson) }.getOrElse { JSONArray() })
+                    }
+                )
+                dao.upsertPersonSplitEvent(
+                    PersonSplitEventEntity(
+                        splitEventUuid = splitEventUuid,
+                        sourcePersonUuid = prevPerson.personUuid,
+                        sourcePcPersonId = face.pcPersonId,
+                        newPersonUuid = targetPerson?.personUuid,
+                        movedFacesJson = movedArr.toString(),
+                        recheckUnlockedFaces = true,
+                        editSequence = seq + 1L,
+                        reverted = false,
+                        createdAt = now
+                    )
+                )
+                prevPayload.put("split_event_uuid", splitEventUuid)
+            }
+
             rebuildFtsForMediaInTx(face.mediaId)
             dao.insertEditLog(
                 PersonEditLogEntity(
@@ -1121,6 +1413,10 @@ class GalleryRepository(val database: GalleryDatabase) {
                             )
                         )
                     }
+                    val mergeEventUuid = p.optString("merge_event_uuid", "")
+                    if (mergeEventUuid.isNotBlank()) {
+                        dao.markMergeEventReverted(mergeEventUuid, nextEditSequenceInTx())
+                    }
                     reverted = true
                 }
 
@@ -1198,6 +1494,10 @@ class GalleryRepository(val database: GalleryDatabase) {
                         )
                         touchedMedia.addAll(dao.getMediaIdsForPerson(targetId))
                     }
+                    val mergeEventUuid = p.optString("merge_event_uuid", "")
+                    if (mergeEventUuid.isNotBlank()) {
+                        dao.markMergeEventReverted(mergeEventUuid, nextEditSequenceInTx())
+                    }
                     reverted = true
                 }
 
@@ -1259,6 +1559,10 @@ class GalleryRepository(val database: GalleryDatabase) {
                         )
                         touchedMedia.add(f.mediaId)
                     }
+                    val splitEventUuid = p.optString("split_event_uuid", "")
+                    if (splitEventUuid.isNotBlank()) {
+                        dao.markSplitEventReverted(splitEventUuid, nextEditSequenceInTx())
+                    }
                     reverted = true
                 }
 
@@ -1290,6 +1594,15 @@ class GalleryRepository(val database: GalleryDatabase) {
                                 corr.copy(status = "reverted", updatedAt = now, editSequence = nextSeq)
                             )
                         }
+                    }
+                    val splitEventUuid = p.optString("split_event_uuid", "")
+                    if (splitEventUuid.isNotBlank()) {
+                        dao.markSplitEventReverted(splitEventUuid, nextEditSequenceInTx())
+                    }
+                    val rejA = p.optString("added_rejection_a", "")
+                    val rejB = p.optString("added_rejection_b", "")
+                    if (rejA.isNotBlank() && rejB.isNotBlank()) {
+                        dao.deletePersonRejection(rejA, rejB)
                     }
                     reverted = true
                 }

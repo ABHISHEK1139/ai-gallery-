@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import android.net.Uri
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,52 +9,50 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.MergeType
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PersonOff
+import androidx.compose.material.icons.filled.QuestionMark
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.outlined.People
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -65,441 +62,630 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.ImageLoader
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import coil.decode.VideoFrameDecoder
-import com.example.R
-import com.example.ai.OnDeviceAnalyzer
-import com.example.data.db.PersonRejectionEntity
+import coil.request.ImageRequest
+import com.example.data.GalleryRepository
+import com.example.data.db.PcPersonLinkEntity
+import com.example.data.db.PersonEntity
 import com.example.data.db.PersonWithCount
 import com.example.data.db.TimelineMediaItem
+import com.example.data.db.UncertainFaceReviewItem
 import com.example.domain.RelationshipRules
-import com.example.search.QueryParser
+import com.example.ui.GalleryViewModel
+import com.example.ui.theme.LocalGallerySemanticColors
 
 @Composable
 fun PeopleScreen(
-    people: List<PersonWithCount>,
-    onOpenPerson: (personId: Long) -> Unit,
-    onMergePeople: (targetId: Long, sourceIds: List<Long>) -> Unit,
-    onHidePerson: (personId: Long, hide: Boolean) -> Unit,
-    modifier: Modifier = Modifier
+    viewModel: GalleryViewModel,
+    onOpenPerson: (Long) -> Unit,
+    onOpenPcSync: () -> Unit
 ) {
-    var mergeMode by remember { mutableStateOf(false) }
-    val selectedForMerge = remember { mutableStateListOf<Long>() }
-    var showRareDrawer by remember { mutableStateOf(false) }
+    val confirmedPeople by viewModel.confirmedPeople.collectAsStateWithLifecycle()
+    val hiddenPeople by viewModel.hiddenPeople.collectAsStateWithLifecycle()
+    val unnamedGroups by viewModel.unnamedPcGroups.collectAsStateWithLifecycle()
+    val uncertainFaces by viewModel.uncertainFaces.collectAsStateWithLifecycle()
 
-    val mainPeople = remember(people) {
-        people.filter { !it.person.isIgnored && (!it.person.displayName.isNullOrBlank() || it.photoCount >= 2) }
-    }
-    val rareOrHidden = remember(people) {
-        people.filter { it.person.isIgnored || (it.person.displayName.isNullOrBlank() && it.photoCount < 2) }
-    }
+    var namingGroup by remember { mutableStateOf<PcPersonLinkEntity?>(null) }
+    var linkingGroup by remember { mutableStateOf<PcPersonLinkEntity?>(null) }
+    var showReviewDialog by remember { mutableStateOf(false) }
+    var showHiddenSection by remember { mutableStateOf(false) }
 
-    Column(modifier = modifier.fillMaxSize()) {
-        // Action header with Merge toggle
-        Row(
+    if (confirmedPeople.isEmpty() && unnamedGroups.isEmpty() && uncertainFaces.isEmpty() && hiddenPeople.isEmpty()) {
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = if (mergeMode) "Select 2+ people to merge" else "Family & Friends",
-                style = MaterialTheme.typography.titleMedium
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (mergeMode) {
-                    TextButton(onClick = {
-                        mergeMode = false
-                        selectedForMerge.clear()
-                    }) {
-                        Text("Cancel")
-                    }
-                    Button(
-                        enabled = selectedForMerge.size >= 2,
-                        onClick = {
-                            val target = selectedForMerge.first()
-                            val sources = selectedForMerge.drop(1)
-                            onMergePeople(target, sources)
-                            mergeMode = false
-                            selectedForMerge.clear()
-                        },
-                        modifier = Modifier.testTag("confirm_merge_people_button")
-                    ) {
-                        Text("Merge (${selectedForMerge.size})")
-                    }
-                } else if (mainPeople.size >= 2) {
-                    OutlinedButton(
-                        onClick = { mergeMode = true },
-                        modifier = Modifier.testTag("start_merge_people_button")
-                    ) {
-                        Icon(Icons.Filled.MergeType, contentDescription = stringResource(R.string.cd_merge_people), modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Merge")
-                    }
-                }
-            }
-        }
-
-        if (people.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(32.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Filled.Face,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(56.dp)
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = "No faces grouped yet",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Add photos with people or tag faces directly inside any photo. Recurring faces group automatically offline.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-        } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("people_grid")
-            ) {
-                items(mainPeople, key = { it.person.id }) { pwc ->
-                    val isSelected = pwc.person.id in selectedForMerge
-                    PersonAvatarTile(
-                        personWithCount = pwc,
-                        isSelected = isSelected,
-                        onClick = {
-                            if (mergeMode) {
-                                if (isSelected) selectedForMerge.remove(pwc.person.id)
-                                else selectedForMerge.add(pwc.person.id)
-                            } else {
-                                onOpenPerson(pwc.person.id)
-                            }
-                        }
-                    )
-                }
-
-                if (rareOrHidden.isNotEmpty()) {
-                    item(span = { GridItemSpan(3) }) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showRareDrawer = !showRareDrawer }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = "More / Rare & Hidden Faces (${rareOrHidden.size})",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Icon(
-                                    imageVector = if (showRareDrawer) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                    contentDescription = "Toggle rare faces"
-                                )
-                            }
-                        }
-                    }
-
-                    if (showRareDrawer) {
-                        items(rareOrHidden, key = { it.person.id }) { pwc ->
-                            PersonAvatarTile(
-                                personWithCount = pwc,
-                                isSelected = pwc.person.id in selectedForMerge,
-                                onClick = {
-                                    if (pwc.person.isIgnored) {
-                                        onHidePerson(pwc.person.id, false)
-                                    } else {
-                                        onOpenPerson(pwc.person.id)
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PersonAvatarTile(
-    personWithCount: PersonWithCount,
-    isSelected: Boolean,
-    onClick: () -> Unit
-) {
-    val p = personWithCount.person
-    Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .testTag("person_tile_${p.id}")
-    ) {
-        Box(
-            modifier = Modifier
-                .size(84.dp)
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primaryContainer)
-                .then(
-                    if (isSelected) Modifier.border(3.dp, MaterialTheme.colorScheme.primary, CircleShape)
-                    else Modifier
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            val cropFile = remember(personWithCount.coverCropPath) {
-                personWithCount.coverCropPath?.let { java.io.File(it) }?.takeIf { it.exists() }
-            }
-            val avatarModel: Any? = cropFile ?: personWithCount.coverUri?.let { Uri.parse(it) }
-            if (avatarModel != null) {
-                AsyncImage(
-                    model = avatarModel,
-                    contentDescription = p.displayName ?: "Unnamed person",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                val initial = p.displayName?.firstOrNull()?.uppercase() ?: "?"
-                Text(
-                    text = initial,
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            }
-            if (isSelected) {
-                Icon(
-                    imageVector = Icons.Filled.CheckCircle,
-                    contentDescription = "Selected for merge",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .size(24.dp)
-                        .background(MaterialTheme.colorScheme.surface, CircleShape)
-                )
-            }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = when {
-                p.isIgnored -> "${p.displayName ?: "Hidden"} (Hidden)"
-                !p.displayName.isNullOrBlank() -> p.displayName
-                else -> "Who is this?"
-            },
-            style = MaterialTheme.typography.titleSmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center
-        )
-        val sub = buildList {
-            p.relationship?.takeIf { it.isNotBlank() }?.let { add(it.replaceFirstChar { c -> c.uppercase() }) }
-            add("${personWithCount.photoCount}")
-        }.joinToString(" · ")
-        Text(
-            text = sub,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun PersonDetailScreen(
-    personWithCount: PersonWithCount?,
-    personPhotos: List<TimelineMediaItem>,
-    otherPeople: List<PersonWithCount>,
-    personRejections: List<PersonRejectionEntity> = emptyList(),
-    onBack: () -> Unit,
-    onSavePerson: (personId: Long, name: String, relationship: String?, isSelf: Boolean, aliases: List<String>) -> Unit,
-    onHidePerson: (personId: Long, hide: Boolean) -> Unit,
-    onRejectLookalike: (uuidA: String, uuidB: String) -> Unit,
-    onMergeWith: (targetId: Long, sourceId: Long) -> Unit,
-    onOpenMedia: (mediaId: Long) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val context = LocalContext.current
-    val videoImageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .components { add(VideoFrameDecoder.Factory()) }
-            .build()
-    }
-    if (personWithCount == null) {
-        Box(
-            modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing),
-            contentAlignment = Alignment.Center
+                .padding(horizontal = 28.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text("Person not found")
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(80.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer)
+            ) {
+                Icon(
+                    Icons.Outlined.People,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(38.dp)
+                )
+            }
+            Spacer(Modifier.height(20.dp))
+            Text(
+                text = "People appear after PC analysis",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onBackground
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = "Your Home PC groups faces across photos and videos. Once synced, you can name people, link groups, or correct matches right here.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(24.dp))
+            Button(
+                onClick = onOpenPcSync,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("people_empty_open_sync_button")
+            ) {
+                Icon(Icons.Filled.Computer, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Open PC & Sync")
+            }
         }
         return
     }
-    val person = personWithCount.person
-    var showEditorSheet by remember { mutableStateOf(person.displayName.isNullOrBlank()) }
 
-    val lookalikeCandidate = remember(otherPeople, person, personRejections) {
-        if (person.displayName.isNullOrBlank()) {
-            null
-        } else {
-            val rejectedPairs = personRejections.map { it.personAUuid to it.personBUuid }.toSet()
-            val myCentroid = OnDeviceAnalyzer.jsonToFloatArray(person.mobileCentroidJson)
-            otherPeople
-                .asSequence()
-                .filter { cand ->
-                    cand.person.id != person.id &&
-                        !cand.person.isIgnored &&
-                        cand.person.displayName.isNullOrBlank() &&
-                        cand.photoCount > 0 &&
-                        run {
-                            val (a, b) = if (person.personUuid < cand.person.personUuid) {
-                                person.personUuid to cand.person.personUuid
-                            } else {
-                                cand.person.personUuid to person.personUuid
-                            }
-                            (a to b) !in rejectedPairs
-                        }
-                }
-                .mapNotNull { cand ->
-                    val candCentroid = OnDeviceAnalyzer.jsonToFloatArray(cand.person.mobileCentroidJson)
-                    if (OnDeviceAnalyzer.isValidFaceDescriptor(myCentroid) &&
-                        OnDeviceAnalyzer.isValidFaceDescriptor(candCentroid)
+    LazyColumn(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("people_list")
+    ) {
+        // Review uncertain matches banner
+        if (uncertainFaces.isNotEmpty()) {
+            item {
+                val semantic = LocalGallerySemanticColors.current
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = semantic.warningContainer),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showReviewDialog = true }
+                        .testTag("people_review_uncertain_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        val sim = OnDeviceAnalyzer.cosineSimilarity(myCentroid!!, candCentroid!!)
-                        if (sim >= 0.93f) cand to sim else null
-                    } else {
-                        null
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Filled.QuestionMark,
+                                contentDescription = null,
+                                tint = semantic.warning
+                            )
+                            Column {
+                                Text(
+                                    text = "Review ${uncertainFaces.size} uncertain ${if (uncertainFaces.size == 1) "match" else "matches"}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Confirm or reject to improve future PC recognition",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        TextButton(onClick = { showReviewDialog = true }) {
+                            Text("Review")
+                        }
                     }
                 }
-                .maxByOrNull { it.second }
-                ?.first
+            }
+        }
+
+        // Needs a name (PC-discovered unnamed groups)
+        if (unnamedGroups.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Needs a name (${unnamedGroups.size})",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.testTag("people_needs_name_header")
+                )
+            }
+            items(unnamedGroups, key = { "${it.pcId}::${it.pcPersonId}" }) { group ->
+                UnnamedPcGroupCard(
+                    group = group,
+                    hasExistingPeople = confirmedPeople.isNotEmpty(),
+                    onName = { namingGroup = group },
+                    onLinkExisting = { linkingGroup = group },
+                    onDifferentPeople = { viewModel.splitPcPersonGroup(group.pcId, group.pcPersonId) },
+                    onHide = { viewModel.hidePcPersonGroup(group.pcId, group.pcPersonId) }
+                )
+            }
+        }
+
+        // Your people (named / confirmed)
+        if (confirmedPeople.isNotEmpty()) {
+            item {
+                Text(
+                    text = "Your people (${confirmedPeople.size})",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.testTag("people_confirmed_header")
+                )
+            }
+            items(confirmedPeople.chunked(2)) { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    pair.forEach { pwc ->
+                        PersonGridCard(
+                            personWithCount = pwc,
+                            onClick = { onOpenPerson(pwc.person.id) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+
+        // Hidden people toggle
+        if (hiddenPeople.isNotEmpty()) {
+            item {
+                OutlinedButton(
+                    onClick = { showHiddenSection = !showHiddenSection },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("people_toggle_hidden_button")
+                ) {
+                    Icon(Icons.Filled.VisibilityOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (showHiddenSection) "Hide hidden people (${hiddenPeople.size})"
+                        else "Show hidden people (${hiddenPeople.size})"
+                    )
+                }
+            }
+            if (showHiddenSection) {
+                items(hiddenPeople, key = { "hidden_${it.id}" }) { hidden ->
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = hidden.displayName ?: "Hidden person",
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            TextButton(onClick = { viewModel.hidePerson(hidden.id, hide = false) }) {
+                                Text("Unhide")
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.cd_back))
+    namingGroup?.let { group ->
+        NameOrEditPersonDialog(
+            title = "Name this person",
+            initialName = "",
+            initialRelationship = null,
+            initialIsSelf = false,
+            initialAliases = emptyList(),
+            onDismiss = { namingGroup = null },
+            onConfirm = { name, rel, isSelf, aliases ->
+                viewModel.namePcPersonGroup(group.pcId, group.pcPersonId, name, rel, isSelf, aliases)
+                namingGroup = null
             }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = person.displayName ?: "Who is this?",
-                    style = MaterialTheme.typography.titleLarge
-                )
-                val aliases = QueryParser.parseJsonStringList(person.aliasesJson)
-                if (aliases.isNotEmpty()) {
+        )
+    }
+
+    linkingGroup?.let { group ->
+        LinkToExistingPersonDialog(
+            people = confirmedPeople,
+            onDismiss = { linkingGroup = null },
+            onSelect = { targetId ->
+                viewModel.linkPcGroupToExistingPerson(group.pcId, group.pcPersonId, targetId)
+                linkingGroup = null
+            }
+        )
+    }
+
+    if (showReviewDialog) {
+        ReviewUncertainFacesDialog(
+            items = uncertainFaces,
+            people = confirmedPeople.map { it.person },
+            onApprove = { faceId -> viewModel.reviewUncertainFace(faceId, approve = true) },
+            onReject = { faceId -> viewModel.reviewUncertainFace(faceId, approve = false) },
+            onDismiss = { showReviewDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun UnnamedPcGroupCard(
+    group: PcPersonLinkEntity,
+    hasExistingPeople: Boolean,
+    onName: () -> Unit,
+    onLinkExisting: () -> Unit,
+    onDifferentPeople: () -> Unit,
+    onHide: () -> Unit
+) {
+    val context = LocalContext.current
+    val samples = remember(group.sampleObservationsJson) {
+        GalleryRepository.parseSampleObservations(group.sampleObservationsJson)
+    }
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("unnamed_group_card_${group.pcPersonId}")
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column {
                     Text(
-                        text = "Also searched as: ${aliases.take(5).joinToString(", ")}",
+                        text = "Found in ${group.observationCount} ${if (group.observationCount == 1) "item" else "items"}",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Discovered by your Home PC",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(
+                    onClick = onHide,
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.VisibilityOff,
+                        contentDescription = "Hide this group",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
-            IconButton(
-                onClick = { showEditorSheet = true },
-                modifier = Modifier.testTag("edit_person_button")
-            ) {
-                Icon(Icons.Filled.Edit, contentDescription = "Edit name and relationship")
-            }
-            IconButton(onClick = { onHidePerson(person.id, !person.isIgnored) }) {
-                Icon(Icons.Filled.VisibilityOff, contentDescription = "Hide person")
-            }
-        }
 
-        // Lookalike confirmation card with durable "No, different person" rejection
-        if (lookalikeCandidate != null) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text(
-                        text = "Is this also ${person.displayName}? (${lookalikeCandidate.photoCount} photos)",
-                        style = MaterialTheme.typography.titleSmall
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = { onMergeWith(person.id, lookalikeCandidate.person.id) }) {
-                            Text("Yes, Merge")
-                        }
-                        OutlinedButton(onClick = { onRejectLookalike(person.personUuid, lookalikeCandidate.person.personUuid) }) {
-                            Text("No, Different Person")
+            if (samples.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(samples.take(5)) { sample ->
+                        Box(
+                            modifier = Modifier
+                                .size(68.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (sample.mobileUri != null) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(Uri.parse(sample.mobileUri))
+                                        .crossfade(true)
+                                        .size(220)
+                                        .build(),
+                                    contentDescription = "Person sample photo",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Icon(Icons.Filled.Person, contentDescription = null)
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // Multi-date preview strip deduplicated by mediaId so multi-copy photos never appear twice
-        val uniquePersonPhotos = remember(personPhotos) {
-            personPhotos.distinctBy { it.item?.id ?: it.copy.mobileUri }
-        }
-        if (uniquePersonPhotos.isNotEmpty()) {
-            Text(
-                text = "Appearances (${uniquePersonPhotos.size})",
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-            )
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                contentPadding = PaddingValues(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxSize()
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                items(uniquePersonPhotos, key = { it.item?.id ?: it.copy.mobileUri }) { entry ->
-                    Box(
+                Button(
+                    onClick = onName,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("name_group_button_${group.pcPersonId}")
+                ) {
+                    Text("Name")
+                }
+                if (hasExistingPeople) {
+                    OutlinedButton(
+                        onClick = onLinkExisting,
                         modifier = Modifier
-                            .aspectRatio(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { entry.item?.id?.let(onOpenMedia) }
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("link_group_button_${group.pcPersonId}")
                     ) {
-                        AsyncImage(
-                            model = Uri.parse(entry.copy.mobileUri),
-                            imageLoader = videoImageLoader,
-                            contentDescription = "Photo of ${person.displayName ?: "person"}",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
+                        Text("Same person")
+                    }
+                }
+            }
+            TextButton(
+                onClick = onDifferentPeople,
+                modifier = Modifier.testTag("split_group_button_${group.pcPersonId}")
+            ) {
+                Icon(Icons.Filled.PersonOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Different people")
+            }
+        }
+    }
+}
+
+@Composable
+private fun PersonGridCard(
+    personWithCount: PersonWithCount,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val semantic = LocalGallerySemanticColors.current
+    val person = personWithCount.person
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = modifier
+            .clickable(onClick = onClick)
+            .testTag("person_card_${person.id}")
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(88.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                contentAlignment = Alignment.Center
+            ) {
+                if (personWithCount.coverUri != null) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(Uri.parse(personWithCount.coverUri))
+                            .crossfade(true)
+                            .size(260)
+                            .build(),
+                        contentDescription = person.displayName ?: "Person",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(
+                        Icons.Filled.Person,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(38.dp)
+                    )
+                }
+            }
+            Text(
+                text = person.displayName ?: "Unnamed",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = buildString {
+                    append("${personWithCount.mediaCount} items")
+                    person.relationship?.takeIf { it.isNotBlank() }?.let { append(" · $it") }
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (person.syncPending) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = semantic.warningContainer
+                ) {
+                    Text(
+                        text = "Waiting to sync",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = semantic.warning,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PersonDetailScreen(
+    personId: Long,
+    viewModel: GalleryViewModel,
+    onBack: () -> Unit,
+    onOpenViewer: (List<TimelineMediaItem>, Int, Double?) -> Unit
+) {
+    val allPeople by viewModel.confirmedPeople.collectAsStateWithLifecycle()
+    val personWithCount = allPeople.firstOrNull { it.person.id == personId }
+    val person = personWithCount?.person
+    val mediaItems by remember(personId) { viewModel.observePersonItems(personId) }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+
+    var showEditDialog by remember { mutableStateOf(false) }
+    var showMergeDialog by remember { mutableStateOf(false) }
+    var showDifferentDialog by remember { mutableStateOf(false) }
+
+    val otherPeople = remember(allPeople, personId) {
+        allPeople.filter { it.person.id != personId }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("person_detail_back_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                    Column {
+                        Text(
+                            text = person?.displayName ?: "Person",
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${mediaItems.size} photos & videos",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = { showEditDialog = true },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("person_detail_edit_button")
+                ) {
+                    Icon(Icons.Filled.Edit, contentDescription = "Edit person name and relationship")
+                }
+            }
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            if (person != null) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item {
+                        OutlinedButton(
+                            onClick = { showEditDialog = true },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("person_action_rename")
+                        ) {
+                            Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Edit name")
+                        }
+                    }
+                    if (otherPeople.isNotEmpty()) {
+                        item {
+                            OutlinedButton(
+                                onClick = { showMergeDialog = true },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("person_action_merge")
+                            ) {
+                                Icon(Icons.Filled.MergeType, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Merge")
+                            }
+                        }
+                        item {
+                            OutlinedButton(
+                                onClick = { showDifferentDialog = true },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("person_action_different")
+                            ) {
+                                Icon(Icons.Filled.PersonOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Not same person")
+                            }
+                        }
+                    }
+                    item {
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.hidePerson(person.id, hide = true)
+                                onBack()
+                            },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("person_action_hide")
+                        ) {
+                            Icon(Icons.Filled.VisibilityOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Hide")
+                        }
+                    }
+                }
+            }
+
+            if (mediaItems.isEmpty()) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = "No visible photos or videos for this person yet.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    contentPadding = PaddingValues(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    itemsIndexed(mediaItems, key = { _, it -> it.copy.mobileUri }) { idx, item ->
+                        PhotoGridTile(
+                            item = item,
+                            isSelected = false,
+                            inSelectionMode = false,
+                            onClick = { onOpenViewer(mediaItems, idx, null) },
+                            onLongClick = {}
                         )
                     }
                 }
@@ -507,100 +693,250 @@ fun PersonDetailScreen(
         }
     }
 
-    if (showEditorSheet) {
-        ModalBottomSheet(onDismissRequest = { showEditorSheet = false }) {
-            PersonEditorSheetContent(
-                initialName = person.displayName.orEmpty(),
-                initialRelationship = person.relationship,
-                initialIsSelf = person.isSelf,
-                initialAliases = QueryParser.parseJsonStringList(person.aliasesJson),
-                onSave = { name, rel, isSelf, aliases ->
-                    onSavePerson(person.id, name, rel, isSelf, aliases)
-                    showEditorSheet = false
-                },
-                onCancel = { showEditorSheet = false }
-            )
-        }
+    if (showEditDialog && person != null) {
+        NameOrEditPersonDialog(
+            title = "Edit person",
+            initialName = person.displayName.orEmpty(),
+            initialRelationship = person.relationship,
+            initialIsSelf = person.isSelf,
+            initialAliases = GalleryRepository.parseAliases(person.aliasesJson),
+            onDismiss = { showEditDialog = false },
+            onConfirm = { name, rel, isSelf, aliases ->
+                viewModel.renameOrUpdatePerson(person.id, name, rel, isSelf, aliases)
+                showEditDialog = false
+            }
+        )
+    }
+
+    if (showMergeDialog && person != null) {
+        LinkToExistingPersonDialog(
+            title = "Merge another person into ${person.displayName ?: "this person"}",
+            people = otherPeople,
+            onDismiss = { showMergeDialog = false },
+            onSelect = { sourceId ->
+                viewModel.mergePeople(person.id, listOf(sourceId))
+                showMergeDialog = false
+            }
+        )
+    }
+
+    if (showDifferentDialog && person != null) {
+        LinkToExistingPersonDialog(
+            title = "Keep separate from...",
+            people = otherPeople,
+            onDismiss = { showDifferentDialog = false },
+            onSelect = { otherId ->
+                viewModel.markDifferentPeople(person.id, otherId)
+                showDifferentDialog = false
+            }
+        )
     }
 }
 
 @Composable
-fun PersonEditorSheetContent(
+private fun NameOrEditPersonDialog(
+    title: String,
     initialName: String,
     initialRelationship: String?,
     initialIsSelf: Boolean,
     initialAliases: List<String>,
-    onSave: (name: String, relationship: String?, isSelf: Boolean, aliases: List<String>) -> Unit,
-    onCancel: () -> Unit
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, relationship: String?, isSelf: Boolean, aliases: List<String>) -> Unit
 ) {
     var name by remember { mutableStateOf(initialName) }
     var selectedRel by remember { mutableStateOf(initialRelationship) }
-    var isSelf by remember { mutableStateOf(initialIsSelf) }
-    var aliasesText by remember { mutableStateOf(initialAliases.joinToString(", ")) }
+    var aliasInput by remember { mutableStateOf(initialAliases.joinToString(", ")) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .imePadding()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Text(
-            text = "Name & Family Relationship",
-            style = MaterialTheme.typography.titleLarge
-        )
-        OutlinedTextField(
-            value = name,
-            onValueChange = { name = it },
-            label = { Text("Display Name (e.g. Ananya, Rohan, Kabir)") },
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("person_name_input")
-        )
-        Text(
-            text = "Relationship (auto-adds Hinglish & regional aliases)",
-            style = MaterialTheme.typography.labelLarge
-        )
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(RelationshipRules.PRESETS.size) { idx ->
-                val preset = RelationshipRules.PRESETS[idx]
-                FilterChip(
-                    selected = selectedRel == preset.key,
-                    onClick = {
-                        selectedRel = preset.key
-                        isSelf = preset.isSelf
-                        val merged = (aliasesText.split(",").map { it.trim() }.filter { it.isNotBlank() } + preset.defaultAliases).distinct()
-                        aliasesText = merged.joinToString(", ")
-                    },
-                    label = { Text(preset.label) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("person_name_input")
+                )
+                Text(
+                    text = "Relationship (optional)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(RelationshipRules.PRESETS.take(10)) { preset ->
+                        FilterChip(
+                            selected = selectedRel.equals(preset.key, ignoreCase = true),
+                            onClick = {
+                                selectedRel = if (selectedRel.equals(preset.key, ignoreCase = true)) null else preset.key
+                            },
+                            label = { Text(preset.label) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = aliasInput,
+                    onValueChange = { aliasInput = it },
+                    label = { Text("Nicknames (comma-separated)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
-        }
-        OutlinedTextField(
-            value = aliasesText,
-            onValueChange = { aliasesText = it },
-            label = { Text("Also Known As (e.g. didi, sis, दीदी)") },
-            modifier = Modifier.fillMaxWidth()
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
-        ) {
-            TextButton(onClick = onCancel) { Text("Cancel") }
-            Spacer(Modifier.width(8.dp))
+        },
+        confirmButton = {
             Button(
-                enabled = name.isNotBlank(),
                 onClick = {
-                    val aliases = aliasesText.split(",").map { it.trim() }.filter { it.isNotBlank() }
-                    onSave(name.trim(), selectedRel, isSelf, aliases)
+                    val aliases = aliasInput.split(",").map { it.trim() }.filter { it.isNotBlank() }
+                    val isSelf = initialIsSelf || selectedRel.equals("me", ignoreCase = true)
+                    onConfirm(name.trim(), selectedRel, isSelf, aliases)
                 },
-                modifier = Modifier.testTag("save_person_button")
+                enabled = name.isNotBlank(),
+                modifier = Modifier.testTag("person_dialog_save_button")
             ) {
                 Text("Save")
             }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
         }
-        Spacer(Modifier.height(16.dp))
+    )
+}
+
+@Composable
+private fun LinkToExistingPersonDialog(
+    people: List<PersonWithCount>,
+    onDismiss: () -> Unit,
+    onSelect: (Long) -> Unit,
+    title: String = "Choose person"
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.height(260.dp)
+            ) {
+                items(people, key = { it.person.id }) { pwc ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { onSelect(pwc.person.id) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = pwc.person.displayName ?: "Unnamed",
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            Text(
+                                text = "${pwc.mediaCount} items",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun ReviewUncertainFacesDialog(
+    items: List<UncertainFaceReviewItem>,
+    people: List<PersonEntity>,
+    onApprove: (Long) -> Unit,
+    onReject: (Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val current = items.firstOrNull()
+    val suggestedPerson = current?.let { item ->
+        people.firstOrNull {
+            it.personUuid == item.face.suggestedPersonUuid || it.id == item.face.personId
+        }
     }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (current != null) "Is this ${suggestedPerson?.displayName ?: "this person"}?"
+                else "All caught up"
+            )
+        },
+        text = {
+            if (current == null) {
+                Text("No uncertain matches left to review.")
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(Uri.parse(current.mobileUri))
+                            .crossfade(true)
+                            .size(480)
+                            .build(),
+                        contentDescription = "Uncertain face preview",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1.2f)
+                            .clip(RoundedCornerShape(14.dp))
+                    )
+                    Text(
+                        text = "${items.size} remaining · Your answer locks this match",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (current != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { onReject(current.face.id) },
+                        modifier = Modifier.testTag("review_reject_button")
+                    ) {
+                        Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("No")
+                    }
+                    Button(
+                        onClick = { onApprove(current.face.id) },
+                        modifier = Modifier.testTag("review_approve_button")
+                    ) {
+                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Yes")
+                    }
+                }
+            } else {
+                Button(onClick = onDismiss) { Text("Done") }
+            }
+        },
+        dismissButton = {
+            if (current != null) {
+                TextButton(onClick = onDismiss) { Text("Later") }
+            }
+        }
+    )
 }

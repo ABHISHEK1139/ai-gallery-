@@ -2,8 +2,6 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.os.Environment
-import android.os.StatFs
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -11,65 +9,47 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AddPhotoAlternate
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Face
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.PauseCircle
-import androidx.compose.material.icons.filled.PhoneAndroid
-import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
-import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Sync
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -77,303 +57,112 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.example.R
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ai.EmbeddingModelStatus
-import com.example.data.RestorePreview
-import com.example.data.db.PairedPcEntity
-import com.example.data.prefs.OperatingMode
-import com.example.data.prefs.UserPreferences
-import com.example.domain.LibraryQualityCounts
-import com.example.domain.SettingsConflictGuard
-import com.example.sync.PcCompanionScriptGenerator
-import com.example.sync.PinCertificateProbe
-import com.example.ui.SyncUiState
+import com.example.data.prefs.AppThemeMode
+import com.example.media.MediaAccessLevel
+import com.example.sync.PcConnectionUiState
+import com.example.ui.GalleryViewModel
+import com.example.ui.theme.LocalGallerySemanticColors
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun SettingsScreen(
-    preferences: UserPreferences,
-    libraryCount: Int,
-    pickerGrantCount: Int,
-    embeddedMediaCount: Int,
-    qualityCounts: LibraryQualityCounts = LibraryQualityCounts(),
-    modeTransitionNotice: String? = null,
-    embeddingModelStatus: EmbeddingModelStatus,
-    pairedPcs: List<PairedPcEntity>,
-    syncState: SyncUiState,
-    isLocalIndexingRunning: Boolean = false,
-    restorePreview: RestorePreview?,
+fun PcSyncControlCenterScreen(
+    viewModel: GalleryViewModel,
     onBack: () -> Unit,
-    onSelectMode: (OperatingMode) -> Unit,
-    onDismissModeTransitionNotice: () -> Unit = {},
-    onToggleEasyView: () -> Unit,
-    onTogglePauseLocalIndexing: () -> Unit = {},
-    onToggleVisual: (Boolean) -> Unit,
-    onToggleFaces: (Boolean) -> Unit,
-    onAnalyzePendingNow: () -> Unit,
-    onDownloadEmbeddingModel: () -> Unit,
-    onRemoveEmbeddingModel: () -> Unit,
-    onOpenPairPc: () -> Unit,
-    onTriggerSync: (PairedPcEntity) -> Unit,
-    onRetryProxyTransfer: (PairedPcEntity) -> Unit = onTriggerSync,
-    onSendOriginalForProxyFailures: (PairedPcEntity, Set<String>) -> Unit = { _, _ -> },
-    onDismissProxyFailures: () -> Unit = {},
-    onPauseSync: () -> Unit,
-    onUpdateAutoSync: (PairedPcEntity, Boolean) -> Unit,
-    onUpdateVideoMode: (PairedPcEntity, String) -> Unit,
-    onForgetPc: (String) -> Unit,
-    onExportBackupJson: suspend () -> String,
-    onPreviewRestoreJson: (String) -> Unit,
-    onApplyRestore: () -> Unit,
-    onDismissRestore: () -> Unit,
-    onAddMorePhotos: () -> Unit,
-    modifier: Modifier = Modifier
+    onChooseAlbums: () -> Unit,
+    onExportCompanionScript: () -> Unit
 ) {
+    val pcSyncUi by viewModel.pcSyncUi.collectAsStateWithLifecycle()
+    val pairedPcs by viewModel.pairedPcs.collectAsStateWithLifecycle()
+    val syncCounts by viewModel.syncCounts.collectAsStateWithLifecycle()
+    val pinProbe by viewModel.activePinProbe.collectAsStateWithLifecycle()
+    val pinPcName by viewModel.activePinPcName.collectAsStateWithLifecycle()
+    val semantic = LocalGallerySemanticColors.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    val freeSpaceGb = remember {
-        try {
-            val stat = StatFs(Environment.getDataDirectory().path)
-            (stat.availableBytes / (1024.0 * 1024.0 * 1024.0))
-        } catch (_: Exception) {
-            0.0
-        }
+    var showQrScanner by remember { mutableStateOf(false) }
+    var showPinDialog by remember { mutableStateOf(false) }
+    var pinHost by remember { mutableStateOf("") }
+    var pinPort by remember { mutableStateOf("8765") }
+    var pinCode by remember { mutableStateOf("") }
+    var pinName by remember { mutableStateOf("Home PC") }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) showQrScanner = true
+        else viewModel.showMessage("Camera permission is needed to scan the PC QR code. You can also pair with a PIN.")
     }
 
-    var fileIoError by remember { mutableStateOf<String?>(null) }
-
-    val exportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                try {
-                    val json = onExportBackupJson()
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(json.toByteArray(Charsets.UTF_8))
-                        } ?: throw IllegalStateException("Could not open backup destination.")
-                    }
-                } catch (e: Exception) {
-                    fileIoError = "Backup export failed: ${e.localizedMessage ?: "unable to write file."}"
-                }
-            }
-        }
-    }
-
-    val importLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                try {
-                    val raw = withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                    }
-                    if (!raw.isNullOrBlank()) {
-                        onPreviewRestoreJson(raw)
-                    } else {
-                        fileIoError = "Selected backup file is empty or unreadable."
-                    }
-                } catch (e: Exception) {
-                    fileIoError = "Could not read backup file: ${e.localizedMessage ?: "unknown error."}"
-                }
-            }
-        }
-    }
-
-    val exportPcScriptLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/x-python")
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                try {
-                    withContext(Dispatchers.IO) {
-                        val script = PcCompanionScriptGenerator.generateRunnablePythonServer(context)
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(script.toByteArray(Charsets.UTF_8))
-                        } ?: throw IllegalStateException("Could not open script destination.")
-                    }
-                } catch (e: Exception) {
-                    fileIoError = "Could not save PC companion script: ${e.localizedMessage ?: "unable to write file."}"
-                }
-            }
-        }
-    }
-
-    fileIoError?.let { errMsg ->
-        AlertDialog(
-            onDismissRequest = { fileIoError = null },
-            title = { Text("File Operation Failed") },
-            text = { Text(errMsg) },
-            confirmButton = {
-                TextButton(onClick = { fileIoError = null }) { Text("OK") }
-            }
-        )
-    }
-
-    var architectureTab by remember { mutableIntStateOf(0) }
-    var showArchitectureDetails by remember { mutableStateOf(false) }
-    var showDeleteOptionalPackDialog by remember { mutableStateOf(false) }
-    var showPcSetupGuideDialog by remember { mutableStateOf(false) }
-
-    val orderedModes = remember {
-        listOf(OperatingMode.PHONE_ONLY, OperatingMode.HYBRID, OperatingMode.PC_ASSISTED)
-    }
-
-    val networkStatus = remember(preferences.operatingMode, embeddingModelStatus.isInstalled, embeddingModelStatus.isDownloading) {
-        SettingsConflictGuard.checkNetwork(context)
-    }
-    val conflictState = remember(
-        preferences.operatingMode,
-        networkStatus,
-        embeddingModelStatus.isInstalled,
-        embeddingModelStatus.isDownloading,
-        pairedPcs
-    ) {
-        SettingsConflictGuard.resolve(
-            mode = preferences.operatingMode,
-            network = networkStatus,
-            isOptionalPackInstalled = embeddingModelStatus.isInstalled,
-            isOptionalPackDownloading = embeddingModelStatus.isDownloading,
-            pairedPcs = pairedPcs
-        )
-    }
+    val primaryPc = pairedPcs.firstOrNull()
 
     Scaffold(
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("settings_screen"),
-        contentWindowInsets = WindowInsets.safeDrawing,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "Settings",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.cd_back)
-                        )
-                    }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("pc_sync_back_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
-            )
+                Text("PC & Sync", style = MaterialTheme.typography.titleLarge)
+            }
         }
     ) { innerPadding ->
         LazyColumn(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(innerPadding)
+                .testTag("pc_sync_scroll")
         ) {
-            // 1. Clean Library Header Card
+            // 1. Truthful 7-State Status Hero Card
             item {
-                val heroGradient = Brush.linearGradient(
-                    colors = listOf(
-                        MaterialTheme.colorScheme.primaryContainer,
-                        MaterialTheme.colorScheme.secondaryContainer
-                    )
-                )
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .background(heroGradient)
-                            .padding(horizontal = 18.dp, vertical = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "$libraryCount Memories",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            val folderHint = if (preferences.connectedFolderUris.isNotEmpty()) {
-                                "${preferences.connectedFolderUris.size} folder(s) · "
-                            } else ""
-                            Text(
-                                text = "${folderHint}100% private · ${"%.1f".format(freeSpaceGb)} GB free",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.82f)
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        FilledTonalButton(
-                            onClick = onAddMorePhotos,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
-                        ) {
-                            Icon(Icons.Filled.AddPhotoAlternate, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Add", maxLines = 1, softWrap = false)
-                        }
-                    }
+                val (badgeColor, badgeBg) = when (pcSyncUi.uiState) {
+                    PcConnectionUiState.UP_TO_DATE -> semantic.ready to semantic.readyContainer
+                    PcConnectionUiState.NO_PC_CONNECTED -> MaterialTheme.colorScheme.outline to MaterialTheme.colorScheme.surfaceContainerHigh
+                    PcConnectionUiState.CLEANUP_PENDING, PcConnectionUiState.PC_AVAILABLE -> semantic.warning to semantic.warningContainer
+                    else -> MaterialTheme.colorScheme.primary to MaterialTheme.colorScheme.primaryContainer
                 }
-            }
-
-            // 2. Clean Smart Search Card (Simple Mode + Optional Pack)
-            item {
-                OutlinedCard(
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    colors = CardDefaults.outlinedCardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                    ),
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -384,761 +173,312 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            SettingsIconBadge(
-                                icon = Icons.Filled.AutoAwesome,
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                iconTint = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(46.dp)
+                                    .clip(CircleShape)
+                                    .background(badgeBg)
+                            ) {
+                                Icon(
+                                    imageVector = when (pcSyncUi.uiState) {
+                                        PcConnectionUiState.UP_TO_DATE -> Icons.Filled.CheckCircle
+                                        PcConnectionUiState.NO_PC_CONNECTED -> Icons.Filled.CloudOff
+                                        else -> Icons.Filled.Computer
+                                    },
+                                    contentDescription = null,
+                                    tint = badgeColor
+                                )
+                            }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Smart Search",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold
+                                    text = pcSyncUi.uiState.title,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("pc_sync_state_title")
                                 )
                                 Text(
-                                    text = "Choose where photos are organized",
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = pcSyncUi.statusSubtitle,
+                                    style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
 
-                        // 3-way Mode Selector
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            orderedModes.forEachIndexed { index, mode ->
-                                val shortLabel = when (mode) {
-                                    OperatingMode.PHONE_ONLY -> "Phone"
-                                    OperatingMode.HYBRID -> "Hybrid"
-                                    OperatingMode.PC_ASSISTED -> "PC First"
-                                }
-                                SegmentedButton(
-                                    selected = preferences.operatingMode == mode,
-                                    onClick = { onSelectMode(mode) },
-                                    shape = SegmentedButtonDefaults.itemShape(index, orderedModes.size),
-                                    modifier = Modifier.testTag("mode_option_${mode.key}")
+                        // Honest disconnect message while PC is still processing
+                        if (pcSyncUi.disconnectedWhileProcessing) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = semantic.warningContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    Icon(Icons.Filled.Warning, contentDescription = null, tint = semantic.warning)
                                     Text(
-                                        text = shortLabel,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        style = MaterialTheme.typography.labelLarge
+                                        text = "Your PC is processing the received items. Reconnect to collect results.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                             }
                         }
 
-                        Text(
-                            text = preferences.operatingMode.subtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-
-                        // Post-Setup Mode Transition Notice (only appears right after changing mode)
-                        modeTransitionNotice?.let { notice ->
-                            Surface(
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("mode_transition_notice")
+                        // Contextual Primary Actions
+                        if (primaryPc == null) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                Button(
+                                    onClick = {
+                                        val hasCam = ContextCompat.checkSelfPermission(
+                                            context, Manifest.permission.CAMERA
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (hasCam) showQrScanner = true
+                                        else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("pc_sync_scan_qr_button")
                                 ) {
-                                    Text(
-                                        text = notice,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    TextButton(onClick = onDismissModeTransitionNotice) {
-                                        Text("OK")
+                                    Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Scan QR")
+                                }
+                                OutlinedButton(
+                                    onClick = { showPinDialog = true },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("pc_sync_enter_pin_button")
+                                ) {
+                                    Icon(Icons.Filled.Pin, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Use PIN")
+                                }
+                            }
+                        } else {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (pcSyncUi.isSyncing) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.pauseSync() },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("pc_sync_pause_button")
+                                    ) {
+                                        Icon(Icons.Filled.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Pause transfer")
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = { viewModel.syncNow(primaryPc.pcId) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(48.dp)
+                                            .testTag("pc_sync_now_button")
+                                    ) {
+                                        Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Sync now")
+                                    }
+                                }
+                                if (syncCounts.failedCount > 0) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.retryFailedItems() },
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .testTag("pc_sync_retry_failed_button")
+                                    ) {
+                                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Retry (${syncCounts.failedCount})")
                                     }
                                 }
                             }
                         }
+                    }
+                }
+            }
 
-                        // Compact Quality Strip (only shown once the user has photos)
-                        if (libraryCount > 0) {
+            // 2. Waiting / Processing / Ready Summary Cards
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SyncCountCard("Waiting", syncCounts.waitingCount, Modifier.weight(1f))
+                    SyncCountCard("Processing", syncCounts.processingCount, Modifier.weight(1f))
+                    SyncCountCard("Ready", syncCounts.readyCount, Modifier.weight(1f))
+                }
+            }
+
+            // 3. Separate Transfer Progress vs 4-Stage PC Analysis Progress
+            if (pcSyncUi.isSyncing || pcSyncUi.uiState in setOf(
+                    PcConnectionUiState.TRANSFERRING,
+                    PcConnectionUiState.ANALYZING_ON_PC,
+                    PcConnectionUiState.RECEIVING_RESULTS
+                )
+            ) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text("Transfer progress", style = MaterialTheme.typography.titleSmall)
+                            LinearProgressIndicator(
+                                progress = { pcSyncUi.transferFraction.coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            HorizontalDivider()
+                            Text("PC analysis stages", style = MaterialTheme.typography.titleSmall)
+                            StageProgressRow("People", pcSyncUi.stageProgress.peopleFraction)
+                            StageProgressRow("Scenes", pcSyncUi.stageProgress.scenesFraction)
+                            StageProgressRow("Text", pcSyncUi.stageProgress.textFraction)
+                            StageProgressRow("Subtitles", pcSyncUi.stageProgress.subtitlesFraction)
+                        }
+                    }
+                }
+            }
+
+            // 4. Discovered Local PCs on Wi-Fi
+            if (pcSyncUi.discoveredPcs.isNotEmpty() && primaryPc == null) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text("Found on your Wi-Fi", style = MaterialTheme.typography.titleMedium)
+                            pcSyncUi.discoveredPcs.forEach { host ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column {
+                                        Text(host.serviceName, style = MaterialTheme.typography.bodyLarge)
+                                        Text(
+                                            "${host.host}:${host.port}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            pinHost = host.host
+                                            pinPort = host.port.toString()
+                                            pinName = host.serviceName
+                                            showPinDialog = true
+                                        }
+                                    ) {
+                                        Text("Pair")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Connected PC Preferences (Auto-sync, Video quality, Choose albums, Forget PC)
+            if (primaryPc != null) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            Text(primaryPc.pcName, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "${primaryPc.hostHint}:${primaryPc.port}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Auto-sync while charging", style = MaterialTheme.typography.bodyLarge)
+                                    Text(
+                                        "Sync new items automatically on local Wi-Fi while plugged in",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = primaryPc.autoSyncWhileCharging,
+                                    onCheckedChange = { viewModel.setAutoSyncWhileCharging(primaryPc.pcId, it) },
+                                    modifier = Modifier.testTag("pc_sync_auto_charging_switch")
+                                )
+                            }
+
+                            HorizontalDivider()
+                            Text("Video transfer size", style = MaterialTheme.typography.bodyLarge)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = primaryPc.videoUploadMode != "original",
+                                    onClick = { viewModel.setVideoUploadMode(primaryPc.pcId, "proxy_720p") },
+                                    label = { Text("Faster 720p copy") }
+                                )
+                                FilterChip(
+                                    selected = primaryPc.videoUploadMode == "original",
+                                    onClick = { viewModel.setVideoUploadMode(primaryPc.pcId, "original") },
+                                    label = { Text("Original video") }
+                                )
+                            }
+
+                            HorizontalDivider()
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                QualityTierBadge(
-                                    label = "PC HD",
-                                    count = qualityCounts.pcHdCount,
-                                    highlighted = qualityCounts.pcHdCount > 0,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                QualityTierBadge(
-                                    label = "On Phone",
-                                    count = qualityCounts.mobileDraftCount,
-                                    highlighted = false,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                QualityTierBadge(
-                                    label = "Waiting",
-                                    count = qualityCounts.pendingCount,
-                                    highlighted = false,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                        // Clean 1-row Optional Enhanced Search Pack (Official Google Online Download Only)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Enhanced Search Pack",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = if (embeddingModelStatus.isInstalled) {
-                                        "Installed · ${embeddingModelStatus.installedSizeMb} MB"
-                                    } else {
-                                        "Official Google download · ~485 MB"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Spacer(Modifier.width(10.dp))
-                            if (!embeddingModelStatus.isDownloading) {
-                                if (embeddingModelStatus.isInstalled) {
-                                    OutlinedButton(
-                                        enabled = conflictState.canDeleteOptionalPack,
-                                        onClick = { showDeleteOptionalPackDialog = true },
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                        modifier = Modifier.testTag("delete_embeddinggemma_button")
-                                    ) {
-                                        Text("Delete", maxLines = 1, softWrap = false)
-                                    }
-                                } else {
-                                    FilledTonalButton(
-                                        enabled = conflictState.canDownloadOptionalPackOnline,
-                                        onClick = onDownloadEmbeddingModel,
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                                        modifier = Modifier.testTag("download_embeddinggemma_button")
-                                    ) {
-                                        Icon(Icons.Filled.Download, null, Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Download", maxLines = 1, softWrap = false)
-                                    }
-                                }
-                            }
-                        }
-
-                        if (embeddingModelStatus.isDownloading) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(
-                                    text = embeddingModelStatus.statusMessage,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                LinearProgressIndicator(
-                                    progress = { embeddingModelStatus.downloadProgress },
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                        } else {
-                            conflictState.onlineDownloadBlockedReason?.let {
-                                Text(
-                                    text = "Offline — connect to Wi-Fi to download from Google.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            conflictState.wifiWarningForDownload?.let {
-                                Text(
-                                    text = "On mobile data — Wi-Fi recommended (~485 MB).",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.tertiary
-                                )
-                            }
-                        }
-
-                        if (qualityCounts.pendingCount > 0 && !isLocalIndexingRunning && !preferences.localIndexingPaused) {
-                            FilledTonalButton(
-                                onClick = onAnalyzePendingNow,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(Icons.Filled.PlayArrow, null, Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Analyze ${qualityCounts.pendingCount} Waiting Items", maxLines = 1, softWrap = false)
-                            }
-                        }
-
-                        // Paused PC notice when user switched to Phone Only after pairing a PC
-                        conflictState.pcPausedInPhoneOnlyNotice?.let {
-                            Text(
-                                text = "Home PC sync is paused in Phone mode.",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 3. Clean Home PC Card (ONLY visible in Hybrid & PC First modes!)
-            if (conflictState.showPcCompanionSection) {
-                item {
-                    OutlinedCard(
-                        shape = RoundedCornerShape(24.dp),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        colors = CardDefaults.outlinedCardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                        ),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                SettingsIconBadge(
-                                    icon = Icons.Filled.Computer,
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    iconTint = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Home PC",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = "Upgrades captions, video subtitles & faces over local Wi-Fi.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            if (pairedPcs.isEmpty()) {
-                                ResponsiveActionPair(
-                                    first = { btnMod ->
-                                        Button(
-                                            onClick = onOpenPairPc,
-                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                                            modifier = btnMod.testTag("settings_pair_pc_button")
-                                        ) {
-                                            Icon(Icons.Filled.QrCodeScanner, null, Modifier.size(18.dp))
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(
-                                                text = "Pair PC",
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    },
-                                    second = { btnMod ->
-                                        OutlinedButton(
-                                            onClick = { showPcSetupGuideDialog = true },
-                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                                            modifier = btnMod.testTag("pc_setup_guide_button")
-                                        ) {
-                                            Text(
-                                                text = "Setup Guide",
-                                                maxLines = 1,
-                                                softWrap = false,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                )
-                            } else {
-                                pairedPcs.forEach { pc ->
-                                    if (pc.certMismatchBlocked) {
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.errorContainer,
-                                            shape = RoundedCornerShape(12.dp),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(10.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Icon(
-                                                    Icons.Filled.Warning,
-                                                    null,
-                                                    tint = MaterialTheme.colorScheme.onErrorContainer,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
-                                                Spacer(Modifier.width(8.dp))
-                                                Text(
-                                                    text = "PC security changed. Re-pair before syncing.",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onErrorContainer
-                                                )
-                                            }
-                                        }
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = pc.pcName,
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                text = if (pc.lastSyncUtc != null) {
-                                                    "Last synced ${pc.lastSyncedCount} items"
-                                                } else "Ready to sync over Wi-Fi",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        TextButton(onClick = { onForgetPc(pc.pcId) }) {
-                                            Text("Forget")
-                                        }
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "Auto-sync while charging",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        Switch(
-                                            enabled = !pc.certMismatchBlocked,
-                                            checked = pc.autoSyncWhileCharging && !pc.certMismatchBlocked,
-                                            onCheckedChange = { onUpdateAutoSync(pc, it) }
-                                        )
-                                    }
-
-                                    if (syncState.isSyncing && syncState.progress != null) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Text(syncState.progress.phaseLabel, style = MaterialTheme.typography.labelMedium)
-                                            LinearProgressIndicator(
-                                                progress = {
-                                                    ((syncState.progress.transferFraction + syncState.progress.processingFraction) / 2f)
-                                                        .coerceIn(0f, 1f)
-                                                },
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        }
-                                    }
-
-                                    if (syncState.proxyFailures.isNotEmpty() && syncState.proxyFailurePcId == pc.pcId) {
-                                        Surface(
-                                            color = MaterialTheme.colorScheme.errorContainer,
-                                            shape = RoundedCornerShape(14.dp),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Column(
-                                                modifier = Modifier.padding(12.dp),
-                                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Text(
-                                                    text = "720p smaller transfer failed for ${syncState.proxyFailures.size} video(s)",
-                                                    style = MaterialTheme.typography.labelLarge,
-                                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                                Text(
-                                                    text = syncState.proxyFailures.take(2).joinToString(", ") { it.displayName } +
-                                                        " — paused instead of uploading full originals automatically.",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onErrorContainer
-                                                )
-                                                ResponsiveActionPair(
-                                                    first = { m ->
-                                                        Button(
-                                                            onClick = { onRetryProxyTransfer(pc) },
-                                                            modifier = m.testTag("retry_proxy_transfer_button")
-                                                        ) {
-                                                            Text("Retry smaller transfer", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                        }
-                                                    },
-                                                    second = { m ->
-                                                        OutlinedButton(
-                                                            onClick = {
-                                                                val hashes = syncState.proxyFailures.map { it.fileHash }.toSet()
-                                                                onSendOriginalForProxyFailures(pc, hashes)
-                                                            },
-                                                            modifier = m.testTag("send_original_override_button")
-                                                        ) {
-                                                            Text("Send original", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                        }
-                                                    }
-                                                )
-                                                TextButton(
-                                                    onClick = onDismissProxyFailures,
-                                                    modifier = Modifier.align(Alignment.End)
-                                                ) {
-                                                    Text("Dismiss")
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    ResponsiveActionPair(
-                                        first = { btnMod ->
-                                            Button(
-                                                enabled = !syncState.isSyncing && !pc.certMismatchBlocked,
-                                                onClick = { onTriggerSync(pc) },
-                                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                                                modifier = btnMod.testTag("sync_now_button")
-                                            ) {
-                                                Icon(Icons.Filled.Sync, null, Modifier.size(18.dp))
-                                                Spacer(Modifier.width(6.dp))
-                                                Text(
-                                                    text = "Sync Now",
-                                                    maxLines = 1,
-                                                    softWrap = false,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        },
-                                        second = { btnMod ->
-                                            if (syncState.isSyncing) {
-                                                OutlinedButton(
-                                                    onClick = onPauseSync,
-                                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                                                    modifier = btnMod
-                                                ) {
-                                                    Text("Pause", maxLines = 1, softWrap = false)
-                                                }
-                                            } else {
-                                                OutlinedButton(
-                                                    onClick = { showPcSetupGuideDialog = true },
-                                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                                                    modifier = btnMod.testTag("pc_setup_guide_button")
-                                                ) {
-                                                    Text("Setup Guide", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                                                }
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4. Clean Display & Backup Group
-            item {
-                OutlinedCard(
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    colors = CardDefaults.outlinedCardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onToggleEasyView() }
-                                .padding(horizontal = 18.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            SettingsIconBadge(
-                                icon = Icons.Filled.ViewAgenda,
-                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                iconTint = MaterialTheme.colorScheme.onTertiaryContainer
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Large Layout",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = "Bigger photos & easier buttons",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = preferences.easyViewEnabled,
-                                onCheckedChange = { onToggleEasyView() },
-                                modifier = Modifier.testTag("settings_easy_view_switch")
-                            )
-                        }
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 18.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                        )
-
-                        // Pause Local Indexing toggle (saves battery & keeps phone smooth while in active use)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onTogglePauseLocalIndexing() }
-                                .padding(horizontal = 18.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            SettingsIconBadge(
-                                icon = Icons.Filled.PauseCircle,
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                iconTint = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Pause Local Indexing",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    text = if (preferences.localIndexingPaused) {
-                                        "Paused — turn off to resume organizing photos"
-                                    } else {
-                                        "Pause phone AI work while using your phone"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = preferences.localIndexingPaused,
-                                onCheckedChange = { onTogglePauseLocalIndexing() },
-                                modifier = Modifier.testTag("settings_pause_local_indexing_switch")
-                            )
-                        }
-
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 18.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                        )
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 18.dp, vertical = 14.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                SettingsIconBadge(
-                                    icon = Icons.Filled.Security,
-                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                    iconTint = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "Backup & Restore",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = "Save people names & memory notes",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                            ResponsiveActionPair(
-                                first = { btnMod ->
-                                    FilledTonalButton(
-                                        onClick = { exportLauncher.launch("ai_gallery_people_notes_backup.json") },
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                                        modifier = btnMod.testTag("export_backup_button")
-                                    ) {
-                                        Icon(Icons.Filled.Backup, null, Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Back Up", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                                    }
-                                },
-                                second = { btnMod ->
-                                    OutlinedButton(
-                                        onClick = { importLauncher.launch(arrayOf("application/json", "text/plain")) },
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                                        modifier = btnMod.testTag("restore_backup_button")
-                                    ) {
-                                        Icon(Icons.Filled.Restore, null, Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Restore", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 5. Collapsed Advanced & Technical Details Drawer (Hidden by default so normal users see ZERO jargon)
-            item {
-                OutlinedCard(
-                    shape = RoundedCornerShape(20.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
-                    colors = CardDefaults.outlinedCardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { showArchitectureDetails = !showArchitectureDetails }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Tune,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                                Text(
-                                    text = "Advanced & AI Details",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                            Icon(
-                                imageVector = if (showArchitectureDetails) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                                contentDescription = if (showArchitectureDetails) "Collapse" else "Expand"
-                            )
-                        }
-
-                        AnimatedVisibility(visible = showArchitectureDetails) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Text(
-                                    text = "RAM: ~${embeddingModelStatus.deviceRamGb} GB · Indexed: $embeddedMediaCount/$libraryCount · Folders: ${preferences.connectedFolderUris.size}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-
-                                // Power-user actions tucked cleanly inside Advanced (full-width so labels never collapse)
                                 OutlinedButton(
-                                    onClick = { exportPcScriptLauncher.launch("ai_gallery_pc_companion.py") },
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                                    onClick = onChooseAlbums,
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("export_pc_script_button")
+                                        .weight(1f)
+                                        .height(48.dp)
+                                        .testTag("pc_sync_choose_albums_button")
                                 ) {
-                                    Text("Export Home PC App", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
-                                }
-
-                                OutlinedButton(
-                                    onClick = onAnalyzePendingNow,
-                                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp))
+                                    Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Re-run Offline Indexing", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                    Text("Choose albums")
                                 }
-
-                                if (conflictState.showPcCompanionSection && pairedPcs.isNotEmpty()) {
-                                    pairedPcs.forEach { pc ->
-                                        val modeTitle = if (pairedPcs.size > 1) {
-                                            "PC Video Transfer Mode (${pc.pcName})"
-                                        } else {
-                                            "PC Video Transfer Mode"
-                                        }
-                                        Text(
-                                            text = modeTitle,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                                            SegmentedButton(
-                                                selected = pc.videoUploadMode == "original",
-                                                onClick = { onUpdateVideoMode(pc, "original") },
-                                                shape = SegmentedButtonDefaults.itemShape(0, 2)
-                                            ) {
-                                                Text("Original", style = MaterialTheme.typography.labelMedium)
-                                            }
-                                            SegmentedButton(
-                                                selected = pc.videoUploadMode == "proxy_720p",
-                                                onClick = { onUpdateVideoMode(pc, "proxy_720p") },
-                                                shape = SegmentedButtonDefaults.itemShape(1, 2)
-                                            ) {
-                                                Text("720p Proxy", style = MaterialTheme.typography.labelMedium)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                                TabRow(
-                                    selectedTabIndex = architectureTab,
-                                    containerColor = MaterialTheme.colorScheme.surface
+                                OutlinedButton(
+                                    onClick = { viewModel.forgetPc(primaryPc.pcId) },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("pc_sync_forget_button")
                                 ) {
-                                    Tab(
-                                        selected = architectureTab == 0,
-                                        onClick = { architectureTab = 0 },
-                                        text = { Text("Phone", style = MaterialTheme.typography.labelMedium) },
-                                        modifier = Modifier.testTag("ai_tab_phone")
-                                    )
-                                    Tab(
-                                        selected = architectureTab == 1,
-                                        onClick = { architectureTab = 1 },
-                                        text = { Text("PC", style = MaterialTheme.typography.labelMedium) },
-                                        modifier = Modifier.testTag("ai_tab_pc")
-                                    )
-                                    Tab(
-                                        selected = architectureTab == 2,
-                                        onClick = { architectureTab = 2 },
-                                        text = { Text("Sync", style = MaterialTheme.typography.labelMedium) },
-                                        modifier = Modifier.testTag("ai_tab_sync")
-                                    )
-                                }
-
-                                Column(
-                                    modifier = Modifier.padding(bottom = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    when (architectureTab) {
-                                        0 -> {
-                                            AiRoleRow("Core AI (Always On)", "ML Kit Latin + Devanagari OCR, Face/Smile clustering, Scene tags, NOAA Solar & SQLite FTS.")
-                                            AiRoleRow("Optional Pack (~485 MB)", "EmbeddingGemma 2 740M (LiteRT-LM) for offline cross-language semantic search.")
-                                        }
-                                        1 -> {
-                                            AiRoleRow("google/embeddinggemma-2", "Shared multimodal vector space matching Android's revision.")
-                                            AiRoleRow("Faster-Whisper (Large-v3-Turbo GPU / Small CPU)", "Timestamped Hindi, Hinglish & English video subtitles.")
-                                            AiRoleRow("PaddleOCR (English + Hindi)", "Local bill, receipt, and signboard text extraction.")
-                                        }
-                                        else -> {
-                                            AiRoleRow("Local Wi-Fi Only", "mDNS discovery + TLS SHA-256 pinning. Zero cloud.")
-                                            AiRoleRow("Upgrade-Only Rule", "Phone Drafts upgrade to PC HD; switching to Phone Only never downgrades PC HD.")
-                                            AiRoleRow("User Edits Protected", "People names, face locks & memory notes always survive upgrades.")
-                                        }
-                                    }
+                                    Icon(Icons.Filled.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Forget")
                                 }
                             }
                         }
@@ -1146,433 +486,553 @@ fun SettingsScreen(
                 }
             }
 
-            item { Spacer(Modifier.height(16.dp)) }
-        }
-    }
-
-    // Restore Preview Dialog (linked vs waiting-for-originals counts BEFORE applying)
-    if (restorePreview != null) {
-        AlertDialog(
-            onDismissRequest = onDismissRestore,
-            title = { Text("Preview Restore (v${restorePreview.formatVersion})") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("• People profiles to restore: ${restorePreview.peopleCount}")
-                    Text("• Memory notes linked to local photos: ${restorePreview.notesLinkedCount}")
-                    Text("• Notes waiting for originals: ${restorePreview.notesWaitingForOriginals}")
-                    Text("• Face corrections linked: ${restorePreview.correctionsLinkedCount}")
-                    Text("• Face corrections waiting: ${restorePreview.correctionsWaitingForOriginals}")
-                    if (restorePreview.captionsLinkedCount > 0 || restorePreview.captionsWaitingForOriginals > 0) {
-                        Text("• Spoken captions linked: ${restorePreview.captionsLinkedCount}")
-                        Text("• Spoken captions waiting: ${restorePreview.captionsWaitingForOriginals}")
-                    }
-                    Text(
-                        text = "Newer local edits and cleared notes on this phone are always preserved.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            },
-            confirmButton = {
-                Button(onClick = onApplyRestore) { Text("Apply Restore") }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismissRestore) { Text("Cancel") }
-            }
-        )
-    }
-
-    // Confirmation dialog for deleting optional EmbeddingGemma 2 740M pack (Core AI remains protected!)
-    if (showDeleteOptionalPackDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteOptionalPackDialog = false },
-            title = { Text("Delete Optional 740M Pack?") },
-            text = {
-                Text(
-                    text = "This removes embeddinggemma-2-740m.litertlm (~${embeddingModelStatus.installedSizeMb.coerceAtLeast(485)} MB) to free phone storage.\n\nYour Core Phone AI (OCR bills/signboards, face & smile grouping, scene tags, FTS search) and any PC-synced search vectors stay intact, and you can re-install this pack anytime."
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteOptionalPackDialog = false
-                        onRemoveEmbeddingModel()
-                    }
+            // 6. Export Companion Script
+            item {
+                OutlinedButton(
+                    onClick = onExportCompanionScript,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("pc_sync_export_script_button")
                 ) {
-                    Text("Delete Optional Pack")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteOptionalPackDialog = false }) {
-                    Text("Keep")
+                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Export Home PC companion script")
                 }
             }
-        )
+        }
     }
 
-    // Complete Home PC Companion Installation & Setup Guide Dialog
-    if (showPcSetupGuideDialog) {
+    // QR Scanner Dialog
+    if (showQrScanner) {
         AlertDialog(
-            onDismissRequest = { showPcSetupGuideDialog = false },
-            title = { Text("Home PC Setup") },
+            onDismissRequest = { showQrScanner = false },
+            title = { Text("Scan PC pairing QR") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "1. Tap Export PC App and copy ai_gallery_pc_companion.py to your Windows, Mac, or Linux PC.",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Text(
-                        text = "2. Run: python ai_gallery_pc_companion.py\nIt sets up its own private environment automatically (no manual pip commands) and opens the PC Dashboard in your browser.",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Text(
-                        text = "3. In the PC Dashboard, click Install Recommended (~4 GB) or pick individual AI models, and click + Add Phone for yourself, your sister, or your mom (every phone stays private & isolated).",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showPcSetupGuideDialog = false
-                        exportPcScriptLauncher.launch("ai_gallery_pc_companion.py")
-                    }
-                ) {
-                    Text("Export PC App", maxLines = 1, softWrap = false)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPcSetupGuideDialog = false }) {
-                    Text("Close", maxLines = 1, softWrap = false)
-                }
-            }
-        )
-    }
-}
-
-@Composable
-private fun HeroMetricPill(
-    label: String,
-    value: String,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
-        shape = RoundedCornerShape(14.dp),
-        modifier = modifier
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
-@Composable
-private fun SettingsIconBadge(
-    icon: ImageVector,
-    containerColor: androidx.compose.ui.graphics.Color,
-    iconTint: androidx.compose.ui.graphics.Color
-) {
-    Box(
-        modifier = Modifier
-            .size(40.dp)
-            .clip(CircleShape)
-            .background(containerColor),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = iconTint,
-            modifier = Modifier.size(20.dp)
-        )
-    }
-}
-
-@Composable
-private fun AiRoleRow(
-    model: String,
-    role: String
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(
-            text = model,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.primary
-        )
-        Text(
-            text = role,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-}
-
-@Composable
-fun PcPairingScreen(
-    syncState: SyncUiState,
-    onBack: () -> Unit,
-    onStartDiscovery: () -> Unit,
-    onStopDiscovery: () -> Unit,
-    onSubmitQrPayload: (String) -> Boolean,
-    onProbePinCertificate: (host: String, port: Int, pin: String) -> Unit,
-    onConfirmPinPairing: (PinCertificateProbe, String) -> Unit,
-    onDismissPinProbe: () -> Unit,
-    onPostPairingConsent: (PairedPcEntity, Boolean) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var selectedTab by remember { mutableIntStateOf(0) }
-    var manualQrText by remember { mutableStateOf("") }
-    var pinHost by remember { mutableStateOf("") }
-    var pinPort by remember { mutableStateOf("8765") }
-    var pinCode by remember { mutableStateOf("") }
-    var pcNickname by remember { mutableStateOf("Family-PC") }
-
-    var hasCameraPerm by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        )
-    }
-    val cameraPermLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted -> hasCameraPerm = granted }
-
-    LaunchedEffect(Unit) { onStartDiscovery() }
-    DisposableEffect(Unit) { onDispose { onStopDiscovery() } }
-
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.cd_back))
-            }
-            Text("Pair with Windows PC", style = MaterialTheme.typography.titleLarge)
-        }
-
-        // Local mDNS discovery strip
-        if (syncState.discoveredHosts.isNotEmpty()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Text("Found on your Wi-Fi:", style = MaterialTheme.typography.labelLarge)
-                    syncState.discoveredHosts.forEach { host ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    pinHost = host.host
-                                    pinPort = host.port.toString()
-                                    pcNickname = host.serviceName
-                                    selectedTab = 1
-                                }
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.Filled.Computer, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("${host.serviceName} (${host.host}:${host.port})")
-                        }
-                    }
-                }
-            }
-        }
-
-        TabRow(selectedTabIndex = selectedTab) {
-            Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("Scan QR Code") })
-            Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("6-Digit PIN") })
-        }
-
-        if (selectedTab == 0) {
-            if (hasCameraPerm) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp)
+                        .height(280.dp)
+                        .clip(RoundedCornerShape(14.dp))
                 ) {
                     QrCameraScannerPreview(
                         lifecycleOwner = lifecycleOwner,
-                        onQrScanned = { raw -> onSubmitQrPayload(raw) }
+                        onQrScanned = { raw ->
+                            val ok = viewModel.pairFromQrPayload(raw)
+                            if (ok) showQrScanner = false
+                            ok
+                        }
                     )
                 }
-            } else {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(16.dp)) {
-                        Text("Scan QR shown in AI Gallery PC Helper", style = MaterialTheme.typography.titleSmall)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "QR pairing automatically locks the encrypted TLS certificate fingerprint so your photos never travel unencrypted on shared Wi-Fi.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Button(onClick = { cameraPermLauncher.launch(Manifest.permission.CAMERA) }) {
-                            Text("Enable Camera for QR")
-                        }
-                    }
-                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showQrScanner = false }) { Text("Cancel") }
             }
-
-            OutlinedTextField(
-                value = manualQrText,
-                onValueChange = { manualQrText = it },
-                label = { Text("Or paste QR pairing code") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Button(
-                enabled = manualQrText.isNotBlank(),
-                onClick = { onSubmitQrPayload(manualQrText) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("submit_manual_qr_button")
-            ) {
-                Text("Pair Using Code")
-            }
-        } else {
-            OutlinedTextField(
-                value = pcNickname,
-                onValueChange = { pcNickname = it },
-                label = { Text("PC Name (e.g. Family-PC)") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = pinHost,
-                    onValueChange = { pinHost = it },
-                    label = { Text("PC IP Address (e.g. 192.168.1.12)") },
-                    singleLine = true,
-                    modifier = Modifier.weight(2f)
-                )
-                OutlinedTextField(
-                    value = pinPort,
-                    onValueChange = { pinPort = it },
-                    label = { Text("Port") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            OutlinedTextField(
-                value = pinCode,
-                onValueChange = { pinCode = it.filter { ch -> ch.isDigit() }.take(6) },
-                label = { Text("6-Digit PIN shown on PC") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-            syncState.pinProbeError?.let { err ->
-                Text(text = err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-            }
-            Button(
-                enabled = pinHost.isNotBlank() && pinCode.length == 6,
-                onClick = { onProbePinCertificate(pinHost, pinPort.toIntOrNull() ?: 8765, pinCode) },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("verify_pin_cert_button")
-            ) {
-                Text("Verify PC Certificate & Pair")
-            }
-        }
+        )
     }
 
-    // First-Contact PIN Certificate SAS Confirmation Dialog
-    syncState.pendingPinProbe?.let { probe ->
+    // PIN Pairing Input Dialog
+    if (showPinDialog && pinProbe == null) {
         AlertDialog(
-            onDismissRequest = onDismissPinProbe,
-            title = { Text("Verify Security Code on PC") },
+            onDismissRequest = { showPinDialog = false },
+            title = { Text("Pair with Home PC PIN") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Check that this exact 8-character security code is shown in your Windows PC Helper window:")
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = pinName,
+                        onValueChange = { pinName = it },
+                        label = { Text("PC name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = pinHost,
+                        onValueChange = { pinHost = it },
+                        label = { Text("Local IP or hostname (e.g. 192.168.1.24)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = pinPort,
+                            onValueChange = { pinPort = it.filter(Char::isDigit) },
+                            label = { Text("Port") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = pinCode,
+                            onValueChange = { pinCode = it },
+                            label = { Text("6-digit PIN") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val port = pinPort.toIntOrNull() ?: 8765
+                        viewModel.probePinPairing(pinHost, port, pinCode, pinName)
+                        showPinDialog = false
+                    },
+                    enabled = pinHost.isNotBlank() && pinCode.isNotBlank()
+                ) {
+                    Text("Verify PC")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPinDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    // SAS Fingerprint Verification Confirmation Dialog
+    pinProbe?.let { probe ->
+        AlertDialog(
+            onDismissRequest = { viewModel.cancelPinProbe() },
+            title = { Text("Confirm security code") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Make sure this code matches what is shown on $pinPcName:")
                     Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
                         shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
                             text = probe.sasCode,
-                            style = MaterialTheme.typography.headlineMedium,
-                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(14.dp)
+                            modifier = Modifier.padding(16.dp)
                         )
                     }
                     Text(
-                        text = "Certificate SHA-256: ${probe.certSha256Hex.take(24)}...",
+                        text = "${probe.host}:${probe.port}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             },
             confirmButton = {
-                Button(onClick = { onConfirmPinPairing(probe, pcNickname) }) {
-                    Text("Codes Match — Trust PC")
+                Button(onClick = { viewModel.confirmPinPairing() }) {
+                    Text("Codes match, connect")
                 }
             },
             dismissButton = {
-                TextButton(onClick = onDismissPinProbe) { Text("Cancel") }
+                TextButton(onClick = { viewModel.cancelPinProbe() }) { Text("Cancel") }
             }
         )
     }
+}
 
-    // Separate Post-Pairing Auto-Sync Consent Dialog (Pairing NEVER auto-enables background uploads!)
-    syncState.postPairingConsentPc?.let { pairedPc ->
+@Composable
+private fun SyncCountCard(label: String, count: Int, modifier: Modifier = Modifier) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = "$count",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun StageProgressRow(label: String, fraction: Float) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(label, style = MaterialTheme.typography.bodySmall)
+            Text(
+                "${(fraction.coerceIn(0f, 1f) * 100).toInt()}%",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        LinearProgressIndicator(
+            progress = { fraction.coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    viewModel: GalleryViewModel,
+    onBack: () -> Unit,
+    onOpenPcSync: () -> Unit,
+    onOpenAlbums: () -> Unit,
+    onOpenRecentlyRemoved: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    onManageMediaAccess: () -> Unit,
+    onConnectFolder: () -> Unit
+) {
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val modelStatus by viewModel.embeddingModelStatus.collectAsStateWithLifecycle()
+    val restorePreview by viewModel.restorePreview.collectAsStateWithLifecycle()
+    val pairedPcs by viewModel.pairedPcs.collectAsStateWithLifecycle()
+    val mediaAccessLevel by viewModel.mediaAccessLevel.collectAsStateWithLifecycle()
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = onBack,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("settings_back_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                Text("Settings", style = MaterialTheme.typography.titleLarge)
+            }
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .testTag("settings_list")
+        ) {
+            // Group 1: PC connection & storage
+            item {
+                SettingsSectionCard(title = "PC connection & storage") {
+                    SettingsRowItem(
+                        icon = Icons.Filled.Computer,
+                        title = "PC & Sync",
+                        subtitle = pairedPcs.firstOrNull()?.pcName ?: "No Home PC paired yet",
+                        onClick = onOpenPcSync,
+                        testTag = "settings_pc_sync_row"
+                    )
+                    HorizontalDivider()
+                    SettingsRowItem(
+                        icon = Icons.Filled.PhotoLibrary,
+                        title = "Photo & video access",
+                        subtitle = when (mediaAccessLevel) {
+                            MediaAccessLevel.FULL -> "All device photos & videos (auto-sync & delete cleanup active)"
+                            MediaAccessLevel.LIMITED -> "Limited access — tap to select more or allow all"
+                            MediaAccessLevel.DENIED -> "Not granted — tap to allow access"
+                        },
+                        onClick = onManageMediaAccess,
+                        testTag = "settings_media_access_row"
+                    )
+                    HorizontalDivider()
+                    SettingsRowItem(
+                        icon = Icons.Filled.CreateNewFolder,
+                        title = "Additional connected folders",
+                        subtitle = "${prefs.connectedFolderUris.size} extra folder(s) connected",
+                        onClick = onConnectFolder,
+                        testTag = "settings_connect_folder_row"
+                    )
+                }
+            }
+
+            // Group 2: Albums & privacy
+            item {
+                SettingsSectionCard(title = "Albums & privacy") {
+                    SettingsRowItem(
+                        icon = Icons.Filled.Folder,
+                        title = "Album PC permissions",
+                        subtitle = "Choose which folders your Home PC may analyze",
+                        onClick = onOpenAlbums,
+                        testTag = "settings_albums_row"
+                    )
+                    HorizontalDivider()
+                    SettingsRowItem(
+                        icon = Icons.Filled.DeleteOutline,
+                        title = "Recently removed",
+                        subtitle = "Restore items hidden from AI Gallery",
+                        onClick = onOpenRecentlyRemoved,
+                        testTag = "settings_removed_row"
+                    )
+                }
+            }
+
+            // Group 3: Offline search (optional query-only EmbeddingGemma model)
+            item {
+                SettingsSectionCard(title = "Offline search") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Optional semantic query model (~485 MB)",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = "All people, dates, locations, text, and spoken words search instantly without this pack. Download it once over Wi-Fi to also run conceptual vector queries offline.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        when {
+                            modelStatus.isInstalled -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "Ready offline (${modelStatus.installedSizeMb} MB)",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    OutlinedButton(
+                                        onClick = { viewModel.removeEmbeddingModel() },
+                                        modifier = Modifier.testTag("settings_remove_model_button")
+                                    ) {
+                                        Text("Remove pack")
+                                    }
+                                }
+                            }
+                            modelStatus.isDownloading -> {
+                                LinearProgressIndicator(
+                                    progress = { modelStatus.downloadProgress.coerceIn(0f, 1f) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            else -> {
+                                OutlinedButton(
+                                    onClick = { viewModel.downloadEmbeddingModel() },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("settings_download_model_button")
+                                ) {
+                                    Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Download semantic query pack")
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+                    SettingsToggleRow(
+                        title = "Hide screenshots in search by default",
+                        subtitle = "Still shown when you search for \"screenshots\"",
+                        checked = prefs.hideScreenshotsDefault,
+                        onCheckedChange = { viewModel.setHideScreenshotsDefault(it) },
+                        testTag = "settings_hide_screenshots_switch"
+                    )
+                    SettingsToggleRow(
+                        title = "Show technical search details",
+                        subtitle = "Display timing and matching diagnostics on search cards",
+                        checked = prefs.showTechnicalSearchDetails,
+                        onCheckedChange = { viewModel.setShowTechnicalSearchDetails(it) },
+                        testTag = "settings_tech_details_switch"
+                    )
+                }
+            }
+
+            // Group 4: Backup & restore
+            item {
+                SettingsSectionCard(title = "Backup & restore") {
+                    SettingsRowItem(
+                        icon = Icons.Filled.Backup,
+                        title = "Export backup",
+                        subtitle = "Save people names, relationships, corrections, notes, and manual captions",
+                        onClick = onExportBackup,
+                        testTag = "settings_export_backup_row"
+                    )
+                    HorizontalDivider()
+                    SettingsRowItem(
+                        icon = Icons.Filled.Restore,
+                        title = "Restore from backup",
+                        subtitle = "Preview changes before merging into your library",
+                        onClick = onImportBackup,
+                        testTag = "settings_import_backup_row"
+                    )
+                }
+            }
+
+            // Group 5: Appearance & accessibility
+            item {
+                SettingsSectionCard(title = "Appearance & accessibility") {
+                    Text("Theme", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AppThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = prefs.themeMode == mode,
+                                onClick = { viewModel.setThemeMode(mode) },
+                                label = {
+                                    Text(
+                                        when (mode) {
+                                            AppThemeMode.SYSTEM -> "System"
+                                            AppThemeMode.LIGHT -> "Light"
+                                            AppThemeMode.DARK -> "Dark"
+                                        }
+                                    )
+                                }
+                            )
+                        }
+                    }
+                    HorizontalDivider()
+                    SettingsToggleRow(
+                        title = "Large thumbnails",
+                        subtitle = "Use a 2-column grid for easier scanning",
+                        checked = prefs.largeThumbnailsEnabled,
+                        onCheckedChange = { viewModel.setLargeThumbnails(it) },
+                        testTag = "settings_large_thumbs_switch"
+                    )
+                    SettingsToggleRow(
+                        title = "Show video captions by default",
+                        subtitle = "Display spoken transcripts during video playback",
+                        checked = prefs.captionsEnabledDefault,
+                        onCheckedChange = { viewModel.setCaptionsDefault(it) },
+                        testTag = "settings_captions_default_switch"
+                    )
+                    SettingsToggleRow(
+                        title = "Reduce motion",
+                        subtitle = "Minimize visual transitions",
+                        checked = prefs.reducedMotionEnabled,
+                        onCheckedChange = { viewModel.setReducedMotion(it) },
+                        testTag = "settings_reduced_motion_switch"
+                    )
+                }
+            }
+        }
+    }
+
+    // Backup Restore Preview Dialog
+    restorePreview?.let { preview ->
         AlertDialog(
-            onDismissRequest = { onPostPairingConsent(pairedPc, false) },
-            title = { Text("Paired with ${pairedPc.pcName}") },
+            onDismissRequest = { viewModel.clearRestorePreview() },
+            title = { Text("Preview backup restore") },
             text = {
-                Text(
-                    "Automatically process new photos on ${pairedPc.pcName} while charging? You can change or pause this anytime in Settings."
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("People records: ${preview.peopleCount}")
+                    Text("Memory notes: ${preview.notesLinkedCount + preview.notesWaitingForOriginals}")
+                    Text("Face corrections: ${preview.correctionsLinkedCount + preview.correctionsWaitingForOriginals}")
+                    Text("Protected captions: ${preview.captionsLinkedCount + preview.captionsWaitingForOriginals}")
+                    Text(
+                        text = "Newer local edits and tombstones will be preserved automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             },
             confirmButton = {
-                Button(onClick = {
-                    onPostPairingConsent(pairedPc, true)
-                    onBack()
-                }) {
-                    Text("Yes, While Charging")
+                Button(
+                    onClick = { viewModel.applyRestorePreview() },
+                    modifier = Modifier.testTag("settings_confirm_restore_button")
+                ) {
+                    Text("Restore")
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = {
-                    onPostPairingConsent(pairedPc, false)
-                    onBack()
-                }) {
-                    Text("Only When I Tap Sync")
-                }
+                TextButton(onClick = { viewModel.clearRestorePreview() }) { Text("Cancel") }
             }
+        )
+    }
+}
+
+@Composable
+private fun SettingsSectionCard(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Card(
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsRowItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    testTag: String
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag)
         )
     }
 }
@@ -1650,79 +1110,3 @@ private fun QrCameraScannerPreview(
         modifier = Modifier.fillMaxSize()
     )
 }
-
-@Composable
-private fun QualityTierBadge(
-    label: String,
-    count: Int,
-    highlighted: Boolean,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        color = if (highlighted) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
-        },
-        shape = RoundedCornerShape(10.dp),
-        modifier = modifier
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text(
-                text = count.toString(),
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-                color = if (highlighted) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                }
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = if (highlighted) {
-                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-    }
-}
-
-@Composable
-private fun ResponsiveActionPair(
-    first: @Composable (Modifier) -> Unit,
-    second: @Composable (Modifier) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val fontScale = LocalDensity.current.fontScale
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val stackVertically = maxWidth < 340.dp || fontScale > 1.12f
-        if (stackVertically) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                first(Modifier.fillMaxWidth())
-                second(Modifier.fillMaxWidth())
-            }
-        } else {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                first(Modifier.weight(1f))
-                second(Modifier.weight(1f))
-            }
-        }
-    }
-}
-
-

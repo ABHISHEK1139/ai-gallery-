@@ -71,6 +71,18 @@ data class CandidateMediaRow(
     @ColumnInfo(name = "pc_analysis_state") val pcAnalysisState: String
 )
 
+data class AuthorizedPersonReferenceRow(
+    @ColumnInfo(name = "person_id") val personId: Long,
+    @ColumnInfo(name = "person_uuid") val personUuid: String,
+    @ColumnInfo(name = "file_hash") val fileHash: String,
+    @ColumnInfo(name = "segment_time_sec") val segmentTimeSec: Double,
+    @ColumnInfo(name = "bbox_norm_json") val bboxNormJson: String,
+    @ColumnInfo(name = "quality_score") val qualityScore: Float,
+    @ColumnInfo(name = "source_pc_person_id") val sourcePcPersonId: String?,
+    @ColumnInfo(name = "manual_lock") val manualLock: Boolean,
+    @ColumnInfo(name = "captured_sort_key") val capturedSortKey: String?
+)
+
 @Dao
 interface GalleryDao {
 
@@ -117,6 +129,18 @@ interface GalleryDao {
 
     @Query("SELECT * FROM media_copies WHERE copy_removal_state = 'active' AND accessible = 1")
     suspend fun getAllActiveCopies(): List<MediaCopyEntity>
+
+    @Query("SELECT * FROM media_copies")
+    suspend fun getAllMediaCopies(): List<MediaCopyEntity>
+
+    @Query("SELECT * FROM media_copies WHERE source_kind = :sourceKind")
+    suspend fun getMediaCopiesBySourceKind(sourceKind: String): List<MediaCopyEntity>
+
+    @Query("DELETE FROM media_copies WHERE mobile_uri IN (:uris)")
+    suspend fun deleteMediaCopiesByUris(uris: List<String>)
+
+    @Query("DELETE FROM media_items WHERE id = :id")
+    suspend fun deleteMediaItemById(id: Long)
 
     @Query(
         """
@@ -556,6 +580,15 @@ interface GalleryDao {
     @Query("DELETE FROM pc_person_links WHERE pc_id = :pcId")
     suspend fun deletePcPersonLinksForPc(pcId: String)
 
+    @Query("SELECT * FROM pc_person_links")
+    suspend fun getAllPcPersonLinks(): List<PcPersonLinkEntity>
+
+    @Query("DELETE FROM pc_person_links WHERE pc_id = :pcId AND pc_person_id = :pcPersonId")
+    suspend fun deletePcPersonLink(pcId: String, pcPersonId: String)
+
+    @Query("UPDATE people SET cover_face_id = NULL WHERE cover_face_id IN (:faceIds)")
+    suspend fun clearCoverFaceIds(faceIds: List<Long>)
+
     // --- Faces ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFace(face: FaceEntity): Long
@@ -666,6 +699,9 @@ interface GalleryDao {
     @Query("SELECT MAX(edit_sequence) FROM face_corrections")
     suspend fun getMaxFaceCorrectionEditSequence(): Long?
 
+    @Query("DELETE FROM face_corrections WHERE file_hash = :fileHash")
+    suspend fun deleteFaceCorrectionsForHash(fileHash: String)
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertPersonRejection(rejection: PersonRejectionEntity)
 
@@ -684,6 +720,72 @@ interface GalleryDao {
     @Query("UPDATE person_edit_log SET reverted_at = :revertedAt WHERE edit_uuid = :editUuid")
     suspend fun markEditReverted(editUuid: String, revertedAt: String)
 
+    // --- Merge & Split Events + Stratified 15-Reference Face Bootstrap ---
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPersonMergeEvent(event: PersonMergeEventEntity)
+
+    @Query("SELECT * FROM person_merge_events WHERE edit_sequence > :afterSeq ORDER BY edit_sequence ASC")
+    suspend fun getPersonMergeEventsAfterSeq(afterSeq: Long): List<PersonMergeEventEntity>
+
+    @Query("SELECT * FROM person_merge_events ORDER BY edit_sequence ASC")
+    suspend fun getAllPersonMergeEvents(): List<PersonMergeEventEntity>
+
+    @Query("UPDATE person_merge_events SET reverted = 1, edit_sequence = :newSeq WHERE merge_event_uuid = :uuid")
+    suspend fun markMergeEventReverted(uuid: String, newSeq: Long)
+
+    @Query("SELECT MAX(edit_sequence) FROM person_merge_events")
+    suspend fun getMaxMergeEditSequence(): Long?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPersonSplitEvent(event: PersonSplitEventEntity)
+
+    @Query("SELECT * FROM person_split_events WHERE edit_sequence > :afterSeq ORDER BY edit_sequence ASC")
+    suspend fun getPersonSplitEventsAfterSeq(afterSeq: Long): List<PersonSplitEventEntity>
+
+    @Query("SELECT * FROM person_split_events ORDER BY edit_sequence ASC")
+    suspend fun getAllPersonSplitEvents(): List<PersonSplitEventEntity>
+
+    @Query("UPDATE person_split_events SET reverted = 1, edit_sequence = :newSeq WHERE split_event_uuid = :uuid")
+    suspend fun markSplitEventReverted(uuid: String, newSeq: Long)
+
+    @Query("SELECT MAX(edit_sequence) FROM person_split_events")
+    suspend fun getMaxSplitEditSequence(): Long?
+
+    @Query(
+        """
+        SELECT
+            f.person_id AS person_id,
+            p.person_uuid AS person_uuid,
+            mi.file_hash AS file_hash,
+            f.start_sec AS segment_time_sec,
+            f.bbox_norm_json AS bbox_norm_json,
+            f.quality_score AS quality_score,
+            f.pc_person_id AS source_pc_person_id,
+            f.manual_lock AS manual_lock,
+            COALESCE(mi.captured_at_utc, mi.capture_date_only, mi.updated_at) AS captured_sort_key
+        FROM faces f
+        INNER JOIN people p ON p.id = f.person_id
+        INNER JOIN media_items mi ON mi.id = f.media_id
+        WHERE p.is_ignored = 0
+          AND p.display_name IS NOT NULL
+          AND TRIM(p.display_name) != ''
+          AND f.review_state IN ('confirmed', 'pc_auto')
+          AND mi.pc_analysis_state != 'excluded'
+          AND EXISTS (
+              SELECT 1 FROM media_copies mc
+              WHERE mc.media_id = mi.id
+                AND mc.accessible = 1
+                AND mc.copy_removal_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM excluded_albums ea
+                    WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+                )
+          )
+        ORDER BY p.id ASC, f.manual_lock DESC, f.quality_score DESC
+        """
+    )
+    suspend fun getAuthorizedFacesForBootstrap(): List<AuthorizedPersonReferenceRow>
+
     // --- Memory Notes ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMemoryNote(note: MemoryNoteEntity)
@@ -699,6 +801,9 @@ interface GalleryDao {
 
     @Query("SELECT * FROM memory_notes")
     suspend fun getAllMemoryNotes(): List<MemoryNoteEntity>
+
+    @Query("DELETE FROM memory_notes WHERE file_hash = :fileHash")
+    suspend fun deleteMemoryNoteByHash(fileHash: String)
 
     // --- Independent Per-PC Task History & Bulk Sync Planning ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -718,6 +823,12 @@ interface GalleryDao {
 
     @Query("DELETE FROM pc_task_history WHERE pc_id = :pcId")
     suspend fun deleteTaskHistoryForPc(pcId: String)
+
+    @Query("DELETE FROM pc_task_history WHERE file_hash = :fileHash")
+    suspend fun deleteTaskHistoryForHash(fileHash: String)
+
+    @Query("DELETE FROM sync_uploads WHERE original_sha256 = :fileHash")
+    suspend fun deleteSyncUploadsForHash(fileHash: String)
 
     @Query("UPDATE pc_task_history SET state = 'pending', error_message = NULL WHERE pc_id = :pcId AND state = 'failed'")
     suspend fun resetFailedTaskHistoryForPc(pcId: String)

@@ -18,6 +18,8 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         FaceCorrectionEntity::class,
         PersonEditLogEntity::class,
         PersonRejectionEntity::class,
+        PersonMergeEventEntity::class,
+        PersonSplitEventEntity::class,
         MemoryNoteEntity::class,
         ExcludedAlbumEntity::class,
         PcTaskHistoryEntity::class,

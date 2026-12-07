@@ -370,10 +370,15 @@ class HybridRanker(
                 lexicalBest ?: fts?.momentId ?: vec?.momentId
             }
 
-            // Composite ranking score
+            // Composite ranking score: prioritize lexical term coverage over pure vector-only noise
             val coverageRatio = if (primaryTerms.isEmpty()) 1.0 else matchedPrimaryCount.toDouble() / primaryTerms.size.toDouble()
             val ftsBonus = if (fts != null) 2.5 / (1.0 + kotlin.math.abs(fts.bm25Score).coerceAtMost(20.0) * 0.1) else 0.0
-            val vectorBonus = if (vecSim > 0f) vecSim * 8.0 else 0.0
+            val vectorWeight = if (primaryTerms.isNotEmpty() && matchedPrimaryCount == 0 && fullSearchableText.isNotBlank()) {
+                5.5
+            } else {
+                7.0
+            }
+            val vectorBonus = if (vecSim > 0f) vecSim * vectorWeight else 0.0
             val fieldBonus = (if (matchedTranscript) 2.2 else 0.0) +
                 (if (matchedNote) 1.8 else 0.0) +
                 (if (matchedScene) 1.5 else 0.0) +
@@ -383,7 +388,7 @@ class HybridRanker(
             val structuredBonus = (parsed.personSlots.size * 1.5) +
                 (if (parsed.placeFilter != null) 1.0 else 0.0) +
                 (if (parsed.yearFilter != null) 0.5 else 0.0)
-            val totalScore = (coverageRatio * 6.0) + ftsBonus + vectorBonus + fieldBonus + structuredBonus
+            val totalScore = (coverageRatio * 10.0) + ftsBonus + vectorBonus + fieldBonus + structuredBonus
 
             val scored = ScoredCandidate(
                 mediaId = mediaId,

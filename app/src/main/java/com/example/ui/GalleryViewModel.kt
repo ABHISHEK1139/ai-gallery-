@@ -25,7 +25,11 @@ import com.example.data.db.VideoMomentEntity
 import com.example.data.prefs.AppThemeMode
 import com.example.data.prefs.PreferencesRepository
 import com.example.data.prefs.UserPreferences
+import android.database.ContentObserver
+import com.example.media.ClipExportResult
+import com.example.media.MediaAccessLevel
 import com.example.media.MediaClipExporter
+import com.example.media.MediaLibrarySyncManager
 import com.example.media.MediaMetadataIngestor
 import com.example.media.SafFolderScanner
 import com.example.search.HybridRanker
@@ -82,6 +86,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     val embeddingEngine: EmbeddingGemmaEngine = EmbeddingGemmaEngine(appContext)
     val hybridRanker: HybridRanker = HybridRanker(repository, embeddingEngine)
     val metadataIngestor: MediaMetadataIngestor = MediaMetadataIngestor(appContext, repository)
+    val mediaLibrarySyncManager: MediaLibrarySyncManager = MediaLibrarySyncManager(appContext, repository, metadataIngestor)
     val pcSyncClient: PcSyncClient = PcSyncClient(appContext, repository)
     val backupRestoreManager: BackupRestoreManager = BackupRestoreManager(repository)
     val clipExporter: MediaClipExporter = MediaClipExporter(appContext)
@@ -119,7 +124,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     val embeddingModelStatus: StateFlow<EmbeddingModelStatus> = embeddingEngine.status
 
-    // --- Ingestion State ---
+    // --- Device Media Library Access & Ingestion State ---
+    private val _mediaAccessLevel = MutableStateFlow(MediaLibrarySyncManager.evaluateMediaAccessLevel(appContext))
+    val mediaAccessLevel: StateFlow<MediaAccessLevel> = _mediaAccessLevel.asStateFlow()
+
     private val _isIngesting = MutableStateFlow(false)
     val isIngesting: StateFlow<Boolean> = _isIngesting.asStateFlow()
 
@@ -207,6 +215,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private var searchJob: Job? = null
     private var syncJob: Job? = null
     private var discoveryJob: Job? = null
+    private var mediaReconcileJob: Job? = null
+    private var mediaObserver: ContentObserver? = null
 
     init {
         viewModelScope.launch {
@@ -220,7 +230,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 PcAutoSyncWorker.scheduleOrCancel(appContext, anyAutoSync)
             }
         }
-        // Re-run active search immediately whenever libraryRevision changes (exclusion, People edit, PC sync)
+        // Re-run active search immediately whenever libraryRevision changes (exclusion, People edit, PC sync, external delete)
         viewModelScope.launch {
             repository.libraryRevision.collect {
                 if (_searchQuery.value.isNotBlank()) {
@@ -228,6 +238,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+        // Observe live MediaStore additions & deletions from other apps (Camera, Google Photos, File Manager)
+        mediaObserver = mediaLibrarySyncManager.registerMediaObserver {
+            scheduleDebouncedLibraryReconcile()
+        }
+        syncDeviceMediaLibrary(silent = true)
         startPcDiscovery()
     }
 
@@ -255,7 +270,85 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun observeMemoryNote(fileHash: String): Flow<MemoryNoteEntity?> =
         repository.observeMemoryNote(fileHash)
 
-    // --- Zero-Permission Media Ingestion (Metadata-Only, Instant Display) ---
+    // --- Device Media Library Permission, Auto-Sync & External Deletion Cleanup ---
+    fun refreshMediaPermissionAndSync(silent: Boolean = true) {
+        _mediaAccessLevel.value = MediaLibrarySyncManager.evaluateMediaAccessLevel(appContext)
+        syncDeviceMediaLibrary(silent = silent)
+    }
+
+    fun onMediaPermissionResult() {
+        val level = MediaLibrarySyncManager.evaluateMediaAccessLevel(appContext)
+        _mediaAccessLevel.value = level
+        when (level) {
+            MediaAccessLevel.FULL, MediaAccessLevel.LIMITED -> syncDeviceMediaLibrary(silent = false)
+            MediaAccessLevel.DENIED -> showMessage("Photo & video access not granted")
+        }
+    }
+
+    private fun scheduleDebouncedLibraryReconcile() {
+        mediaReconcileJob?.cancel()
+        mediaReconcileJob = viewModelScope.launch {
+            delay(800L)
+            syncDeviceMediaLibrary(silent = true)
+        }
+    }
+
+    fun syncDeviceMediaLibrary(silent: Boolean = false) {
+        viewModelScope.launch {
+            val level = MediaLibrarySyncManager.evaluateMediaAccessLevel(appContext)
+            _mediaAccessLevel.value = level
+            if (level == MediaAccessLevel.DENIED && repository.dao.getAllMediaCopies().isEmpty()) {
+                return@launch
+            }
+            _isIngesting.value = true
+            _ingestionLabel.value = "Checking library..."
+            try {
+                val summary = mediaLibrarySyncManager.syncAndReconcile { label ->
+                    _ingestionLabel.value = label
+                }
+                _mediaAccessLevel.value = summary.accessLevel
+                if (summary.addedOrUpdatedCount > 0) {
+                    preferencesRepository.resetDismissedPendingBanner()
+                }
+
+                // Best-effort notify paired PCs to also drop derived data for externally deleted originals
+                val purgedHashes = summary.deletionResult.purgedFileHashes
+                if (purgedHashes.isNotEmpty()) {
+                    val activePcs = pairedPcs.value.filter { !it.certMismatchBlocked }
+                    for (pc in activePcs) {
+                        viewModelScope.launch {
+                            pcSyncClient.revokeDeletedItemsOnPc(pc, purgedHashes)
+                        }
+                    }
+                }
+
+                if (!silent) {
+                    val parts = mutableListOf<String>()
+                    if (summary.addedOrUpdatedCount > 0) parts.add("${summary.addedOrUpdatedCount} added")
+                    if (summary.deletionResult.removedCopyCount > 0) {
+                        parts.add("${summary.deletionResult.removedCopyCount} deleted items cleaned up")
+                    }
+                    when {
+                        parts.isNotEmpty() -> showMessage("Library updated: ${parts.joinToString(", ")}.")
+                        summary.accessLevel == MediaAccessLevel.LIMITED -> showMessage("Showing your selected photos and videos.")
+                        summary.accessLevel == MediaAccessLevel.FULL -> showMessage("Your library is up to date.")
+                    }
+                } else if (summary.deletionResult.removedCopyCount > 0) {
+                    val count = summary.deletionResult.removedCopyCount
+                    showMessage("Cleaned up data for $count deleted ${if (count == 1) "item" else "items"}.")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (!silent) showMessage("Could not refresh library: ${e.localizedMessage ?: "error"}")
+            } finally {
+                _isIngesting.value = false
+                _ingestionLabel.value = ""
+            }
+        }
+    }
+
+    // --- Legacy Optional SAF Folder / Picker Ingestion ---
     fun importPickerUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
@@ -573,11 +666,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun exportVideoClip(sourceUri: Uri, startSec: Double, endSec: Double, title: String) {
         viewModelScope.launch {
-            val result = clipExporter.exportClip(sourceUri, startSec, endSec, title)
-            result.onSuccess {
-                showMessage("Exported clip to ${it.name}")
-            }.onFailure {
-                showMessage("Clip export failed: ${it.localizedMessage ?: "error"}")
+            val startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
+            val endMs = (endSec * 1000.0).toLong().coerceAtLeast(startMs + 500L)
+            when (val result = clipExporter.exportMomentClip(sourceUri, startMs, endMs)) {
+                is ClipExportResult.Success -> showMessage("Exported clip: ${result.exportedFile.name}")
+                is ClipExportResult.Failure -> showMessage("Clip export failed: ${result.message}")
             }
         }
     }
@@ -779,7 +872,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun buildCompanionExportText(): String = PcCompanionScriptGenerator.companionScriptText()
+    fun buildCompanionExportText(): String = PcCompanionScriptGenerator.generateRunnablePythonServer(appContext)
 
     // --- Backup & Restore ---
     suspend fun buildBackupJson(): String {
@@ -863,6 +956,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        mediaObserver?.let { mediaLibrarySyncManager.unregisterMediaObserver(it) }
+        mediaObserver = null
+        mediaReconcileJob?.cancel()
         searchJob?.cancel()
         syncJob?.cancel()
         discoveryJob?.cancel()

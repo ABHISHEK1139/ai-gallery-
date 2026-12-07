@@ -25,7 +25,9 @@ data class GallerySemanticColors(
     val warning: Color,
     val warningContainer: Color,
     val pendingDot: Color,
-    val viewerScrim: Color
+    val viewerScrim: Color,
+    val excluded: Color,
+    val excludedContainer: Color
 )
 
 private val LightSemanticColors = GallerySemanticColors(
@@ -34,7 +36,9 @@ private val LightSemanticColors = GallerySemanticColors(
     warning = WarningLight,
     warningContainer = WarningContainerLight,
     pendingDot = WarningLight,
-    viewerScrim = Color(0xFF0A0C0C)
+    viewerScrim = Color(0xFF0A0C0C),
+    excluded = DestructiveLight,
+    excludedContainer = DestructiveContainerLight
 )
 
 private val DarkSemanticColors = GallerySemanticColors(
@@ -43,7 +47,9 @@ private val DarkSemanticColors = GallerySemanticColors(
     warning = WarningDark,
     warningContainer = WarningContainerDark,
     pendingDot = WarningDark,
-    viewerScrim = Color(0xFF060808)
+    viewerScrim = Color(0xFF060808),
+    excluded = DestructiveDark,
+    excludedContainer = DestructiveContainerDark
 )
 
 val LocalGallerySemanticColors = staticCompositionLocalOf { LightSemanticColors }

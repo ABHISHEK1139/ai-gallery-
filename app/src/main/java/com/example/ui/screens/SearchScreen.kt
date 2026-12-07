@@ -1,17 +1,11 @@
 package com.example.ui.screens
 
-import android.Manifest
+import android.app.Activity
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
-import android.os.Bundle
-import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,534 +21,518 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.FilterAlt
-import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Computer
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.NightsStay
-import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.InputChip
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.ImageLoader
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import coil.decode.VideoFrameDecoder
 import coil.request.ImageRequest
-import com.example.R
-import com.example.media.VoiceAvailabilityState
-import com.example.search.SearchResultCard
-import com.example.ui.SearchUiState
+import com.example.data.db.TimelineMediaItem
+import com.example.search.ParsedQuery
+import com.example.search.SearchMatchCard
+import com.example.ui.GalleryViewModel
+import com.example.ui.theme.LocalGallerySemanticColors
+import java.util.Locale
+
+private val EXAMPLE_QUERIES = listOf(
+    "Mom at the beach",
+    "Videos mentioning birthday",
+    "Me with my sister on bike",
+    "Screenshots",
+    "Sunset photos in 2024"
+)
 
 @Composable
 fun SearchScreen(
-    searchState: SearchUiState,
-    distinctPlaces: List<String>,
-    onQueryChange: (String, Boolean) -> Unit,
-    onApplySuggestion: (String, String) -> Unit,
-    onDropFilter: (String) -> Unit,
-    onToggleScreenshots: () -> Unit,
-    onClearQuery: () -> Unit,
-    onRefreshVoiceCapability: () -> Unit,
-    onOpenResult: (mediaId: Long, timestampSec: Double?) -> Unit,
-    onResumeIndexing: () -> Unit = {},
-    libraryCount: Int = -1,
-    onAddPhotosClick: () -> Unit = {},
-    modifier: Modifier = Modifier
+    viewModel: GalleryViewModel,
+    onOpenViewer: (List<TimelineMediaItem>, Int, Double?) -> Unit,
+    onOpenPcSync: () -> Unit
 ) {
+    val query by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val response by viewModel.searchResponse.collectAsStateWithLifecycle()
+    val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
+    val includeScreenshots by viewModel.includeScreenshotsInSearch.collectAsStateWithLifecycle()
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val syncCounts by viewModel.syncCounts.collectAsStateWithLifecycle()
+    val people by viewModel.confirmedPeople.collectAsStateWithLifecycle()
+
     val context = LocalContext.current
-    val videoImageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .components { add(VideoFrameDecoder.Factory()) }
-            .build()
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    val speechAvailable = remember(context) {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        context.packageManager.queryIntentActivities(intent, 0).isNotEmpty()
     }
-
-    LaunchedEffect(Unit) { onRefreshVoiceCapability() }
-
-    var isListeningOnDevice by remember { mutableStateOf(false) }
-    var voiceFeedbackMessage by remember { mutableStateOf<String?>(null) }
-    var activeOnDeviceRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            try { activeOnDeviceRecognizer?.destroy() } catch (_: Exception) {}
-            activeOnDeviceRecognizer = null
-        }
-    }
-
-    fun startOnDeviceRecognition() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
-            !SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
-        ) {
-            voiceFeedbackMessage = "Offline on-device voice pack isn't installed on this phone. Install an offline Android speech pack or type above."
-            return
-        }
-        try {
-            activeOnDeviceRecognizer?.destroy()
-            val recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-            activeOnDeviceRecognizer = recognizer
-            recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    isListeningOnDevice = true
-                    voiceFeedbackMessage = "Listening offline on this phone..."
-                }
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {
-                    isListeningOnDevice = false
-                }
-                override fun onError(error: Int) {
-                    isListeningOnDevice = false
-                    voiceFeedbackMessage = when (error) {
-                        SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                            "No speech detected — tap the mic to try again."
-                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                            "Microphone permission is needed for offline voice search."
-                        else -> "Offline voice couldn't start — you can type above anytime."
-                    }
-                    try { recognizer.destroy() } catch (_: Exception) {}
-                    if (activeOnDeviceRecognizer === recognizer) activeOnDeviceRecognizer = null
-                }
-                override fun onResults(results: Bundle?) {
-                    isListeningOnDevice = false
-                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    if (!spoken.isNullOrBlank()) {
-                        voiceFeedbackMessage = null
-                        onQueryChange(spoken, true)
-                    } else {
-                        voiceFeedbackMessage = "Didn't catch any speech — try again or type above."
-                    }
-                    try { recognizer.destroy() } catch (_: Exception) {}
-                    if (activeOnDeviceRecognizer === recognizer) activeOnDeviceRecognizer = null
-                }
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    if (!partial.isNullOrBlank()) {
-                        voiceFeedbackMessage = "Hearing: \"$partial\""
-                    }
-                }
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+    val voiceLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+            if (!spoken.isNullOrBlank()) {
+                viewModel.submitSearchQuery(spoken)
             }
-            isListeningOnDevice = true
-            voiceFeedbackMessage = "Listening offline on this phone..."
-            recognizer.startListening(intent)
-        } catch (_: Exception) {
-            isListeningOnDevice = false
-            voiceFeedbackMessage = "Could not start offline voice — try typing above."
         }
     }
 
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            startOnDeviceRecognition()
+    val dynamicExamples = remember(people) {
+        val firstPerson = people.firstOrNull()?.person?.displayName
+        if (!firstPerson.isNullOrBlank()) {
+            listOf(
+                "$firstPerson at the beach",
+                "Videos mentioning birthday",
+                "$firstPerson in 2024",
+                "Screenshots"
+            )
         } else {
-            voiceFeedbackMessage = "Microphone permission denied. Typed search works 100% offline."
+            EXAMPLE_QUERIES
         }
     }
 
-    // Other Issue B: Strictly on-device offline speech recognition ONLY (never fall back to cloud-capable system intents)
-    val voiceEnabled = searchState.voiceCapability.state == VoiceAvailabilityState.ON_DEVICE_READY &&
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-
-    val launchVoiceSearch: () -> Unit = {
-        if (isListeningOnDevice) {
-            try { activeOnDeviceRecognizer?.stopListening() } catch (_: Exception) {}
-            isListeningOnDevice = false
-            voiceFeedbackMessage = null
-        } else if (voiceEnabled) {
-            val hasMic = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (hasMic) {
-                startOnDeviceRecognition()
-            } else {
-                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        } else {
-            voiceFeedbackMessage = "Offline voice pack not available on this phone. Install an offline Android speech pack in Settings, or type above."
-            onRefreshVoiceCapability()
-        }
-    }
-
-    var expandedBurstMediaId by remember { mutableStateOf<Long?>(null) }
-
-    val showBottomVoiceCta = searchState.query.isBlank()
-
-    Box(modifier = modifier.fillMaxSize()) {
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
-            contentPadding = PaddingValues(
-                start = 12.dp,
-                end = 12.dp,
-                top = 8.dp,
-                bottom = if (showBottomVoiceCta) 84.dp else 16.dp
-            ),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("search_results_grid")
-        ) {
-            // 1. Search Input Bar (Always editable — inline mic + clear so results are 100% unobstructed)
-            item(span = { GridItemSpan(2) }) {
-                OutlinedTextField(
-                    value = searchState.query,
-                    onValueChange = { onQueryChange(it, false) },
-                    placeholder = { Text("Ask: \"didi on a boat\" or \"night\"...") },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Filled.Search,
-                            contentDescription = "Search"
-                        )
-                    },
-                    trailingIcon = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (searchState.query.isNotEmpty()) {
-                                IconButton(
-                                    onClick = onClearQuery,
-                                    modifier = Modifier.testTag("clear_search_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = stringResource(R.string.cd_clear_query)
-                                    )
-                                }
-                            }
-                            if (voiceEnabled && !showBottomVoiceCta) {
-                                IconButton(
-                                    onClick = launchVoiceSearch,
-                                    modifier = Modifier.testTag("inline_voice_search_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Mic,
-                                        contentDescription = stringResource(R.string.cd_voice_search),
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("search_query_input")
-                )
-            }
-
-            if (searchState.isSearching || isListeningOnDevice) {
-                item(span = { GridItemSpan(2) }) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
-            }
-            voiceFeedbackMessage?.let { msg ->
-                item(span = { GridItemSpan(2) }) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = msg,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
-                    }
-                }
-            }
-
-            // 2. Starter Chips when query is empty
-            if (searchState.query.isBlank()) {
-                item(span = { GridItemSpan(2) }) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Try searching naturally in English or Hinglish",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        val starters = buildList {
-                            add("Night Memories" to "night")
-                            distinctPlaces.firstOrNull()?.let { add(it to it) }
-                            add("Spoken Videos" to "video")
-                            add("Didi / Sister" to "didi")
-                            add("Bhaiya / Brother" to "bhaiya")
-                            add("Boat Moments" to "boat")
-                        }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(starters.size) { idx ->
-                                val (label, q) = starters[idx]
-                                AssistChip(
-                                    onClick = { onQueryChange(q, false) },
-                                    label = { Text(label) },
-                                    modifier = Modifier.testTag("starter_chip_$idx")
-                                )
-                            }
-                        }
-                        if (!voiceEnabled) {
-                            Text(
-                                text = "Offline voice pack not installed on this phone — type above or install an offline Android speech pack.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            }
-
-            // 3. Editable suggestions ("Did you mean ...?") & Removable Active Filters
-            val resp = searchState.response
-            if (resp != null) {
-                val parsed = resp.parsedQuery
-                if (parsed.suggestions.isNotEmpty()) {
-                    item(span = { GridItemSpan(2) }) {
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            items(parsed.suggestions.size) { idx ->
-                                val sug = parsed.suggestions[idx]
-                                AssistChip(
-                                    onClick = { onApplySuggestion(sug.originalToken, sug.suggestedText) },
-                                    label = { Text("Did you mean ${sug.suggestedText}?") },
-                                    modifier = Modifier.testTag("suggestion_chip_$idx")
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Active filter pills + Hide Screenshots toggle
-                item(span = { GridItemSpan(2) }) {
-                    LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        items(parsed.personSlots.size) { idx ->
-                            val slot = parsed.personSlots[idx]
-                            val key = "person:${slot.matchedPersonIds.sorted().joinToString(",")}"
-                            InputChip(
-                                selected = true,
-                                onClick = { onDropFilter(key) },
-                                label = { Text(slot.label) },
-                                leadingIcon = { Icon(Icons.Filled.Person, null, Modifier.size(16.dp)) },
-                                trailingIcon = { Icon(Icons.Filled.Close, "Remove person filter", Modifier.size(16.dp)) }
-                            )
-                        }
-                        parsed.placeFilter?.let { place ->
-                            item {
-                                InputChip(
-                                    selected = true,
-                                    onClick = { onDropFilter("place:${place.lowercase()}") },
-                                    label = { Text(place) },
-                                    leadingIcon = { Icon(Icons.Filled.LocationOn, null, Modifier.size(16.dp)) },
-                                    trailingIcon = { Icon(Icons.Filled.Close, "Remove place filter", Modifier.size(16.dp)) }
-                                )
-                            }
-                        }
-                        parsed.solarLabel?.let { solar ->
-                            item {
-                                InputChip(
-                                    selected = true,
-                                    onClick = { onDropFilter("solar") },
-                                    label = { Text(solar) },
-                                    leadingIcon = { Icon(Icons.Filled.NightsStay, null, Modifier.size(16.dp)) },
-                                    trailingIcon = { Icon(Icons.Filled.Close, "Remove lighting filter", Modifier.size(16.dp)) }
-                                )
-                            }
-                        }
-                        item {
-                            FilterChip(
-                                selected = !searchState.includeScreenshots,
-                                onClick = onToggleScreenshots,
-                                label = {
-                                    Text(if (searchState.includeScreenshots) "Screenshots included" else "Hide screenshots")
-                                },
-                                leadingIcon = { Icon(Icons.Filled.FilterAlt, null, Modifier.size(16.dp)) },
-                                modifier = Modifier.testTag("toggle_screenshots_chip")
-                            )
-                        }
-                    }
-                }
-
-                // 4. Smart Partial Banner OR Weak/Empty Suggestion Card
-                if (resp.partialBanner != null) {
-                    item(span = { GridItemSpan(2) }) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                text = resp.partialBanner,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(12.dp)
-                            )
-                        }
-                    }
-                }
-
-                if (resp.results.isEmpty()) {
-                    item(span = { GridItemSpan(2) }) {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
-                            shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(16.dp)) {
-                                if (libraryCount == 0) {
-                                    Text(
-                                        text = "Your gallery is empty.",
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        text = "Add a gallery folder (like DCIM or Camera) or pick photos first to search them offline.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Spacer(Modifier.height(10.dp))
-                                    Button(onClick = onAddPhotosClick) {
-                                        Text("Add Photos or Folder")
-                                    }
-                                } else {
-                                    Text(
-                                        text = "No matching memories found with all filters.",
-                                        style = MaterialTheme.typography.titleMedium
-                                    )
-                                    Spacer(Modifier.height(6.dp))
-                                    Text(
-                                        text = "We don't fill results with unrelated photos. Try loosening a filter or check pending items.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    if (resp.pendingIndexCount > 0) {
-                                        Spacer(Modifier.height(10.dp))
-                                        Button(onClick = onResumeIndexing) {
-                                            Text("Resume Organizing (${resp.pendingIndexCount} left)")
-                                        }
-                                    }
-                                }
-                                if (resp.weakRemovalSuggestions.isNotEmpty()) {
-                                    Spacer(Modifier.height(10.dp))
-                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        items(resp.weakRemovalSuggestions.size) { idx ->
-                                            val (key, label) = resp.weakRemovalSuggestions[idx]
-                                            AssistChip(
-                                                onClick = { onDropFilter(key) },
-                                                label = { Text(label) }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 5. Ranked Results with Separate Seen vs. Heard Evidence
-                items(resp.results, key = { it.timelineItem.copy.mobileUri }) { card ->
-                    SearchResultItemCard(
-                        card = card,
-                        imageLoader = videoImageLoader,
-                        burstExpanded = expandedBurstMediaId == card.timelineItem.item?.id,
-                        onToggleBurst = {
-                            val id = card.timelineItem.item?.id
-                            expandedBurstMediaId = if (expandedBurstMediaId == id) null else id
-                        },
-                        onOpen = {
-                            card.timelineItem.item?.id?.let { id ->
-                                onOpenResult(id, card.bestTimestampSec)
-                            }
-                        }
-                    )
-                }
-
-                // 6. Pending Count Footer
-                if (resp.pendingIndexCount > 0) {
-                    item(span = { GridItemSpan(2) }) {
-                        Text(
-                            text = "${resp.pendingIndexCount} newer items are still waiting for smart analysis.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 8.dp, start = 4.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Thumb-zone 56dp labeled Voice Search button shown on empty search home (never blocks results!)
-        if (showBottomVoiceCta) {
-            Button(
-                onClick = launchVoiceSearch,
-                enabled = voiceEnabled,
-                shape = RoundedCornerShape(28.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 14.dp, start = 20.dp, end = 20.dp)
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .testTag("voice_search_button")
-            ) {
-                Icon(
-                    imageVector = if (voiceEnabled) Icons.Filled.Mic else Icons.Filled.MicOff,
-                    contentDescription = stringResource(R.string.cd_voice_search)
-                )
-                Spacer(Modifier.width(10.dp))
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        // Large search field at the top: "Search your memories" + optional microphone
+        OutlinedTextField(
+            value = query,
+            onValueChange = { viewModel.updateSearchQuery(it) },
+            placeholder = {
                 Text(
-                    text = when {
-                        isListeningOnDevice -> "Listening Offline — Tap to Stop"
-                        voiceEnabled -> "Tap to Speak Search"
-                        else -> "Voice Unavailable — Type Above"
-                    },
-                    style = MaterialTheme.typography.titleSmall
+                    "Search your memories",
+                    style = MaterialTheme.typography.bodyLarge
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    Icons.Filled.Search,
+                    contentDescription = "Search",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            trailingIcon = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (query.isNotEmpty()) {
+                        IconButton(
+                            onClick = { viewModel.updateSearchQuery("") },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("search_clear_button")
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                        }
+                    } else if (speechAvailable) {
+                        IconButton(
+                            onClick = {
+                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                    putExtra(
+                                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                                    )
+                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Search your memories")
+                                }
+                                voiceLauncher.launch(intent)
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("search_mic_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.Mic,
+                                contentDescription = "Voice search",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(28.dp),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant
+            ),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(
+                onSearch = {
+                    keyboard?.hide()
+                    viewModel.submitSearchQuery(query)
+                }
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+                .testTag("search_input_field")
+        )
+
+        if (query.isBlank()) {
+            // Zero-state: recent searches + helpful examples + pending PC note
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                val waiting = syncCounts.waitingCount + syncCounts.failedCount
+                if (waiting > 0) {
+                    item {
+                        PendingSearchNoticeCard(
+                            pendingCount = waiting,
+                            onOpenPcSync = onOpenPcSync
+                        )
+                    }
+                }
+
+                if (prefs.recentSearches.isNotEmpty()) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Recent searches",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            TextButton(
+                                onClick = { viewModel.clearRecentSearches() },
+                                modifier = Modifier.testTag("search_clear_recents_button")
+                            ) {
+                                Text("Clear")
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            prefs.recentSearches.forEach { recent ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { viewModel.submitSearchQuery(recent) }
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.History,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = recent,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { viewModel.removeRecentSearch(recent) },
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Filled.Close,
+                                            contentDescription = "Remove recent search",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Text(
+                        text = "Try searching for",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        dynamicExamples.forEach { example ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { viewModel.submitSearchQuery(example) }
+                                    .testTag("search_example_${example.lowercase().replace(" ", "_")}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = example,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Active search results
+            val resp = response
+            if (isSearching && resp == null) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            } else if (resp != null) {
+                val allFlatItems = remember(resp) { resp.allResults.map { it.timelineItem } }
+
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("search_results_list")
+                ) {
+                    // Removable parsed filter chips
+                    item {
+                        ParsedFilterChipsRow(
+                            parsed = resp.parsed,
+                            includeScreenshots = includeScreenshots,
+                            onDropFilter = { key -> viewModel.toggleDropFilter(key) },
+                            onToggleScreenshots = { viewModel.setIncludeScreenshotsInSearch(!includeScreenshots) }
+                        )
+                    }
+
+                    // Typo / alias suggestion chips if any
+                    if (resp.parsed.suggestions.isNotEmpty()) {
+                        item {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(resp.parsed.suggestions) { s ->
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            val replaced = query.replace(s.originalToken, s.suggestedText, ignoreCase = true)
+                                            viewModel.submitSearchQuery(replaced)
+                                        },
+                                        label = { Text("Did you mean \"${s.suggestedText}\"?") }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Notice if recent items are still waiting for PC analysis
+                    if (resp.pendingPcCount > 0) {
+                        item {
+                            PendingSearchNoticeCard(
+                                pendingCount = resp.pendingPcCount,
+                                onOpenPcSync = onOpenPcSync
+                            )
+                        }
+                    }
+
+                    // Exact results section
+                    if (resp.exactResults.isNotEmpty()) {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Exact results (${resp.exactResults.size})",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    modifier = Modifier.testTag("search_exact_header")
+                                )
+                                if (prefs.showTechnicalSearchDetails) {
+                                    Text(
+                                        text = "${resp.elapsedMs}ms · pool ${resp.candidatePoolSize}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                        items(
+                            items = resp.exactResults,
+                            key = { "exact_${it.timelineItem.copy.mobileUri}_${it.matchedTimestampSec ?: -1.0}" }
+                        ) { card ->
+                            val flatIdx = allFlatItems.indexOf(card.timelineItem).coerceAtLeast(0)
+                            SearchResultRowCard(
+                                card = card,
+                                showTechnicalDetails = prefs.showTechnicalSearchDetails,
+                                onClick = { onOpenViewer(allFlatItems, flatIdx, card.matchedTimestampSec) }
+                            )
+                        }
+                    }
+
+                    // Clearly labeled Related results section
+                    if (resp.relatedResults.isNotEmpty()) {
+                        item {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Related results (${resp.relatedResults.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("search_related_header")
+                            )
+                        }
+                        items(
+                            items = resp.relatedResults,
+                            key = { "rel_${it.timelineItem.copy.mobileUri}_${it.matchedTimestampSec ?: -1.0}" }
+                        ) { card ->
+                            val flatIdx = allFlatItems.indexOf(card.timelineItem).coerceAtLeast(0)
+                            SearchResultRowCard(
+                                card = card,
+                                showTechnicalDetails = prefs.showTechnicalSearchDetails,
+                                onClick = { onOpenViewer(allFlatItems, flatIdx, card.matchedTimestampSec) }
+                            )
+                        }
+                    }
+
+                    if (resp.exactResults.isEmpty() && resp.relatedResults.isEmpty()) {
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 40.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(
+                                    text = "No matching memories found",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = if (resp.pendingPcCount > 0) {
+                                        "Try removing a filter chip, or sync ${resp.pendingPcCount} waiting items with your PC."
+                                    } else {
+                                        "Try fewer words, another name, or include screenshots."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParsedFilterChipsRow(
+    parsed: ParsedQuery,
+    includeScreenshots: Boolean,
+    onDropFilter: (String) -> Unit,
+    onToggleScreenshots: () -> Unit
+) {
+    val chips = mutableListOf<Pair<String, String>>()
+    parsed.personSlots.forEach { slot ->
+        chips.add("person:${slot.label.lowercase(Locale.US)}" to slot.label)
+    }
+    parsed.placeFilter?.let { chips.add("place" to "Place: $it") }
+    parsed.yearFilter?.let { chips.add("year" to "Year: $it") }
+    parsed.monthFilter?.let { chips.add("month" to "Month: $it") }
+    parsed.solarLabel?.let { chips.add("solar" to it) }
+    parsed.mediaTypeHint?.let {
+        chips.add("media_type" to if (it == "video") "Videos" else "Photos")
+    }
+    if (parsed.explicitlyRequestsScreenshots) {
+        chips.add("screenshots" to "Screenshots")
+    }
+
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        items(chips) { (key, label) ->
+            InputChip(
+                selected = true,
+                onClick = { onDropFilter(key) },
+                label = { Text(label) },
+                trailingIcon = {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "Remove $label filter",
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                modifier = Modifier.testTag("search_filter_chip_$key")
+            )
+        }
+        if (!parsed.explicitlyRequestsScreenshots) {
+            item {
+                FilterChip(
+                    selected = includeScreenshots,
+                    onClick = onToggleScreenshots,
+                    label = { Text("Include screenshots") },
+                    modifier = Modifier.testTag("search_include_screenshots_chip")
                 )
             }
         }
@@ -562,176 +540,177 @@ fun SearchScreen(
 }
 
 @Composable
-private fun SearchResultItemCard(
-    card: SearchResultCard,
-    imageLoader: ImageLoader,
-    burstExpanded: Boolean,
-    onToggleBurst: () -> Unit,
-    onOpen: () -> Unit
+private fun SearchResultRowCard(
+    card: SearchMatchCard,
+    showTechnicalDetails: Boolean,
+    onClick: () -> Unit
 ) {
-    val item = card.timelineItem.item
-    val isVideo = item?.mediaType == "video"
-    val confidencePct = card.evidence.matchConfidencePct
-    // Keep footer super clean: skip verbose "Smart match (76%)" because the compact % pill sits cleanly on the photo!
-    val descriptiveSnippet = card.evidence.matchedVisualOrNote
-        ?.takeUnless { it.startsWith("Smart match", ignoreCase = true) }
-    val hasFooterContent = !card.evidence.heardQuote.isNullOrBlank() ||
-        card.evidence.seenPeopleLabels.isNotEmpty() ||
-        !card.evidence.matchedPlace.isNullOrBlank() ||
-        !descriptiveSnippet.isNullOrBlank() ||
-        (burstExpanded && card.burstSiblings.isNotEmpty())
+    val context = LocalContext.current
+    val item = card.timelineItem
+    val media = item.item
+    val isVideo = media?.mediaType == "video"
+    var techExpanded by remember { mutableStateOf(false) }
 
     Card(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onOpen)
-            .testTag("search_result_${item?.id ?: 0}")
+            .clickable(onClick = onClick)
+            .testTag("search_result_card")
     ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(1f)
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(Uri.parse(card.timelineItem.copy.mobileUri))
-                        .crossfade(true)
-                        .build(),
-                    imageLoader = imageLoader,
-                    contentDescription = card.timelineItem.copy.displayName.ifBlank { "Search result" },
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-
-                // Compact translucent match confidence pill overlaid on corner (takes zero extra height!)
-                if (confidencePct != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.58f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp)
-                    ) {
-                        Text(
-                            text = "$confidencePct%",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.inverseOnSurface,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-
-                if (isVideo) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.70f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.PlayArrow,
-                                contentDescription = "Jump to video moment",
-                                tint = MaterialTheme.colorScheme.inverseOnSurface,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = formatDurationSec(card.bestTimestampSec ?: item?.durationSec ?: 0.0),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.inverseOnSurface
-                            )
-                        }
-                    }
-                }
-                if (card.burstCount > 1) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .clickable(onClick = onToggleBurst)
-                    ) {
-                        Text(
-                            text = "+${card.burstCount - 1}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-            }
-
-            if (hasFooterContent) {
-                Column(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                Box(
+                    modifier = Modifier
+                        .size(84.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
                 ) {
-                    // Separate HEARD evidence line (never attributes speaker without independent proof!)
-                    if (!card.evidence.heardQuote.isNullOrBlank()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Filled.RecordVoiceOver,
-                                contentDescription = "Heard in video",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            val timeText = card.evidence.heardAtSec?.let { " · ${formatDurationSec(it)}" }.orEmpty()
-                            Text(
-                                text = "\"${card.evidence.heardQuote}\"$timeText",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                    AsyncImage(
+                        model = ImageRequest.Builder(context)
+                            .data(Uri.parse(item.copy.mobileUri))
+                            .crossfade(true)
+                            .size(300)
+                            .build(),
+                        contentDescription = item.copy.displayName,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (isVideo) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.7f),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.PlayArrow,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = card.matchedTimestampSec?.let { formatTimestampSec(it) }
+                                        ?: formatDurationMs(((media?.durationSec ?: 0.0) * 1000.0).toLong()),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.surface
+                                )
+                            }
                         }
                     }
-                    // Compact single-line people + place summary
-                    val peopleAndPlace = buildList {
-                        if (card.evidence.seenPeopleLabels.isNotEmpty()) {
-                            add(card.evidence.seenPeopleLabels.joinToString(", "))
-                        }
-                        card.evidence.matchedPlace?.let { add(it) }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = card.whyLine.ifBlank { item.copy.displayName },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val subtitle = buildList {
+                        media?.captureDateOnly?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        media?.placeName?.takeIf { it.isNotBlank() }?.let { add(it) }
+                        item.copy.album.takeIf { it.isNotBlank() }?.let { add(it) }
                     }.joinToString(" · ")
-                    if (peopleAndPlace.isNotBlank()) {
+                    if (subtitle.isNotBlank()) {
                         Text(
-                            text = peopleAndPlace,
-                            style = MaterialTheme.typography.labelSmall,
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    // Meaningful visual/OCR/note snippet
-                    if (!descriptiveSnippet.isNullOrBlank()) {
+                    if (!card.matchedMomentSnippet.isNullOrBlank()) {
                         Text(
-                            text = descriptiveSnippet,
-                            style = MaterialTheme.typography.labelSmall,
+                            text = card.matchedMomentSnippet,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    if (burstExpanded && card.burstSiblings.isNotEmpty()) {
-                        Text(
-                            text = "+${card.burstSiblings.size} similar shots",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.tertiary
                         )
                     }
                 }
             }
+
+            if (showTechnicalDetails && card.technicalDebugSummary.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { techExpanded = !techExpanded }
+                        .padding(vertical = 4.dp)
+                ) {
+                    Icon(
+                        Icons.Outlined.Info,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = if (techExpanded) "Hide technical details" else "Technical details",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (techExpanded) {
+                    Text(
+                        text = card.technicalDebugSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PendingSearchNoticeCard(
+    pendingCount: Int,
+    onOpenPcSync: () -> Unit
+) {
+    val semantic = LocalGallerySemanticColors.current
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = semantic.warningContainer.copy(alpha = 0.7f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onOpenPcSync)
+            .testTag("search_pending_pc_notice")
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Icon(
+                Icons.Filled.Computer,
+                contentDescription = null,
+                tint = semantic.warning,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = "$pendingCount recent items are waiting for PC analysis. Tap to sync.",
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = MaterialTheme.colorScheme.onSurface
+            )
         }
     }
 }

@@ -224,6 +224,18 @@ class QueryParser {
         for (idx in tokens.indices) {
             if (idx in consumedIndices) continue
             val tok = lowerTokens[idx]
+            if (tok == "golden") {
+                if (lowerTokens.getOrNull(idx + 1) == "hour" && (idx + 1) !in consumedIndices) {
+                    val key = "solar:golden_hour"
+                    if (key !in droppedFilterKeys && "solar" !in droppedFilterKeys) {
+                        solarPhases.add("golden_hour")
+                        if (solarLabel == null) solarLabel = "Golden hour"
+                        consumedIndices.add(idx)
+                        consumedIndices.add(idx + 1)
+                    }
+                }
+                continue
+            }
             val phases = RelationshipRules.SOLAR_KEYWORDS[tok]
             if (phases != null) {
                 val key = "solar:$tok"

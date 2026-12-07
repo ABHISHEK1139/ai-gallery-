@@ -2,12 +2,13 @@ package com.example.ui.screens
 
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -24,21 +25,29 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
-import androidx.compose.material.icons.filled.Face
-import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DriveFileMove
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.Collections
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -50,705 +59,767 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil.ImageLoader
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import coil.decode.VideoFrameDecoder
 import coil.request.ImageRequest
-import com.example.R
-import com.example.data.db.PersonWithCount
 import com.example.data.db.TimelineMediaItem
-import com.example.data.prefs.OperatingMode
-import com.example.data.prefs.UserPreferences
-import com.example.ui.IngestProgressState
+import com.example.media.MediaAccessLevel
+import com.example.ui.GalleryViewModel
+import com.example.ui.theme.LocalGallerySemanticColors
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Locale
 
+private sealed interface PhotoGridEntry {
+    data class DateHeader(val key: String, val label: String, val count: Int) : PhotoGridEntry
+    data class MediaCell(val timelineItem: TimelineMediaItem, val flatIndex: Int) : PhotoGridEntry
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PhotosScreen(
-    timeline: List<TimelineMediaItem>,
-    people: List<PersonWithCount>,
-    preferences: UserPreferences,
-    ingestProgress: IngestProgressState,
-    pickerGrantCount: Int,
-    onAddPhotosClick: () -> Unit,
-    onOpenPairPc: () -> Unit,
-    onOpenMedia: (mediaId: Long) -> Unit,
-    onQuickNamePerson: (personId: Long, name: String, relationship: String, isSelf: Boolean) -> Unit,
-    onDismissFaceNudge: (personId: Long) -> Unit,
-    onDismissTryCard: () -> Unit,
-    onAnalyzePendingNow: () -> Unit,
-    onPauseLocalIndexing: () -> Unit = {},
-    onResumeLocalIndexing: () -> Unit = {},
-    modifier: Modifier = Modifier
+    viewModel: GalleryViewModel,
+    onRequestMediaAccess: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onOpenViewer: (List<TimelineMediaItem>, Int) -> Unit,
+    onOpenPcSync: () -> Unit,
+    onShareSelected: (List<String>) -> Unit
 ) {
-    val context = LocalContext.current
-    val videoImageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .components { add(VideoFrameDecoder.Factory()) }
-            .build()
-    }
+    val timeline by viewModel.timeline.collectAsStateWithLifecycle()
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val syncCounts by viewModel.syncCounts.collectAsStateWithLifecycle()
+    val selectedUris by viewModel.selectedUris.collectAsStateWithLifecycle()
+    val mediaAccessLevel by viewModel.mediaAccessLevel.collectAsStateWithLifecycle()
+    val isIngesting by viewModel.isIngesting.collectAsStateWithLifecycle()
+    val ingestionLabel by viewModel.ingestionLabel.collectAsStateWithLifecycle()
+    val albums by viewModel.albums.collectAsStateWithLifecycle()
 
-    val columns = if (preferences.easyViewEnabled) 2 else 4
-    val pendingCount = remember(timeline) {
-        timeline.count { it.item?.indexTier == "pending_pc_sync" }
-    }
-    val hasIndexedItems = remember(timeline) {
-        timeline.any { it.item?.indexTier in setOf("mobile_draft", "pc_hd", "pc_partial") }
-    }
-    // Single gentle Lazy Face Nudge per session for an unnamed recurring person (14-day dismissal expires cleanly)
-    val nowUtcIso = remember {
-        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US).apply {
-            timeZone = java.util.TimeZone.getTimeZone("UTC")
-        }.format(java.util.Date())
-    }
-    val nudgeCandidate = remember(people, nowUtcIso) {
-        people.firstOrNull {
-            val dismissedUntil = it.person.nudgeDismissedUntilUtc
-            !it.person.isIgnored &&
-                it.person.displayName.isNullOrBlank() &&
-                (dismissedUntil.isNullOrBlank() || dismissedUntil <= nowUtcIso) &&
-                it.photoCount >= 2
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
+    var showMoveAlbumDialog by remember { mutableStateOf(false) }
+    var customAlbumName by remember { mutableStateOf("") }
+
+    val effectiveColumns = if (prefs.largeThumbnailsEnabled) 2 else prefs.gridColumns.coerceIn(2, 4)
+    val inSelectionMode = selectedUris.isNotEmpty()
+    val pendingCount = syncCounts.waitingCount + syncCounts.failedCount
+    val showPendingBanner = pendingCount > 0 && pendingCount != prefs.dismissedPendingBannerCount
+
+    val grouped = remember(timeline) { buildDateGroupedGrid(timeline) }
+    val dateJumpAnchors = remember(grouped) {
+        grouped.entries.mapIndexedNotNull { idx, entry ->
+            if (entry is PhotoGridEntry.DateHeader) entry.label to idx else null
         }
     }
 
-    val groupedByDate = remember(timeline) {
-        timeline.groupBy { entry ->
-            val rawDate = entry.item?.capturedAtUtc?.take(10)
-                ?: entry.item?.captureDateOnly
-                ?: "Recent Memories"
-            val place = entry.item?.placeName?.takeIf { it.isNotBlank() }
-            if (place != null) "$rawDate · $place" else rawDate
-        }
-    }
-
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(columns),
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("photos_timeline_grid"),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(if (preferences.easyViewEnabled) 10.dp else 4.dp),
-        verticalArrangement = Arrangement.spacedBy(if (preferences.easyViewEnabled) 10.dp else 4.dp)
-    ) {
-        // 1. Live ingestion / indexing progress bar with inline Pause button
-        if (ingestProgress.isRunning) {
-            item(span = { GridItemSpan(columns) }) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-                    shape = RoundedCornerShape(16.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = ingestProgress.statusText.ifBlank { "Organizing photos..." },
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                if (ingestProgress.total > 0) {
-                                    Text(
-                                        text = "${ingestProgress.done} of ${ingestProgress.total}",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            TextButton(
-                                onClick = onPauseLocalIndexing,
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                modifier = Modifier.testTag("pause_local_indexing_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Pause,
-                                    contentDescription = "Pause local indexing",
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("Pause", maxLines = 1, softWrap = false)
-                            }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        if (ingestProgress.total > 0) {
-                            val progress = (ingestProgress.done.toFloat() / ingestProgress.total.toFloat())
-                                .coerceIn(0f, 1f)
-                            LinearProgressIndicator(
-                                progress = { progress },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        } else {
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        }
-                    }
-                }
-            }
-        } else if (preferences.localIndexingPaused && (pendingCount > 0 || preferences.connectedFolderUris.isNotEmpty())) {
-            // Calm non-flashing paused bar with 1-tap Resume
-            item(span = { GridItemSpan(columns) }) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "Local indexing paused",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.weight(1f)
-                        )
-                        FilledTonalButton(
-                            onClick = onResumeLocalIndexing,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                            modifier = Modifier.testTag("resume_local_indexing_button")
-                        ) {
-                            Icon(Icons.Filled.PlayArrow, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Resume", maxLines = 1, softWrap = false)
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Compact library bar (only shown once photos are added; Welcome Card handles empty state)
-        if (timeline.isNotEmpty()) {
-            item(span = { GridItemSpan(columns) }) {
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(14.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "${timeline.size} memories",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            val subtitle = when {
-                                pickerGrantCount > 4500 -> "Near 5,000 item limit"
-                                preferences.localIndexingPaused -> "Paused · Offline gallery"
-                                preferences.connectedFolderUris.isNotEmpty() ->
-                                    "Auto-syncing ${preferences.connectedFolderUris.size} folder(s) · Private"
-                                else -> "Private & offline"
-                            }
-                            Text(
-                                text = subtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        FilledTonalButton(
-                            onClick = onAddPhotosClick,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("add_photos_scope_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.AddPhotoAlternate,
-                                contentDescription = "Add photos and folders",
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Add", maxLines = 1, softWrap = false)
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Pending action chip (strictly hidden while importing or paused so layout NEVER jumps!)
-        if (pendingCount > 0 && preferences.operatingMode != OperatingMode.PC_ASSISTED && !ingestProgress.isRunning && !preferences.localIndexingPaused) {
-            item(span = { GridItemSpan(columns) }) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
-                    shape = RoundedCornerShape(14.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "$pendingCount items waiting for offline search",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
-                            modifier = Modifier.weight(1f)
-                        )
-                        TextButton(
-                            onClick = onAnalyzePendingNow,
-                            modifier = Modifier.testTag("analyze_pending_now_button")
-                        ) {
-                            Text("Analyze Now", maxLines = 1, softWrap = false)
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Value-first Try-Before-Setup welcome card when library is empty or nothing indexed yet
-        if (timeline.isEmpty() || (!hasIndexedItems && !preferences.dismissedTryAlbumCard)) {
-            item(span = { GridItemSpan(columns) }) {
-                WelcomeOnboardingCard(
-                    hasItems = timeline.isNotEmpty(),
-                    onAddPhotosClick = onAddPhotosClick,
-                    onOpenPairPc = onOpenPairPc,
-                    onDismiss = onDismissTryCard
-                )
-            }
-        }
-
-        // 5. Lazy Face Nudge card (at most 1 per session)
-        if (nudgeCandidate != null) {
-            item(span = { GridItemSpan(columns) }) {
-                LazyFaceNudgeCard(
-                    candidate = nudgeCandidate,
-                    onQuickSave = onQuickNamePerson,
-                    onSkip = { onDismissFaceNudge(nudgeCandidate.person.id) }
-                )
-            }
-        }
-
-        // 6. Date-grouped photo & video timeline
-        groupedByDate.forEach { (sectionHeader, sectionItems) ->
-            item(span = { GridItemSpan(columns) }) {
-                Text(
-                    text = sectionHeader,
-                    style = if (preferences.easyViewEnabled) {
-                        MaterialTheme.typography.titleMedium
-                    } else {
-                        MaterialTheme.typography.titleSmall
-                    },
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(top = 12.dp, bottom = 4.dp, start = 4.dp)
-                )
-            }
-            items(sectionItems, key = { it.copy.mobileUri }) { entry ->
-                TimelineThumbnailCard(
-                    entry = entry,
-                    easyView = preferences.easyViewEnabled,
-                    showPendingBadge = preferences.operatingMode == OperatingMode.PC_ASSISTED && !ingestProgress.isRunning,
-                    imageLoader = videoImageLoader,
-                    onClick = { entry.item?.id?.let(onOpenMedia) }
-                )
-            }
-        }
-
-        item(span = { GridItemSpan(columns) }) {
-            Spacer(Modifier.height(24.dp))
-        }
-    }
-}
-
-@Composable
-private fun WelcomeOnboardingCard(
-    hasItems: Boolean,
-    onAddPhotosClick: () -> Unit,
-    onOpenPairPc: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+    Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
     ) {
-        Column {
-            Image(
-                painter = painterResource(id = R.drawable.img_gallery_hero_modern_1796542804534),
-                contentDescription = "Private offline photo gallery hero art",
-                contentScale = ContentScale.Crop,
+        if (isIngesting) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(168.dp)
-            )
-            Column(modifier = Modifier.padding(16.dp)) {
+                    .padding(horizontal = 20.dp, vertical = 6.dp)
+            ) {
                 Text(
-                    text = if (hasItems) "Try smart search on your memories" else "Your private, offline family gallery",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                    text = ingestionLabel.ifBlank { "Adding items..." },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
                 )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Select whole folders like Camera or WhatsApp, and search naturally without uploading to the cloud.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                Spacer(Modifier.height(14.dp))
-                val fontScale = LocalDensity.current.fontScale
-                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                    val stackButtons = maxWidth < 330.dp || fontScale > 1.15f
-                    if (stackButtons) {
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Button(
-                                onClick = onAddPhotosClick,
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("try_one_album_button")
-                            ) {
-                                Text(
-                                    text = if (hasItems) "Add Folder or Photos" else "Select Folder / Photos",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = onOpenPairPc,
-                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("welcome_pair_pc_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Computer,
-                                    contentDescription = "Pair with Home PC",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Pair PC", maxLines = 1, softWrap = false)
-                            }
-                        }
-                    } else {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Button(
-                                onClick = onAddPhotosClick,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                modifier = Modifier
-                                    .weight(1.25f)
-                                    .testTag("try_one_album_button")
-                            ) {
-                                Text(
-                                    text = if (hasItems) "Add Folder" else "Add Folder",
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = onOpenPairPc,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("welcome_pair_pc_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Computer,
-                                    contentDescription = "Pair with Home PC",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Pair PC", maxLines = 1, softWrap = false)
-                            }
-                        }
-                    }
-                }
-                if (hasItems) {
-                    TextButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.align(Alignment.End)
-                    ) {
-                        Text("Not now", maxLines = 1, softWrap = false)
-                    }
-                }
+                Spacer(Modifier.height(4.dp))
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
         }
-    }
-}
 
-@Composable
-private fun LazyFaceNudgeCard(
-    candidate: PersonWithCount,
-    onQuickSave: (personId: Long, name: String, relationship: String, isSelf: Boolean) -> Unit,
-    onSkip: () -> Unit
-) {
-    var selectedRel by remember { mutableStateOf<String?>(null) }
-    var enteredName by remember { mutableStateOf("") }
-
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("lazy_face_nudge_card")
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val cropFile = remember(candidate.coverCropPath) {
-                    candidate.coverCropPath?.let { java.io.File(it) }?.takeIf { it.exists() }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val avatarModel: Any? = cropFile ?: candidate.coverUri?.let { Uri.parse(it) }
-                    if (avatarModel != null) {
-                        AsyncImage(
-                            model = avatarModel,
-                            contentDescription = "Face preview",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Filled.Face,
-                            contentDescription = "Unnamed face",
-                            tint = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Seen in ${candidate.photoCount} photos — Who is this?",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "Name once to search by person.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
-                    )
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            val quickChips = listOf(
-                "me" to "Me",
-                "sister" to "Sister",
-                "brother" to "Brother",
-                "mom" to "Mom",
-                "dad" to "Dad",
-                "friend" to "Friend"
-            )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(quickChips.size) { idx ->
-                    val (key, label) = quickChips[idx]
-                    AssistChip(
-                        onClick = {
-                            if (key == "me") {
-                                onQuickSave(candidate.person.id, "Me", "me", true)
-                            } else {
-                                selectedRel = key
-                            }
-                        },
-                        label = { Text(label) }
-                    )
-                }
-                item {
-                    TextButton(onClick = onSkip) {
-                        Text("Skip")
-                    }
-                }
-            }
-            AnimatedVisibility(visible = selectedRel != null) {
+        // Contextual multi-select action bar (long-press selection)
+        AnimatedVisibility(visible = inSelectionMode) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(16.dp))
+            ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 8.dp),
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { viewModel.clearSelection() },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("photos_clear_selection_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "Clear selection",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        Text(
+                            text = "${selectedUris.size} selected",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { onShareSelected(selectedUris.toList()) },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("photos_share_selected_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.Share,
+                                contentDescription = "Share selected",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        IconButton(
+                            onClick = { showMoveAlbumDialog = true },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("photos_move_album_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.DriveFileMove,
+                                contentDescription = "Add to album",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        IconButton(
+                            onClick = { viewModel.removeSelectedFromApp() },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("photos_remove_selected_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.DeleteOutline,
+                                contentDescription = "Remove from app",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (timeline.isEmpty()) {
+            EmptyPhotosState(
+                accessLevel = mediaAccessLevel,
+                onRequestMediaAccess = onRequestMediaAccess,
+                onOpenAppSettings = onOpenAppSettings,
+                onRefreshLibrary = { viewModel.syncDeviceMediaLibrary(silent = false) }
+            )
+        } else {
+            // Compact toolbar: Library Refresh (and Manage Access when limited) + Large Thumbnails + Grid Density
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (mediaAccessLevel == MediaAccessLevel.LIMITED) {
+                        OutlinedButton(
+                            onClick = onRequestMediaAccess,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("photos_manage_limited_access_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.PhotoLibrary,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Manage access", style = MaterialTheme.typography.labelLarge)
+                        }
+                    } else if (mediaAccessLevel == MediaAccessLevel.DENIED) {
+                        OutlinedButton(
+                            onClick = onRequestMediaAccess,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("photos_allow_access_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.PhotoLibrary,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Allow access", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                    IconButton(
+                        onClick = { viewModel.syncDeviceMediaLibrary(silent = false) },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("photos_refresh_library_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.Refresh,
+                            contentDescription = "Refresh device photos and videos",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilterChip(
+                        selected = prefs.largeThumbnailsEnabled,
+                        onClick = { viewModel.setLargeThumbnails(!prefs.largeThumbnailsEnabled) },
+                        label = { Text("Large") },
+                        modifier = Modifier.testTag("photos_large_thumbs_toggle")
+                    )
+                    IconButton(
+                        onClick = {
+                            val nextCols = when (effectiveColumns) {
+                                2 -> 3
+                                3 -> 4
+                                else -> 2
+                            }
+                            if (prefs.largeThumbnailsEnabled) viewModel.setLargeThumbnails(false)
+                            viewModel.setGridColumns(nextCols)
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("photos_grid_density_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.GridView,
+                            contentDescription = "Change grid size ($effectiveColumns columns)",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Dismissible summary banner for items waiting on PC analysis
+            AnimatedVisibility(visible = showPendingBanner) {
+                PendingPcSummaryBanner(
+                    pendingCount = pendingCount,
+                    onOpenPcSync = onOpenPcSync,
+                    onDismiss = { viewModel.dismissPendingBanner(pendingCount) }
+                )
+            }
+
+            // Quick date-jump strip for large libraries
+            if (dateJumpAnchors.size > 1) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(
-                        value = enteredName,
-                        onValueChange = { enteredName = it },
-                        label = { Text("Name (e.g. Ananya)") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(
-                        onClick = {
-                            val rel = selectedRel ?: "friend"
-                            onQuickSave(
-                                candidate.person.id,
-                                enteredName.ifBlank { rel.replaceFirstChar { it.uppercase() } },
-                                rel,
-                                rel == "me"
+                    items(dateJumpAnchors) { (label, targetIndex) ->
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable {
+                                    scope.launch { gridState.animateScrollToItem(targetIndex) }
+                                }
+                        ) {
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                             )
-                            selectedRel = null
-                            enteredName = ""
                         }
-                    ) {
-                        Text("Save")
+                    }
+                }
+            }
+
+            // Main photo/video grid — photography is the hero, clean 3.dp gutters
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(effectiveColumns),
+                state = gridState,
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("photos_grid")
+            ) {
+                items(
+                    items = grouped.entries,
+                    span = { entry ->
+                        when (entry) {
+                            is PhotoGridEntry.DateHeader -> GridItemSpan(effectiveColumns)
+                            is PhotoGridEntry.MediaCell -> GridItemSpan(1)
+                        }
+                    },
+                    key = { entry ->
+                        when (entry) {
+                            is PhotoGridEntry.DateHeader -> "hdr_${entry.key}"
+                            is PhotoGridEntry.MediaCell -> entry.timelineItem.copy.mobileUri
+                        }
+                    }
+                ) { entry ->
+                    when (entry) {
+                        is PhotoGridEntry.DateHeader -> {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = entry.label,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Text(
+                                    text = "${entry.count}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        is PhotoGridEntry.MediaCell -> {
+                            val item = entry.timelineItem
+                            val uri = item.copy.mobileUri
+                            val isSelected = uri in selectedUris
+                            PhotoGridTile(
+                                item = item,
+                                isSelected = isSelected,
+                                inSelectionMode = inSelectionMode,
+                                onClick = {
+                                    if (inSelectionMode) {
+                                        viewModel.toggleSelection(uri)
+                                    } else {
+                                        onOpenViewer(timeline, entry.flatIndex)
+                                    }
+                                },
+                                onLongClick = { viewModel.toggleSelection(uri) }
+                            )
+                        }
                     }
                 }
             }
         }
     }
-}
 
-@Composable
-private fun TimelineThumbnailCard(
-    entry: TimelineMediaItem,
-    easyView: Boolean,
-    showPendingBadge: Boolean,
-    imageLoader: ImageLoader,
-    onClick: () -> Unit
-) {
-    val item = entry.item
-    val isVideo = item?.mediaType == "video"
-    val isPending = item?.indexTier == "pending_pc_sync"
-
-    Card(
-        shape = RoundedCornerShape(if (easyView) 16.dp else 8.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .testTag("timeline_item_${item?.id ?: entry.copy.mobileUri.hashCode()}")
-    ) {
-        Column {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(if (easyView) 1.05f else 1f)
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(Uri.parse(entry.copy.mobileUri))
-                        .crossfade(true)
-                        .build(),
-                    imageLoader = imageLoader,
-                    contentDescription = entry.copy.displayName.ifBlank { "Gallery photo" },
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-
-                // Video duration badge
-                if (isVideo) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.65f),
-                        shape = RoundedCornerShape(8.dp),
+    if (showMoveAlbumDialog) {
+        AlertDialog(
+            onDismissRequest = { showMoveAlbumDialog = false },
+            title = { Text("Add to album") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = customAlbumName,
+                        onValueChange = { customAlbumName = it },
+                        label = { Text("New or existing album name") },
+                        singleLine = true,
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(6.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.PlayArrow,
-                                contentDescription = "Video",
-                                tint = MaterialTheme.colorScheme.inverseOnSurface,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = formatDurationSec(item?.durationSec ?: 0.0),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.inverseOnSurface
-                            )
-                        }
-                    }
-                }
-
-                // Subtle pending badge only in PC-First mode when idle (solar day/night icons intentionally omitted for clean gallery photos)
-                if (isPending && showPendingBadge) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.92f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.Schedule,
-                                contentDescription = "Waiting for PC smart search",
-                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            if (easyView) {
-                                Spacer(Modifier.width(3.dp))
-                                Text(
-                                    text = "Pending",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                            .fillMaxWidth()
+                            .testTag("photos_album_name_input")
+                    )
+                    if (albums.isNotEmpty()) {
+                        Text(
+                            text = "Or pick an existing album:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(albums.take(8)) { album ->
+                                FilterChip(
+                                    selected = customAlbumName.equals(album.albumName, ignoreCase = true),
+                                    onClick = { customAlbumName = album.albumName },
+                                    label = { Text(album.albumName, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                                 )
                             }
                         }
                     }
                 }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.moveSelectedToAlbum(customAlbumName)
+                        customAlbumName = ""
+                        showMoveAlbumDialog = false
+                    },
+                    enabled = customAlbumName.isNotBlank(),
+                    modifier = Modifier.testTag("photos_confirm_move_album_button")
+                ) {
+                    Text("Move")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMoveAlbumDialog = false }) {
+                    Text("Cancel")
+                }
             }
+        )
+    }
+}
 
-            if (easyView) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    val captionOrNote = entry.noteBody?.takeIf { it.isNotBlank() }
-                        ?: item?.placeName?.takeIf { it.isNotBlank() }
-                        ?: item?.visualLabels?.split(",")?.firstOrNull()?.trim()?.takeIf { it.isNotBlank() }
-                        ?: entry.copy.album
+@Composable
+private fun PendingPcSummaryBanner(
+    pendingCount: Int,
+    onOpenPcSync: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val semantic = LocalGallerySemanticColors.current
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .clickable(onClick = onOpenPcSync)
+            .testTag("photos_pending_pc_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(semantic.warningContainer)
+                ) {
+                    Icon(
+                        Icons.Filled.Computer,
+                        contentDescription = null,
+                        tint = semantic.warning,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Column {
                     Text(
-                        text = captionOrNote,
+                        text = "$pendingCount new ${if (pendingCount == 1) "item" else "items"} waiting for your PC",
                         style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    val dateLabel = item?.capturedAtUtc?.take(10) ?: item?.captureDateOnly ?: "Saved photo"
                     Text(
-                        text = dateLabel,
+                        text = "Tap to open PC & Sync",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("photos_dismiss_pending_banner_button")
+            ) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Dismiss waiting banner",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
 
-fun formatDurationSec(seconds: Double): String {
-    val total = seconds.toInt().coerceAtLeast(0)
-    val mins = total / 60
-    val secs = total % 60
-    return "%d:%02d".format(mins, secs)
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun PhotoGridTile(
+    item: TimelineMediaItem,
+    isSelected: Boolean,
+    inSelectionMode: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val semantic = LocalGallerySemanticColors.current
+    val mediaItem = item.item
+    val isVideo = mediaItem?.mediaType == "video"
+    val isPendingPc = mediaItem != null &&
+        mediaItem.pcAnalysisState in setOf("pending_pc", "processing", "partial", "failed")
+
+    Box(
+        modifier = Modifier
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(4.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .then(
+                if (isSelected) {
+                    Modifier.border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(4.dp))
+                } else Modifier
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+            .semantics {
+                contentDescription = buildString {
+                    append(if (isVideo) "Video" else "Photo")
+                    append(": ")
+                    append(item.copy.displayName)
+                    if (isPendingPc) append(", waiting for PC analysis")
+                }
+            }
+    ) {
+        AsyncImage(
+            model = ImageRequest.Builder(context)
+                .data(Uri.parse(item.copy.mobileUri))
+                .crossfade(true)
+                .size(420)
+                .build(),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        // Video duration pill in bottom-right corner
+        if (isVideo) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.65f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.PlayArrow,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        text = formatDurationMs(((mediaItem?.durationSec ?: 0.0) * 1000.0).toLong()),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.surface
+                    )
+                }
+            }
+        }
+
+        // Subtle 8.dp dot ONLY when waiting for PC (never noisy labels covering every photo)
+        if (isPendingPc && !inSelectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (mediaItem?.pcAnalysisState == "failed") MaterialTheme.colorScheme.error
+                        else semantic.pendingDot
+                    )
+            )
+        }
+
+        if (inSelectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isSelected) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isSelected) {
+                    Icon(
+                        Icons.Filled.CheckCircle,
+                        contentDescription = "Selected",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmptyPhotosState(
+    accessLevel: MediaAccessLevel,
+    onRequestMediaAccess: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onRefreshLibrary: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 28.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(80.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer)
+        ) {
+            Icon(
+                Icons.Outlined.Collections,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(38.dp)
+            )
+        }
+        Spacer(Modifier.height(20.dp))
+        Text(
+            text = when (accessLevel) {
+                MediaAccessLevel.DENIED -> "Allow access to your photos & videos"
+                MediaAccessLevel.LIMITED -> "Limited photo access active"
+                MediaAccessLevel.FULL -> "No photos or videos found yet"
+            },
+            style = MaterialTheme.typography.headlineSmall,
+            color = MaterialTheme.colorScheme.onBackground
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = when (accessLevel) {
+                MediaAccessLevel.DENIED ->
+                    "Choose \"Allow all\" to browse your entire library automatically, or \"Allow limited access\" to pick specific photos and videos. Deleted items are cleaned up automatically."
+                MediaAccessLevel.LIMITED ->
+                    "Choose photos and videos to show here, or switch to full library access anytime."
+                MediaAccessLevel.FULL ->
+                    "New photos and videos you capture or save on this device will appear here automatically."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(24.dp))
+        if (accessLevel != MediaAccessLevel.FULL) {
+            Button(
+                onClick = onRequestMediaAccess,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("empty_allow_media_access_button")
+            ) {
+                Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (accessLevel == MediaAccessLevel.LIMITED) "Select photos or allow all"
+                    else "Allow photo & video access"
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            TextButton(
+                onClick = onOpenAppSettings,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("empty_open_app_settings_button")
+            ) {
+                Text("Open system permission settings")
+            }
+        } else {
+            OutlinedButton(
+                onClick = onRefreshLibrary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("empty_refresh_library_button")
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null)
+                Spacer(Modifier.width(8.dp))
+                Text("Refresh library")
+            }
+        }
+    }
+}
+
+private data class GroupedGridResult(val entries: List<PhotoGridEntry>)
+
+private fun buildDateGroupedGrid(items: List<TimelineMediaItem>): GroupedGridResult {
+    if (items.isEmpty()) return GroupedGridResult(emptyList())
+    val entries = mutableListOf<PhotoGridEntry>()
+    val monthFmt = SimpleDateFormat("MMMM yyyy", Locale.US)
+    val parseFmt = SimpleDateFormat("yyyy-MM", Locale.US)
+
+    var currentKey: String? = null
+    var headerIndex = -1
+    var countInGroup = 0
+
+    items.forEachIndexed { idx, item ->
+        val rawDate = item.item?.capturedAtUtc ?: item.item?.captureDateOnly ?: item.item?.updatedAt
+        val key = rawDate?.take(7)?.takeIf { it.length == 7 && it[4] == '-' } ?: "unknown"
+        if (key != currentKey) {
+            if (headerIndex >= 0) {
+                val prev = entries[headerIndex] as PhotoGridEntry.DateHeader
+                entries[headerIndex] = prev.copy(count = countInGroup)
+            }
+            val label = if (key == "unknown") {
+                "Earlier"
+            } else {
+                runCatching { parseFmt.parse(key)?.let { monthFmt.format(it) } }.getOrNull() ?: key
+            }
+            headerIndex = entries.size
+            entries.add(PhotoGridEntry.DateHeader(key, label, 0))
+            currentKey = key
+            countInGroup = 0
+        }
+        entries.add(PhotoGridEntry.MediaCell(item, idx))
+        countInGroup++
+    }
+    if (headerIndex >= 0) {
+        val last = entries[headerIndex] as PhotoGridEntry.DateHeader
+        entries[headerIndex] = last.copy(count = countInGroup)
+    }
+    return GroupedGridResult(entries)
+}
+
+internal fun formatDurationMs(durationMs: Long): String {
+    val totalSec = (durationMs / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return String.format(Locale.US, "%d:%02d", mins, secs)
+}
+
+internal fun formatTimestampSec(sec: Double): String {
+    val total = sec.toLong().coerceAtLeast(0L)
+    val hrs = total / 3600L
+    val mins = (total % 3600L) / 60L
+    val rem = total % 60L
+    return if (hrs > 0) String.format(Locale.US, "%d:%02d:%02d", hrs, mins, rem)
+    else String.format(Locale.US, "%02d:%02d", mins, rem)
 }

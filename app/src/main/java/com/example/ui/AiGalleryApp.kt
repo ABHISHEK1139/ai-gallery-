@@ -1,10 +1,17 @@
 package com.example.ui
 
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.media.MediaAccessLevel
+import com.example.media.MediaLibrarySyncManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -143,17 +150,55 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
             navigateBack()
         }
 
-        // Zero-permission Photo Picker & SAF folder launchers
-        val photoPickerLauncher = rememberLauncherForActivityResult(
-            ActivityResultContracts.PickMultipleVisualMedia(maxItems = 50)
-        ) { uris ->
-            if (uris.isNotEmpty()) viewModel.importPickerUris(uris)
+        // Native Android 14+ Media Permission launcher ("Allow limited access" / "Allow all" / "Don't allow")
+        val mediaPermissionLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { _ ->
+            viewModel.onMediaPermissionResult()
+        }
+
+        val requestMediaAccess: () -> Unit = {
+            mediaPermissionLauncher.launch(MediaLibrarySyncManager.requiredMediaPermissions())
+        }
+
+        val openAppPermissionSettings: () -> Unit = {
+            runCatching {
+                val intent = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.fromParts("package", context.packageName, null)
+                )
+                context.startActivity(intent)
+            }.onFailure {
+                viewModel.showMessage("Open Settings > Apps to manage photo access")
+            }
         }
 
         val folderPickerLauncher = rememberLauncherForActivityResult(
             ActivityResultContracts.OpenDocumentTree()
         ) { treeUri ->
             if (treeUri != null) viewModel.connectAndScanFolder(treeUri)
+        }
+
+        // Automatically reconcile newly added or externally deleted photos/videos on resume
+        val lifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(lifecycleOwner) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    viewModel.refreshMediaPermissionAndSync(silent = true)
+                }
+            }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
+
+        // Prompt once on first launch if media access hasn't been granted yet
+        var promptedPermissionOnce by rememberSaveable { mutableStateOf(false) }
+        val mediaAccessLevel by viewModel.mediaAccessLevel.collectAsStateWithLifecycle()
+        LaunchedEffect(mediaAccessLevel, promptedPermissionOnce) {
+            if (!promptedPermissionOnce && mediaAccessLevel == MediaAccessLevel.DENIED) {
+                promptedPermissionOnce = true
+                requestMediaAccess()
+            }
         }
 
         val exportBackupLauncher = rememberLauncherForActivityResult(
@@ -246,11 +291,6 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
             viewModel.dismissSnackbar()
         }
 
-        val openAddPhotos: () -> Unit = {
-            photoPickerLauncher.launch(
-                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-            )
-        }
         val openConnectFolder: () -> Unit = {
             folderPickerLauncher.launch(null)
         }
@@ -320,6 +360,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                     onOpenRecentlyRemoved = { navigateTo(AppDestination.RecentlyRemoved) },
                     onExportBackup = { exportBackupLauncher.launch("ai_gallery_backup.json") },
                     onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
+                    onManageMediaAccess = requestMediaAccess,
                     onConnectFolder = openConnectFolder
                 )
             }
@@ -410,8 +451,8 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                 when (activeTab) {
                                     PrimaryTab.PHOTOS -> PhotosScreen(
                                         viewModel = viewModel,
-                                        onAddPhotos = openAddPhotos,
-                                        onConnectFolder = openConnectFolder,
+                                        onRequestMediaAccess = requestMediaAccess,
+                                        onOpenAppSettings = openAppPermissionSettings,
                                         onOpenViewer = { list, idx ->
                                             navigateTo(AppDestination.MediaViewer(list, idx))
                                         },
@@ -435,6 +476,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
 
                                     PrimaryTab.ALBUMS -> AlbumsScreen(
                                         viewModel = viewModel,
+                                        onRequestMediaAccess = requestMediaAccess,
                                         onConnectFolder = openConnectFolder,
                                         onOpenAlbum = { album ->
                                             navigateTo(
@@ -476,7 +518,7 @@ private fun GalleryTopHeader(
         PcConnectionUiState.ANALYZING_ON_PC -> "Analyzing…" to MaterialTheme.colorScheme.primary
         PcConnectionUiState.RECEIVING_RESULTS -> "Receiving…" to MaterialTheme.colorScheme.primary
         PcConnectionUiState.CLEANUP_PENDING -> "Cleaning up…" to semantic.warning
-        PcConnectionUiState.PC_AVAILABLE -> if (waitingCount > 0) "$waitingCount waiting" else "PC ready" to semantic.warning
+        PcConnectionUiState.PC_AVAILABLE -> (if (waitingCount > 0) "$waitingCount waiting" else "PC ready") to semantic.warning
         PcConnectionUiState.UP_TO_DATE -> "PC up to date" to semantic.ready
     }
 

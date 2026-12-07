@@ -311,6 +311,51 @@ data class PersonRejectionEntity(
     }
 }
 
+/**
+ * Durable event recorded when two or more people or PC-discovered clusters are merged on the phone.
+ * Allows the same PC to merge existing face embedding pools with zero photo re-uploads, while
+ * preserving lineage for stratified 15-reference bootstrap on new PCs.
+ */
+@Entity(
+    tableName = "person_merge_events",
+    indices = [
+        Index(value = ["edit_sequence"]),
+        Index(value = ["target_person_uuid"])
+    ]
+)
+data class PersonMergeEventEntity(
+    @PrimaryKey @ColumnInfo(name = "merge_event_uuid") val mergeEventUuid: String,
+    @ColumnInfo(name = "target_person_uuid") val targetPersonUuid: String,
+    @ColumnInfo(name = "absorbed_person_uuids_json") val absorbedPersonUuidsJson: String = "[]",
+    @ColumnInfo(name = "absorbed_pc_person_ids_json") val absorbedPcPersonIdsJson: String = "[]",
+    @ColumnInfo(name = "edit_sequence") val editSequence: Long,
+    val reverted: Boolean = false,
+    @ColumnInfo(name = "created_at") val createdAt: String
+)
+
+/**
+ * Durable event recorded when a user moves faces out of a mixed person or splits a misgrouped
+ * cluster on the phone. Instructs the PC to rebuild clean centroids and re-check unlocked faces.
+ */
+@Entity(
+    tableName = "person_split_events",
+    indices = [
+        Index(value = ["edit_sequence"]),
+        Index(value = ["source_person_uuid"])
+    ]
+)
+data class PersonSplitEventEntity(
+    @PrimaryKey @ColumnInfo(name = "split_event_uuid") val splitEventUuid: String,
+    @ColumnInfo(name = "source_person_uuid") val sourcePersonUuid: String? = null,
+    @ColumnInfo(name = "source_pc_person_id") val sourcePcPersonId: String? = null,
+    @ColumnInfo(name = "new_person_uuid") val newPersonUuid: String? = null,
+    @ColumnInfo(name = "moved_faces_json") val movedFacesJson: String = "[]",
+    @ColumnInfo(name = "recheck_unlocked_faces") val recheckUnlockedFaces: Boolean = true,
+    @ColumnInfo(name = "edit_sequence") val editSequence: Long,
+    val reverted: Boolean = false,
+    @ColumnInfo(name = "created_at") val createdAt: String
+)
+
 @Entity(tableName = "memory_notes")
 data class MemoryNoteEntity(
     @PrimaryKey @ColumnInfo(name = "file_hash") val fileHash: String,

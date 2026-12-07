@@ -16,6 +16,7 @@ import androidx.media3.transformer.Transformer
 import androidx.room.withTransaction
 import com.example.ai.EmbeddingGemmaEngine
 import com.example.data.GalleryRepository
+import com.example.data.db.AuthorizedPersonReferenceRow
 import com.example.data.db.FaceCorrectionEntity
 import com.example.data.db.FaceEntity
 import com.example.data.db.MediaCopyEntity
@@ -26,7 +27,9 @@ import com.example.data.db.PairedPcEntity
 import com.example.data.db.PcPersonLinkEntity
 import com.example.data.db.PcTaskHistoryEntity
 import com.example.data.db.PersonEntity
+import com.example.data.db.PersonMergeEventEntity
 import com.example.data.db.PersonRejectionEntity
+import com.example.data.db.PersonSplitEventEntity
 import com.example.data.db.SyncBatchEntity
 import com.example.data.db.SyncUploadEntity
 import com.example.data.db.VideoMomentEntity
@@ -164,9 +167,15 @@ sealed interface AlbumSelectionSpec {
 internal data class AuthorizedSyncScope(
     val eligibleCopies: List<MediaCopyEntity>,
     val itemsToUpload: List<Pair<MediaItemEntity, MediaCopyEntity>>,
+    val authorizedItemsByHash: Map<String, Pair<MediaItemEntity, MediaCopyEntity>>,
     val authorizedFileHashes: Set<String>,
     val authorizedMediaIds: Set<Long>,
+    val allActivePeople: List<PersonEntity>,
     val peopleEdits: List<PersonEntity>,
+    val pcPersonLinks: List<PcPersonLinkEntity>,
+    val referenceFacesByPersonUuid: Map<String, List<AuthorizedPersonReferenceRow>>,
+    val mergeEvents: List<PersonMergeEventEntity>,
+    val splitEvents: List<PersonSplitEventEntity>,
     val noteEdits: List<MemoryNoteEntity>,
     val correctionEdits: List<FaceCorrectionEntity>,
     val rejectionEdits: List<PersonRejectionEntity>,
@@ -203,6 +212,7 @@ class PcSyncClient(
         const val SAFE_BATCH_MAX_FILES = 250
         const val SAFE_BATCH_MAX_BYTES = 2L * 1024L * 1024L * 1024L
         const val DEFAULT_MAX_FILE_BYTES = 2L * 1024L * 1024L * 1024L
+        const val DEFAULT_MAX_REFS_PER_PERSON = 15
         const val DISCONNECTED_PROCESSING_MESSAGE =
             "Your PC is processing the received items. Reconnect to collect results."
 
@@ -599,7 +609,8 @@ class PcSyncClient(
      */
     internal suspend fun buildAuthorizedScope(
         pc: PairedPcEntity,
-        availableModels: Map<String, Boolean>? = null
+        availableModels: Map<String, Boolean>? = null,
+        maxRefsPerPerson: Int = DEFAULT_MAX_REFS_PER_PERSON
     ): AuthorizedSyncScope {
         val selection = parseSelectedAlbumsStrict(pc.selectedAlbumsJson)
         val selectedAlbums: Set<String>? = when (selection) {
@@ -648,6 +659,7 @@ class PcSyncClient(
         ).toSet()
 
         val itemsToUpload = mutableListOf<Pair<MediaItemEntity, MediaCopyEntity>>()
+        val authorizedItemsByHash = LinkedHashMap<String, Pair<MediaItemEntity, MediaCopyEntity>>()
         val seenUploadIds = mutableSetOf<Long>()
         val authorizedFileHashes = mutableSetOf<String>()
 
@@ -656,6 +668,7 @@ class PcSyncClient(
             val item = itemsById[mid] ?: continue
             if (item.pcAnalysisState == "excluded") continue
             authorizedFileHashes.add(item.fileHash)
+            authorizedItemsByHash.putIfAbsent(item.fileHash, item to copy)
             val history = taskHistoryByHash[item.fileHash].orEmpty()
             val hasVec = item.id in compatibleEmbedIds
             if (needsPcWork(item, pc, history, hasVec, availableModels) && seenUploadIds.add(item.id)) {
@@ -663,25 +676,189 @@ class PcSyncClient(
             }
         }
 
-        // Revision-based edit sync: only pending people edits + corrections newer than pc.lastSyncedEditSeq
+        // One-shot startup People directory + 15-reference stratified query + merge/split/correction deltas
+        val allActivePeople = repository.dao.getAllPeople().filter { !it.isIgnored }
+        val pendingPeople = repository.dao.getPeoplePendingSync()
+        val pcPersonLinks = repository.dao.getAllPcPersonLinksForPc(pc.pcId)
+        val referenceFacesByPersonUuid = repository.selectStratifiedReferenceFaces(
+            maxRefsPerPerson = maxRefsPerPerson,
+            allowedFileHashes = authorizedFileHashes
+        )
         val newCorrections = repository.dao.getFaceCorrectionsAfterSeq(pc.lastSyncedEditSeq)
             .filter { it.fileHash in authorizedFileHashes }
-        val maxSeq = newCorrections.maxOfOrNull { it.editSequence } ?: pc.lastSyncedEditSeq
-        val pendingPeople = repository.dao.getPeoplePendingSync()
+        val newMerges = repository.dao.getPersonMergeEventsAfterSeq(pc.lastSyncedEditSeq)
+        val newSplits = repository.dao.getPersonSplitEventsAfterSeq(pc.lastSyncedEditSeq)
+        val maxSeq = maxOf(
+            pc.lastSyncedEditSeq,
+            newCorrections.maxOfOrNull { it.editSequence } ?: 0L,
+            newMerges.maxOfOrNull { it.editSequence } ?: 0L,
+            newSplits.maxOfOrNull { it.editSequence } ?: 0L
+        )
         val scopedNotes = repository.dao.getAllMemoryNotes().filter { it.fileHash in authorizedFileHashes }
         val rejections = repository.dao.getAllPersonRejections()
 
         return AuthorizedSyncScope(
             eligibleCopies = scopedCopies,
             itemsToUpload = itemsToUpload,
+            authorizedItemsByHash = authorizedItemsByHash,
             authorizedFileHashes = authorizedFileHashes,
             authorizedMediaIds = authorizedMediaIds,
+            allActivePeople = allActivePeople,
             peopleEdits = pendingPeople,
+            pcPersonLinks = pcPersonLinks,
+            referenceFacesByPersonUuid = referenceFacesByPersonUuid,
+            mergeEvents = newMerges,
+            splitEvents = newSplits,
             noteEdits = scopedNotes,
             correctionEdits = newCorrections,
             rejectionEdits = rejections,
             maxCorrectionSeqIncluded = maxSeq
         )
+    }
+
+    /**
+     * Builds paginated JSON bodies for `POST /sync/upload-edits` so startup People bootstrap,
+     * stratified 15-reference face manifests, same-PC merge events, split/reassignment events,
+     * face corrections, rejections, and memory notes stay under 256 KiB per HTTP page.
+     */
+    internal fun buildPeopleBootstrapPages(
+        batchId: String,
+        syncMode: String,
+        maxRefsPerPerson: Int,
+        scope: AuthorizedSyncScope,
+        maxPageBytes: Int = 256 * 1024
+    ): List<JSONObject> {
+        val peopleSource = if (syncMode == "bootstrap") scope.allActivePeople else scope.peopleEdits
+        val allRefRows = if (syncMode == "bootstrap") {
+            scope.referenceFacesByPersonUuid.values.flatten()
+        } else {
+            val dirtyUuids = scope.peopleEdits.map { it.personUuid }.toSet() +
+                scope.mergeEvents.map { it.targetPersonUuid }.toSet() +
+                scope.splitEvents.mapNotNull { it.sourcePersonUuid }.toSet() +
+                scope.splitEvents.mapNotNull { it.newPersonUuid }.toSet()
+            scope.referenceFacesByPersonUuid
+                .filterKeys { it in dirtyUuids }
+                .values
+                .flatten()
+        }
+
+        fun encodePerson(p: PersonEntity) = JSONObject().apply {
+            put("person_uuid", p.personUuid)
+            put("edit_revision", p.editRevision)
+            put("display_name", p.displayName ?: JSONObject.NULL)
+            put("relationship", p.relationship ?: JSONObject.NULL)
+            put("is_self", p.isSelf)
+            put("aliases_json", p.aliasesJson)
+            put("is_ignored", p.isIgnored)
+            put("updated_at", p.updatedAt)
+        }
+
+        fun encodeLink(l: PcPersonLinkEntity) = JSONObject().apply {
+            put("pc_person_id", l.pcPersonId)
+            put("person_uuid", l.personUuid ?: JSONObject.NULL)
+            put("link_state", l.linkState)
+            put("link_revision", l.linkRevision)
+            put("updated_at", l.updatedAt)
+        }
+
+        fun encodeRef(r: AuthorizedPersonReferenceRow) = JSONObject().apply {
+            put("person_uuid", r.personUuid)
+            put("file_hash", r.fileHash)
+            put("segment_time_sec", r.segmentTimeSec)
+            put("bbox_norm", runCatching { JSONArray(r.bboxNormJson) }.getOrElse { JSONArray() })
+            put("quality_score", r.qualityScore.toDouble())
+            put("source_pc_person_id", r.sourcePcPersonId ?: JSONObject.NULL)
+            put("manual_lock", r.manualLock)
+        }
+
+        fun encodeMerge(m: PersonMergeEventEntity) = JSONObject().apply {
+            put("merge_event_uuid", m.mergeEventUuid)
+            put("target_person_uuid", m.targetPersonUuid)
+            put("absorbed_person_uuids", runCatching { JSONArray(m.absorbedPersonUuidsJson) }.getOrElse { JSONArray() })
+            put("absorbed_pc_person_ids", runCatching { JSONArray(m.absorbedPcPersonIdsJson) }.getOrElse { JSONArray() })
+            put("edit_sequence", m.editSequence)
+            put("reverted", m.reverted)
+            put("created_at", m.createdAt)
+        }
+
+        fun encodeSplit(s: PersonSplitEventEntity) = JSONObject().apply {
+            put("split_event_uuid", s.splitEventUuid)
+            put("source_person_uuid", s.sourcePersonUuid ?: JSONObject.NULL)
+            put("source_pc_person_id", s.sourcePcPersonId ?: JSONObject.NULL)
+            put("new_person_uuid", s.newPersonUuid ?: JSONObject.NULL)
+            put("moved_faces", runCatching { JSONArray(s.movedFacesJson) }.getOrElse { JSONArray() })
+            put("recheck_unlocked_faces", s.recheckUnlockedFaces)
+            put("edit_sequence", s.editSequence)
+            put("reverted", s.reverted)
+            put("created_at", s.createdAt)
+        }
+
+        fun encodeCorrection(c: FaceCorrectionEntity) = JSONObject().apply {
+            put("correction_uuid", c.correctionUuid)
+            put("file_hash", c.fileHash)
+            put("segment_time_sec", c.segmentTimeSec)
+            put("bbox_norm_json", c.bboxNormJson)
+            put("person_uuid", c.personUuid ?: JSONObject.NULL)
+            put("pc_person_id", c.pcPersonId ?: JSONObject.NULL)
+            put("action", c.action)
+            put("status", c.status)
+            put("edit_sequence", c.editSequence)
+            put("updated_at", c.updatedAt)
+        }
+
+        fun encodeRejection(r: PersonRejectionEntity) = JSONObject().apply {
+            put("person_a_uuid", r.personAUuid)
+            put("person_b_uuid", r.personBUuid)
+        }
+
+        fun encodeNote(n: MemoryNoteEntity) = JSONObject().apply {
+            put("file_hash", n.fileHash)
+            put("note_revision", n.revision)
+            put("body", n.body)
+            put("updated_at", n.updatedAt)
+        }
+
+        // Chunk references so each HTTP request stays comfortably under maxPageBytes
+        val refsPerPage = (maxPageBytes / 450).coerceIn(25, 450)
+        val refChunks = if (allRefRows.isEmpty()) listOf(emptyList()) else allRefRows.chunked(refsPerPage)
+        val pages = ArrayList<JSONObject>(refChunks.size)
+        val totalPages = refChunks.size
+
+        refChunks.forEachIndexed { idx, refChunk ->
+            val obj = JSONObject().apply {
+                put("batch_id", batchId)
+                put("sync_mode", syncMode)
+                put("page_index", idx)
+                put("page_count", totalPages)
+                put("max_refs_per_person", maxRefsPerPerson)
+                put("people_edits", JSONArray().apply {
+                    if (idx == 0) peopleSource.forEach { put(encodePerson(it)) }
+                })
+                put("pc_person_links", JSONArray().apply {
+                    if (idx == 0) scope.pcPersonLinks.forEach { put(encodeLink(it)) }
+                })
+                put("person_reference_faces", JSONArray().apply {
+                    refChunk.forEach { put(encodeRef(it)) }
+                })
+                put("merge_events", JSONArray().apply {
+                    if (idx == 0) scope.mergeEvents.forEach { put(encodeMerge(it)) }
+                })
+                put("split_events", JSONArray().apply {
+                    if (idx == 0) scope.splitEvents.forEach { put(encodeSplit(it)) }
+                })
+                put("correction_edits", JSONArray().apply {
+                    if (idx == 0) scope.correctionEdits.forEach { put(encodeCorrection(it)) }
+                })
+                put("person_rejections", JSONArray().apply {
+                    if (idx == 0) scope.rejectionEdits.forEach { put(encodeRejection(it)) }
+                })
+                put("note_edits", JSONArray().apply {
+                    if (idx == 0) scope.noteEdits.forEach { put(encodeNote(it)) }
+                })
+            }
+            pages.add(obj)
+        }
+        return pages
     }
 
     internal suspend fun isCopyStillAuthorizedForPc(pcId: String, copy: MediaCopyEntity): Boolean {
@@ -734,6 +911,38 @@ class PcSyncClient(
         }
     }
 
+    /**
+     * Best-effort notification to a paired PC when photos/videos are deleted externally on the phone
+     * so the PC can also remove their derived index rows and faces.
+     */
+    suspend fun revokeDeletedItemsOnPc(
+        pc: PairedPcEntity,
+        fileHashes: List<String>
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (fileHashes.isEmpty() || pc.certMismatchBlocked || !isAllowedLocalLanHost(pc.hostHint)) {
+            return@withContext false
+        }
+        try {
+            val client = buildPinnedHttpsClient(pc.tlsSha256)
+            val baseUrl = "https://${pc.hostHint}:${pc.port}"
+            val body = JSONObject().apply {
+                put("batch_id", "deleted_${UUID.randomUUID().toString().take(8)}")
+                put("reason", "deleted_on_phone")
+                put("file_hashes", JSONArray(fileHashes.distinct()))
+            }.toString()
+            val req = Request.Builder()
+                .url("$baseUrl/sync/revoke-items")
+                .header("Authorization", "Bearer ${pc.sessionToken}")
+                .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            executeCancellable(client, req).use { resp -> resp.isSuccessful }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     // --- Full Resumable LAN Sync ---
     suspend fun syncWithPairedPc(
         deviceId: String,
@@ -766,6 +975,8 @@ class PcSyncClient(
                 )
                 val openBatch = repository.dao.getLatestOpenSyncBatchForPc(deviceId, pc.pcId)
                 val batchId = openBatch?.batchId ?: "batch_${UUID.randomUUID().toString().take(12)}"
+                val phonePeopleCount = repository.dao.getAllPeople().count { !it.isIgnored }
+                val phoneMaxEditSeq = repository.getMaxEditSequence()
                 val handshakeBody = JSONObject().apply {
                     put("device_id", deviceId)
                     put("batch_id", batchId)
@@ -774,6 +985,8 @@ class PcSyncClient(
                     put("embedding_profile", EMBEDDING_PROFILE)
                     put("embedding_model", EmbeddingGemmaEngine.MODEL_ID)
                     put("embedding_revision", EmbeddingGemmaEngine.MODEL_REVISION)
+                    put("phone_people_count", phonePeopleCount)
+                    put("phone_max_edit_sequence", phoneMaxEditSeq)
                 }.toString()
 
                 val handshakeReq = Request.Builder()
@@ -803,6 +1016,12 @@ class PcSyncClient(
                 val availableModels = parseAvailableModels(handshakeJson.opt("available_models"))
                 val maxFileBytes = handshakeJson.optLong("max_file_bytes", DEFAULT_MAX_FILE_BYTES)
                     .coerceIn(10L * 1024 * 1024, DEFAULT_MAX_FILE_BYTES)
+                val maxRefsPerPerson = handshakeJson.optInt("max_refs_per_person", DEFAULT_MAX_REFS_PER_PERSON)
+                    .coerceIn(1, 30)
+                val needsPeopleBootstrap = handshakeJson.optBoolean(
+                    "needs_people_bootstrap",
+                    pc.lastSyncUtc == null
+                )
 
                 // Retry any pending excluded-album revocations automatically
                 val pendingRevocations = repository.dao.getAllExcludedAlbums().filter { it.cleanupState == "revoking" }
@@ -815,14 +1034,16 @@ class PcSyncClient(
                     }
                 }
 
-                // 2. Plan authorized upload batch in bulk
-                val scope = buildAuthorizedScope(pc, availableModels)
-                val itemsBatch = scope.itemsToUpload.take(SAFE_BATCH_MAX_FILES)
-                val hasEditsToSend = scope.peopleEdits.isNotEmpty() ||
+                // 2. Plan authorized upload batch & one-shot People bootstrap/deltas in bulk
+                val scope = buildAuthorizedScope(pc, availableModels, maxRefsPerPerson)
+                val hasEditsToSend = needsPeopleBootstrap ||
+                    scope.peopleEdits.isNotEmpty() ||
+                    scope.mergeEvents.isNotEmpty() ||
+                    scope.splitEvents.isNotEmpty() ||
                     scope.correctionEdits.isNotEmpty() ||
                     scope.noteEdits.isNotEmpty()
 
-                if (itemsBatch.isEmpty() && !hasEditsToSend && openBatch == null) {
+                if (scope.itemsToUpload.isEmpty() && !hasEditsToSend && openBatch == null) {
                     onProgress(
                         SyncProgressUpdate(
                             uiState = PcConnectionUiState.UP_TO_DATE,
@@ -834,6 +1055,65 @@ class PcSyncClient(
                     return@withLock SyncRunOutcome.Success(batchId, 0, "Everything is already up to date.")
                 }
 
+                // 2b. Startup People & Face ID Sync (`POST /sync/upload-edits`) BEFORE media upload.
+                // Same PC returns empty missing_ref_file_hashes (zero re-uploads on merge).
+                // New/reset PC returns missing_ref_file_hashes so only needed reference photos are uploaded.
+                var editsPreuploaded = false
+                val missingRefHashes = LinkedHashSet<String>()
+                if (hasEditsToSend) {
+                    val syncMode = if (needsPeopleBootstrap) "bootstrap" else "delta"
+                    val editPages = buildPeopleBootstrapPages(
+                        batchId = batchId,
+                        syncMode = syncMode,
+                        maxRefsPerPerson = maxRefsPerPerson,
+                        scope = scope
+                    )
+                    var supported = true
+                    for (pageObj in editPages) {
+                        currentCoroutineContext().ensureActive()
+                        val editReq = Request.Builder()
+                            .url("$baseUrl/sync/upload-edits")
+                            .header("Authorization", "Bearer ${pc.sessionToken}")
+                            .post(pageObj.toString().toRequestBody(JSON_MEDIA_TYPE))
+                            .build()
+                        executeCancellable(client, editReq).use { resp ->
+                            if (resp.code == 404) {
+                                supported = false
+                            } else if (!resp.isSuccessful) {
+                                return@withLock SyncRunOutcome.Error("Failed to sync People edits (HTTP ${resp.code}).")
+                            } else {
+                                val rJson = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                                val missingArr = rJson.optJSONArray("missing_ref_file_hashes")
+                                if (missingArr != null) {
+                                    for (i in 0 until missingArr.length()) {
+                                        val h = missingArr.optString(i, "").trim()
+                                        if (h.isNotBlank() && h in scope.authorizedFileHashes) {
+                                            missingRefHashes.add(h)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (!supported) break
+                    }
+                    editsPreuploaded = supported
+                }
+
+                // Merge regular new media items + any authorized reference photos requested by a new/reset PC
+                val itemsBatch = LinkedHashMap<String, Pair<MediaItemEntity, MediaCopyEntity>>()
+                for (pair in scope.itemsToUpload.take(SAFE_BATCH_MAX_FILES)) {
+                    itemsBatch[pair.first.fileHash] = pair
+                }
+                val refOnlyHashes = HashSet<String>()
+                for (refHash in missingRefHashes) {
+                    if (refHash !in itemsBatch) {
+                        val refPair = scope.authorizedItemsByHash[refHash] ?: continue
+                        itemsBatch[refHash] = refPair
+                        refOnlyHashes.add(refHash)
+                    }
+                }
+                val uploadList = itemsBatch.values.toList()
+
                 val now = repository.nowUtcIso()
                 repository.dao.upsertSyncBatch(
                     SyncBatchEntity(
@@ -842,7 +1122,7 @@ class PcSyncClient(
                         batchId = batchId,
                         createdAt = openBatch?.createdAt ?: now,
                         status = "uploading",
-                        totalItems = itemsBatch.size
+                        totalItems = uploadList.size
                     )
                 )
 
@@ -851,19 +1131,19 @@ class PcSyncClient(
                 val inputKindByHash = mutableMapOf<String, String>()
                 var skippedOversized = 0
 
-                itemsBatch.forEachIndexed { idx, (item, copy) ->
+                uploadList.forEachIndexed { idx, (item, copy) ->
                     currentCoroutineContext().ensureActive()
                     if (!isCopyStillAuthorizedForPc(pc.pcId, copy)) return@forEachIndexed
 
-                    val fraction = idx.toFloat() / itemsBatch.size.coerceAtLeast(1).toFloat()
+                    val fraction = idx.toFloat() / uploadList.size.coerceAtLeast(1).toFloat()
                     onProgress(
                         SyncProgressUpdate(
                             uiState = PcConnectionUiState.TRANSFERRING,
-                            phaseLabel = "Sending ${idx + 1} of ${itemsBatch.size} items to ${pc.pcName}...",
+                            phaseLabel = "Sending ${idx + 1} of ${uploadList.size} items to ${pc.pcName}...",
                             transferFraction = fraction,
                             analysisFraction = 0f,
                             completedItems = idx,
-                            totalItems = itemsBatch.size
+                            totalItems = uploadList.size
                         )
                     )
 
@@ -891,6 +1171,7 @@ class PcSyncClient(
                     val startOffset = if (existingUpload != null && existingUpload.payloadSha256 == payloadSha) {
                         existingUpload.durableOffset.coerceIn(0L, payloadBytes)
                     } else 0L
+                    val uploadRole = if (item.fileHash in refOnlyHashes) "person_reference" else "new_media"
 
                     val uploadRes = streamFileInChunks(
                         client = client,
@@ -904,6 +1185,7 @@ class PcSyncClient(
                         totalBytes = payloadBytes,
                         startOffset = startOffset,
                         inputKind = uploadInputKind,
+                        uploadRole = uploadRole,
                         verifyAuthorizedBeforeChunk = { isCopyStillAuthorizedForPc(pc.pcId, copy) },
                         openStream = openStream
                     )
@@ -914,7 +1196,7 @@ class PcSyncClient(
                     }
                 }
 
-                // 4. Trigger PC analysis with revision-based People/corrections payload
+                // 4. Trigger PC analysis
                 onProgress(
                     SyncProgressUpdate(
                         uiState = PcConnectionUiState.ANALYZING_ON_PC,
@@ -922,72 +1204,44 @@ class PcSyncClient(
                         transferFraction = 1f,
                         analysisFraction = 0.05f,
                         completedItems = uploadedItems.size,
-                        totalItems = itemsBatch.size
+                        totalItems = uploadList.size
                     )
                 )
 
                 val triggerPayload = JSONObject().apply {
                     put("batch_id", batchId)
                     put("video_upload_mode", pc.videoUploadMode)
+                    put("edits_preuploaded", editsPreuploaded)
                     put("media_items", JSONArray().apply {
                         uploadedItems.forEach { (item, copy) ->
                             put(JSONObject().apply {
                                 put("file_hash", item.fileHash)
                                 put("media_type", item.mediaType)
                                 put("input_kind", inputKindByHash[item.fileHash] ?: "original")
+                                put("upload_role", if (item.fileHash in refOnlyHashes) "person_reference" else "new_media")
                                 put("display_name", copy.displayName)
                                 put("album", copy.album)
                             })
                         }
                     })
-                    put("people_edits", JSONArray().apply {
-                        scope.peopleEdits.forEach { p ->
-                            put(JSONObject().apply {
-                                put("person_uuid", p.personUuid)
-                                put("edit_revision", p.editRevision)
-                                put("display_name", p.displayName ?: JSONObject.NULL)
-                                put("relationship", p.relationship ?: JSONObject.NULL)
-                                put("is_self", p.isSelf)
-                                put("aliases_json", p.aliasesJson)
-                                put("is_ignored", p.isIgnored)
-                                put("updated_at", p.updatedAt)
-                            })
+                    if (!editsPreuploaded) {
+                        val fallbackPage = buildPeopleBootstrapPages(
+                            batchId = batchId,
+                            syncMode = if (needsPeopleBootstrap) "bootstrap" else "delta",
+                            maxRefsPerPerson = maxRefsPerPerson,
+                            scope = scope
+                        ).firstOrNull()
+                        if (fallbackPage != null) {
+                            put("people_edits", fallbackPage.optJSONArray("people_edits") ?: JSONArray())
+                            put("pc_person_links", fallbackPage.optJSONArray("pc_person_links") ?: JSONArray())
+                            put("person_reference_faces", fallbackPage.optJSONArray("person_reference_faces") ?: JSONArray())
+                            put("merge_events", fallbackPage.optJSONArray("merge_events") ?: JSONArray())
+                            put("split_events", fallbackPage.optJSONArray("split_events") ?: JSONArray())
+                            put("note_edits", fallbackPage.optJSONArray("note_edits") ?: JSONArray())
+                            put("correction_edits", fallbackPage.optJSONArray("correction_edits") ?: JSONArray())
+                            put("person_rejections", fallbackPage.optJSONArray("person_rejections") ?: JSONArray())
                         }
-                    })
-                    put("note_edits", JSONArray().apply {
-                        scope.noteEdits.forEach { n ->
-                            put(JSONObject().apply {
-                                put("file_hash", n.fileHash)
-                                put("note_revision", n.revision)
-                                put("body", n.body)
-                                put("updated_at", n.updatedAt)
-                            })
-                        }
-                    })
-                    put("correction_edits", JSONArray().apply {
-                        scope.correctionEdits.forEach { c ->
-                            put(JSONObject().apply {
-                                put("correction_uuid", c.correctionUuid)
-                                put("file_hash", c.fileHash)
-                                put("segment_time_sec", c.segmentTimeSec)
-                                put("bbox_norm_json", c.bboxNormJson)
-                                put("person_uuid", c.personUuid ?: JSONObject.NULL)
-                                put("pc_person_id", c.pcPersonId ?: JSONObject.NULL)
-                                put("action", c.action)
-                                put("status", c.status)
-                                put("edit_sequence", c.editSequence)
-                                put("updated_at", c.updatedAt)
-                            })
-                        }
-                    })
-                    put("person_rejections", JSONArray().apply {
-                        scope.rejectionEdits.forEach { r ->
-                            put(JSONObject().apply {
-                                put("person_a_uuid", r.personAUuid)
-                                put("person_b_uuid", r.personBUuid)
-                            })
-                        }
-                    })
+                    }
                 }.toString()
 
                 val triggerReq = Request.Builder()
@@ -1071,7 +1325,7 @@ class PcSyncClient(
                                         analysisFraction = overall,
                                         stageProgress = sp,
                                         completedItems = uploadedItems.size,
-                                        totalItems = itemsBatch.size
+                                        totalItems = uploadList.size
                                     )
                                 )
                             }
@@ -1114,7 +1368,7 @@ class PcSyncClient(
                         analysisFraction = 0.92f,
                         stageProgress = PcStageProgress(1f, 1f, 1f, 1f),
                         completedItems = uploadedItems.size,
-                        totalItems = itemsBatch.size
+                        totalItems = uploadList.size
                     )
                 )
 
@@ -1714,6 +1968,7 @@ class PcSyncClient(
         totalBytes: Long,
         startOffset: Long,
         inputKind: String,
+        uploadRole: String = "new_media",
         verifyAuthorizedBeforeChunk: suspend () -> Boolean,
         openStream: () -> InputStream?
     ): Result<Unit> {
@@ -1751,6 +2006,7 @@ class PcSyncClient(
                     .header("X-Total-Bytes", totalBytes.toString())
                     .header("X-Payload-Sha256", payloadSha256)
                     .header("X-Input-Kind", inputKind)
+                    .header("X-Upload-Role", uploadRole)
                     .post(chunkBytes.toRequestBody("application/octet-stream".toMediaType()))
                     .build()
                 executeCancellable(client, req).use { resp ->

@@ -92,6 +92,37 @@ class MediaMetadataIngestor(
         MediaIngestionSummary(importedCount = imported, skippedCount = skipped)
     }
 
+    suspend fun ingestMediaStoreEntry(
+        uri: Uri,
+        displayName: String,
+        mimeType: String,
+        albumName: String,
+        bucketId: String,
+        volumeName: String,
+        sizeBytes: Long,
+        lastModifiedMs: Long,
+        dateTakenMs: Long = 0L,
+        knownWidth: Int = 0,
+        knownHeight: Int = 0,
+        knownDurationMs: Long = 0L
+    ): Boolean = withContext(Dispatchers.IO) {
+        ingestSingleFile(
+            uri = uri,
+            sourceKind = "mediastore",
+            displayName = displayName,
+            mimeType = mimeType,
+            albumName = albumName,
+            bucketId = bucketId,
+            volumeName = volumeName.ifBlank { "external_primary" },
+            sizeBytes = sizeBytes,
+            lastModifiedMs = lastModifiedMs,
+            dateTakenMs = dateTakenMs,
+            knownWidth = knownWidth,
+            knownHeight = knownHeight,
+            knownDurationMs = knownDurationMs
+        )
+    }
+
     private suspend fun ingestSingleFile(
         uri: Uri,
         sourceKind: String,
@@ -100,16 +131,21 @@ class MediaMetadataIngestor(
         albumName: String,
         bucketId: String,
         sizeBytes: Long,
-        lastModifiedMs: Long
+        lastModifiedMs: Long,
+        volumeName: String = "external_primary",
+        dateTakenMs: Long = 0L,
+        knownWidth: Int = 0,
+        knownHeight: Int = 0,
+        knownDurationMs: Long = 0L
     ): Boolean {
         val fileHash = computeSha256(uri) ?: return false
         val isVideo = mimeType.startsWith("video/", ignoreCase = true) ||
             displayName.substringAfterLast('.', "").lowercase(Locale.US) in VIDEO_EXTENSIONS
         val mediaType = if (isVideo) "video" else "image"
 
-        var width = 0
-        var height = 0
-        var durationSec = 0.0
+        var width = knownWidth
+        var height = knownHeight
+        var durationSec = if (knownDurationMs > 0L) knownDurationMs / 1000.0 else 0.0
         var capturedAtUtc: String? = null
         var captureDateOnly: String? = null
         var captureTimeRaw: String? = null
@@ -121,8 +157,10 @@ class MediaMetadataIngestor(
             try {
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     val exif = ExifInterface(stream)
-                    width = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
-                    height = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                    val exifW = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
+                    val exifH = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
+                    if (exifW > 0) width = exifW
+                    if (exifH > 0) height = exifH
                     val exifDt = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
                         ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
                     val offset = exif.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL)
@@ -160,13 +198,19 @@ class MediaMetadataIngestor(
                 } catch (_: Throwable) {
                 }
             }
-        } else {
+        } else if (durationSec <= 0.0 || width <= 0 || height <= 0 || dateTakenMs <= 946684800000L) {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
-                durationSec = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000.0
-                width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                if (durationSec <= 0.0) {
+                    durationSec = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) / 1000.0
+                }
+                if (width <= 0) {
+                    width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                }
+                if (height <= 0) {
+                    height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                }
                 val videoDate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
                 if (!videoDate.isNullOrBlank()) {
                     captureTimeRaw = videoDate
@@ -190,7 +234,13 @@ class MediaMetadataIngestor(
             }
         }
 
-        // Date fallbacks (never fabricate UTC midnight from date-only filename or album year)
+        // Date fallbacks: MediaStore DATE_TAKEN -> filename date -> file mtime -> album year
+        if (capturedAtUtc == null && captureDateOnly == null && dateTakenMs > 946684800000L) {
+            val takenUtc = epochMillisToUtcIso(dateTakenMs)
+            capturedAtUtc = takenUtc
+            captureDateOnly = takenUtc.take(10)
+            captureTimeSource = "mediastore_date_taken"
+        }
         if (capturedAtUtc == null && captureDateOnly == null) {
             extractDateOnlyFromFilename(displayName)?.let { d ->
                 captureDateOnly = d
@@ -210,15 +260,11 @@ class MediaMetadataIngestor(
             }
         }
 
-        val solar = if (lat != null && lon != null && capturedAtUtc != null) {
-            parseUtcEpochMillis(capturedAtUtc!!)?.let { epochMs ->
-                SolarCalculator.compute(lat!!, lon!!, epochMs)
-            }
-        } else null
+        val solar = SolarCalculator.classifyFromUtcAndCoords(capturedAtUtc, lat, lon)
+            .takeIf { it.phase != "unknown" }
 
         val isScreenshot = detectScreenshot(displayName, albumName)
         val now = repository.nowUtcIso()
-        val volumeName = "external_primary"
 
         repository.database.withTransaction {
             val excluded = repository.isBucketExcludedInTx(volumeName, bucketId, albumName)
