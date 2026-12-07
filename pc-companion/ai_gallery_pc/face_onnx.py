@@ -2,6 +2,7 @@
 
 Weights are supplied separately. No model is downloaded implicitly.
 """
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,7 +29,7 @@ def nms(boxes, scores, threshold=0.4):
 
 
 class AntelopeFaces:
-    def __init__(self, directory):
+    def __init__(self, directory, intra_op_threads=None, providers=None):
         import onnxruntime as ort
         directory = Path(directory)
         detector = directory / "scrfd_10g_bnkps.onnx"
@@ -36,12 +37,33 @@ class AntelopeFaces:
         if not detector.is_file() or not recognizer.is_file():
             raise FileNotFoundError("Supply licensed scrfd_10g_bnkps.onnx and glintr100.onnx in models/models/antelopev2")
         options = ort.SessionOptions()
-        options.intra_op_num_threads = 4
+        default_threads = max(4, min(12, os.cpu_count() or 8))
+        options.intra_op_num_threads = int(intra_op_threads or default_threads)
         options.inter_op_num_threads = 1
-        self.detector = ort.InferenceSession(str(detector), sess_options=options, providers=["CPUExecutionProvider"])
-        self.recognizer = ort.InferenceSession(str(recognizer), sess_options=options, providers=["CPUExecutionProvider"])
+        # Suppress repeated VerifyOutputSizes warnings when glintr100 runs with dynamic batch > 1.
+        options.log_severity_level = 3
+        chosen_providers = list(providers or ["CPUExecutionProvider"])
+        self.detector = ort.InferenceSession(str(detector), sess_options=options, providers=chosen_providers)
+        self.recognizer = ort.InferenceSession(str(recognizer), sess_options=options, providers=chosen_providers)
+        self._rec_input_name = self.recognizer.get_inputs()[0].name
 
-    def get(self, image):
+    def _recognize_batch(self, aligned_blobs):
+        if not aligned_blobs:
+            return []
+        if len(aligned_blobs) > 1:
+            try:
+                batch = np.stack(aligned_blobs, axis=0)
+                raw = np.asarray(self.recognizer.run(None, {self._rec_input_name: batch})[0])
+                if raw.shape[0] == len(aligned_blobs) and raw.shape[1] == 512:
+                    return [row.reshape(-1) for row in raw]
+            except Exception:
+                pass
+        return [
+            np.asarray(self.recognizer.run(None, {self._rec_input_name: blob[None, ...]})[0]).reshape(-1)
+            for blob in aligned_blobs
+        ]
+
+    def get(self, image, should_embed=None):
         height, width = image.shape[:2]
         scale = min(640 / width, 640 / height)
         resized = cv2.resize(image, (max(1, int(width * scale)), max(1, int(height * scale))))
@@ -70,16 +92,28 @@ class AntelopeFaces:
         boxes = np.asarray(boxes, dtype=np.float32) / scale
         keep = nms(boxes, np.asarray(scores))
         destination = np.array([[38.2946, 51.6963], [73.5318, 51.5014], [56.0252, 71.7366], [41.5493, 92.3655], [70.7299, 92.2041]], dtype=np.float32)
-        faces = []
+        pending_embed = []
+        embed_blobs = []
+        reused_faces = []
         for candidate in keep:
+            bbox = boxes[candidate]
+            det_score = scores[candidate]
+            if should_embed is not None:
+                reused_vec = should_embed(bbox, det_score)
+                if reused_vec is not None:
+                    reused_faces.append(SimpleNamespace(bbox=bbox, det_score=det_score, normed_embedding=np.asarray(reused_vec, dtype=np.float32)))
+                    continue
             matrix, _ = cv2.estimateAffinePartial2D(np.asarray(landmarks[candidate], dtype=np.float32), destination, method=cv2.LMEDS)
             if matrix is None:
                 continue
             aligned = cv2.warpAffine(image, matrix, (112, 112), borderValue=0)
-            tensor = cv2.dnn.blobFromImage(aligned, 1 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True)
-            vector = np.asarray(self.recognizer.run(None, {self.recognizer.get_inputs()[0].name: tensor})[0]).reshape(-1)
+            tensor = cv2.dnn.blobFromImage(aligned, 1 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True)[0]
+            pending_embed.append((bbox, det_score))
+            embed_blobs.append(tensor)
+        faces = list(reused_faces)
+        for (bbox, det_score), vector in zip(pending_embed, self._recognize_batch(embed_blobs)):
             norm = np.linalg.norm(vector)
             if vector.size != 512 or not np.isfinite(norm) or norm < 1e-8:
                 raise RuntimeError("ArcFace returned an invalid signature")
-            faces.append(SimpleNamespace(bbox=boxes[candidate], det_score=scores[candidate], normed_embedding=vector / norm))
+            faces.append(SimpleNamespace(bbox=bbox, det_score=det_score, normed_embedding=vector / norm))
         return faces

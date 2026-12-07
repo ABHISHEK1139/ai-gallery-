@@ -163,8 +163,11 @@ def faces(req):
     model_dir = Path(req["models_dir"]) / "models" / "antelopev2"
     if not model_dir.exists() or len(list(model_dir.glob("*.onnx"))) < 2:
         raise Unavailable("Place licensed antelopev2 ONNX weights in models/models/antelopev2; weights are not bundled")
+    config = req.get("config", {})
+    threads = int(config.get("face_cpu_threads", max(4, min(12, os.cpu_count() or 8))))
+    reuse_tracks = bool(config.get("face_track_reuse", True))
     # Restrict modules to detection + recognition. CPU avoids competing CUDA runtimes on 4 GB hardware.
-    analyzer = loaded(("faces", str(model_dir)), lambda: AntelopeFaces(model_dir))
+    analyzer = loaded(("faces", str(model_dir), threads), lambda: AntelopeFaces(model_dir, intra_op_threads=threads))
     observations = []
     exact_frames = {}
     previous, previous_shot, next_track = [], None, 0
@@ -173,12 +176,29 @@ def faces(req):
         image = cv2.imread(frame["path"])
         height, width = image.shape[:2]
         digest = frame_digest(frame)
-        if digest not in exact_frames:
-            exact_frames[digest] = analyzer.get(image)
-        detections = exact_frames[digest]
-        current, used = [], set()
         if frame["shot_id"] != previous_shot:
             previous = []
+        if digest in exact_frames:
+            detections = exact_frames[digest]
+        else:
+            def _reuse_signature(bbox, det_score):
+                if not reuse_tracks or frame["timestamp_sec"] is None or not previous or det_score < 0.75:
+                    return None
+                x1, y1, x2, y2 = [float(v) for v in bbox]
+                if min(x2 - x1, y2 - y1) < 40:
+                    return None
+                box = [max(0, min(1, v)) for v in (x1 / width, y1 / height, x2 / width, y2 / height)]
+                matches = [
+                    p for p in previous
+                    if p.get("_reuse_streak", 0) < 2 and iou(box, p["bbox_norm"]) >= 0.85
+                ]
+                if len(matches) == 1:
+                    return matches[0]["signature"]
+                return None
+
+            detections = analyzer.get(image, should_embed=_reuse_signature) if previous else analyzer.get(image)
+            exact_frames[digest] = detections
+        current, used = [], set()
         for face in detections:
             x1, y1, x2, y2 = [float(v) for v in face.bbox]
             if min(x2 - x1, y2 - y1) < 40:
@@ -189,15 +209,19 @@ def faces(req):
             # This deliberately does not claim to be ByteTrack; crossings create new tracks when ambiguous.
             candidates = [p for p in previous if p["track_id"] not in used and iou(box, p["bbox_norm"]) >= 0.3 and similarity(vector, p["signature"]) >= 0.65]
             if len(candidates) == 1:
-                track = candidates[0]["track_id"]
+                matched_prev = candidates[0]
+                track = matched_prev["track_id"]
+                reused_same_vec = matched_prev["signature"] == vector
+                reuse_streak = (matched_prev.get("_reuse_streak", 0) + 1) if reused_same_vec else 0
             else:
                 next_track += 1
                 track = next_track
+                reuse_streak = 0
             used.add(track)
             obs = {"bbox_norm": box, "timestamp_sec": frame["timestamp_sec"], "shot_id": frame["shot_id"],
                 "track_id": track, "orientation": 0, "quality": round(float(face.det_score), 5), "signature": vector}
             observations.append(obs)
-            current.append(obs)
+            current.append({**obs, "_reuse_streak": reuse_streak})
         previous, previous_shot = current, frame["shot_id"]
     return {"observations": observations, "model": "insightface-antelopev2", "tracking": "spatial-and-signature-v1"}
 
@@ -264,13 +288,16 @@ def ollama_session(config):
     try:
         yield model
     finally:
-        # Release VRAM before Whisper (or the next model stage) starts.
-        ollama_call(config, "/api/generate", {"model": model, "keep_alive": 0})
+        # Release VRAM before Whisper (or the next model stage) starts, unless co-residency keeps it resident.
+        if not config.get("keep_caption_resident", False):
+            ollama_call(config, "/api/generate", {"model": model, "keep_alive": 0})
 
 
 def _caption_requests(req):
     config = req.get("config", {})
     native = config.get("caption_backend") == "ollama"
+    qwen_primary_ocr = config.get("ocr_text_gate") == "qwen_primary"
+    num_ctx = int(config.get("caption_num_ctx", 4096))
     endpoint = config.get("caption_endpoint", "http://127.0.0.1:8080/v1/chat/completions")
     import urllib.parse
     parsed = urllib.parse.urlparse(endpoint)
@@ -278,8 +305,42 @@ def _caption_requests(req):
         raise ValueError("Caption endpoint must be a local HTTP model server")
     output = []
     metrics = []
+    if qwen_primary_ocr:
+        prompt_text = (
+            'Describe only visible actions, objects and setting. Frames are in time order. Do not infer names or who performs an action. '
+            'Transcribe short visible English/Latin text literally in visible_text (empty string if none). '
+            'Set has_readable_text to true if ANY frame contains readable text. '
+            'Set needs_precise_ocr to true ONLY if a frame is a dense document/receipt/bill/form/screenshot OR has non-Latin/Hindi/Devanagari/tiny text; '
+            'for simple street signs or short English labels already copied in visible_text, set needs_precise_ocr to false. '
+            'Return JSON {"description":"...","uncertain":true,"has_readable_text":true,"visible_text":"","needs_precise_ocr":false}. No reasoning.'
+        )
+        ollama_format = {
+            "type": "object",
+            "properties": {
+                "description": {"type": "string"},
+                "uncertain": {"type": "boolean"},
+                "has_readable_text": {"type": "boolean"},
+                "visible_text": {"type": "string"},
+                "needs_precise_ocr": {"type": "boolean"},
+            },
+            "required": ["description", "uncertain", "has_readable_text", "visible_text", "needs_precise_ocr"],
+        }
+        num_predict = 224
+    else:
+        prompt_text = (
+            'Describe only visible actions, objects and setting. Frames are in time order. Do not infer names or who performs an action. '
+            'Set has_readable_text to true if ANY frame contains readable text, including small labels, signs or handwriting; when unsure use true. '
+            'Return JSON {"description":"...","uncertain":true,"has_readable_text":true}. No reasoning.'
+        )
+        ollama_format = {
+            "type": "object",
+            "properties": {"description": {"type": "string"}, "uncertain": {"type": "boolean"}, "has_readable_text": {"type": "boolean"}},
+            "required": ["description", "uncertain", "has_readable_text"],
+        }
+        num_predict = 160
     for window in caption_windows(req["prepared"]["frames"]):
-        content = [{"type": "text", "text": 'Describe only visible actions, objects and setting. Frames are in time order. Do not infer names or who performs an action. Set has_readable_text to true if ANY frame contains readable text, including small labels, signs or handwriting; when unsure use true. Return JSON {"description":"...","uncertain":true,"has_readable_text":true}. No reasoning.'}]
+        effective_ctx = num_ctx if len(window) <= 1 else max(num_ctx, 4096)
+        content = [{"type": "text", "text": prompt_text}]
         for frame in window:
             content.append({"type": "text", "text": f"Original timestamp: {frame['timestamp_sec']}"})
             data = base64.b64encode(Path(frame["path"]).read_bytes()).decode()
@@ -292,10 +353,8 @@ def _caption_requests(req):
                 prompt = "\n".join(part["text"] for part in content if part["type"] == "text")
                 images = [part["image_url"]["url"].split(",", 1)[1] for part in content if part["type"] == "image_url"]
                 response = ollama_call(config, "/api/chat", {"model": body["model"], "think": False, "stream": False,
-                    "keep_alive": -1, "format": {"type": "object", "properties": {"description": {"type": "string"},
-                        "uncertain": {"type": "boolean"}, "has_readable_text": {"type": "boolean"}},
-                        "required": ["description", "uncertain", "has_readable_text"]},
-                    "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 160},
+                    "keep_alive": -1, "format": ollama_format,
+                    "options": {"temperature": 0, "num_ctx": effective_ctx, "num_predict": num_predict},
                     "messages": [{"role": "user", "content": prompt, "images": images}]})
                 if response.get("done_reason") == "length":
                     raise RuntimeError("Caption generation reached its token limit")
@@ -314,17 +373,23 @@ def _caption_requests(req):
                 raise ValueError("Empty description")
         except (ValueError, KeyError, TypeError) as exc:
             raise RuntimeError("Caption server returned invalid structured output") from exc
-        output.append({"text": text, "start_sec": window[0]["timestamp_sec"], "end_sec": window[-1]["timestamp_sec"],
+        entry_out = {"text": text, "start_sec": window[0]["timestamp_sec"], "end_sec": window[-1]["timestamp_sec"],
             "actor_person_uuid": None, "actor_uncertain": True,
-            "has_readable_text": value.get("has_readable_text") if isinstance(value.get("has_readable_text"), bool) else None})
+            "has_readable_text": value.get("has_readable_text") if isinstance(value.get("has_readable_text"), bool) else None}
+        if qwen_primary_ocr:
+            raw_vt = value.get("visible_text")
+            entry_out["visible_text"] = raw_vt.strip() if isinstance(raw_vt, str) else ""
+            entry_out["needs_precise_ocr"] = value.get("needs_precise_ocr") if isinstance(value.get("needs_precise_ocr"), bool) else None
+        output.append(entry_out)
     return {"captions": output, "model": body["model"], "thinking": False, "max_image_side": 768,
-        "runtime_metrics": metrics, "revision": config.get("caption_revision")}
+        "num_ctx": num_ctx, "runtime_metrics": metrics, "revision": config.get("caption_revision")}
 
 
 def ocr_frames(req):
     """Only explicit negatives covering a frame may skip OCR; unknown coverage runs it."""
     frames = req["prepared"]["frames"]
-    if req.get("config", {}).get("ocr_text_gate", "off") != "caption":
+    gate_mode = req.get("config", {}).get("ocr_text_gate", "off")
+    if gate_mode not in ("caption", "qwen_primary"):
         return frames
     captions = req.get("prior", {}).get("captions", {}).get("captions", [])
     selected = []
@@ -334,17 +399,77 @@ def ocr_frames(req):
             (timestamp is None and item.get("start_sec") is None and item.get("end_sec") is None) or
             (timestamp is not None and isinstance(item.get("start_sec"), (int, float)) and
              isinstance(item.get("end_sec"), (int, float)) and item["start_sec"] <= timestamp <= item["end_sec"])]
-        if not covering or any(item.get("has_readable_text") is not False for item in covering):
+        if not covering:
+            selected.append(frame)
+            continue
+        if gate_mode == "qwen_primary":
+            needs_paddle = any(
+                item.get("needs_precise_ocr") is True
+                or (item.get("needs_precise_ocr") is None and item.get("has_readable_text") is not False)
+                for item in covering
+            )
+            if needs_paddle:
+                selected.append(frame)
+        elif any(item.get("has_readable_text") is not False for item in covering):
             selected.append(frame)
     return selected
 
 
+def _qwen_caption_ocr_fallback(req):
+    entries = []
+    seen = set()
+    for item in req.get("prior", {}).get("captions", {}).get("captions", []):
+        txt = (item.get("visible_text") or "").strip()
+        if not txt:
+            continue
+        ts = item.get("start_sec")
+        key = (ts, txt)
+        if key in seen:
+            continue
+        seen.add(key)
+        lang = "hi" if any("\u0900" <= ch <= "\u097f" for ch in txt) else "en"
+        entries.append({
+            "text": txt,
+            "confidence": 0.85,
+            "language": lang,
+            "bbox_norm": [0.0, 0.0, 1.0, 1.0],
+            "timestamp_sec": ts,
+            "recognizer_language": "qwen_caption",
+        })
+    return entries
+
+
+def _detect_ocr_polygons_batched(detector, items_with_images, batch_size=4):
+    """Groups frames by (height, width) so PP-OCRv5_server_det can batch identical video shapes safely."""
+    groups = {}
+    for pos, (frame, img) in enumerate(items_with_images):
+        groups.setdefault(img.shape[:2], []).append((pos, img))
+    results = [None] * len(items_with_images)
+    for _, group in groups.items():
+        imgs = [g[1] for g in group]
+        if len(imgs) > 1 and batch_size > 1:
+            try:
+                preds = detector.predict(imgs, batch_size=min(batch_size, len(imgs)))
+                if isinstance(preds, list) and len(preds) == len(group):
+                    for (pos, _), pred in zip(group, preds):
+                        results[pos] = pred["dt_polys"]
+                    continue
+            except Exception:
+                pass
+        for pos, img in group:
+            results[pos] = detector.predict(img)[0]["dt_polys"]
+    return results
+
+
 def ocr(req):
+    config = req.get("config", {})
     frames = ocr_frames(req)
     skipped = len(req["prepared"]["frames"]) - len(frames)
     if not frames:
-        return {"ocr": [], "languages": ["en", "hi"], "model": "PP-OCRv5", "skipped_frames": skipped,
-            "skip_reason": "caption_reports_no_readable_text", "detection_passes_per_frame": 0}
+        qwen_entries = _qwen_caption_ocr_fallback(req) if config.get("ocr_text_gate") == "qwen_primary" else []
+        reason = "qwen_handled_caption_text" if qwen_entries else "caption_reports_no_readable_text"
+        return {"ocr": qwen_entries, "languages": ["en", "hi"], "model": "PP-OCRv5", "skipped_frames": skipped,
+            "skip_reason": reason, "detection_passes_per_frame": 0}
     # Keep Paddle's downloaded assets under the backend's configured model root.
     os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(Path(req["models_dir"]) / "paddlex"))
     os.environ.setdefault("DISABLE_MODEL_SOURCE_CHECK", "True")
@@ -353,53 +478,107 @@ def ocr(req):
     import numpy as np
     from paddlex.inference.pipelines.components import CropByPolys
     root = Path(req["models_dir"])
-    options = {"device": "cpu", "enable_mkldnn": bool(req.get("config", {}).get("ocr_mkldnn", False)), "cpu_threads": 4}
-    detector = loaded(("ocr-det", str(root), options["enable_mkldnn"]), lambda: TextDetection(model_name="PP-OCRv5_server_det",
-        model_dir=str(root / "ocr-det"), **options))
+    cpu_threads = int(config.get("ocr_cpu_threads", min(8, max(4, os.cpu_count() or 8))))
+    options = {"device": "cpu", "enable_mkldnn": bool(config.get("ocr_mkldnn", False)), "cpu_threads": cpu_threads}
+    detector = loaded(("ocr-det", str(root), options["enable_mkldnn"], cpu_threads), lambda: TextDetection(
+        model_name="PP-OCRv5_server_det", model_dir=str(root / "ocr-det"), **options))
     def recognizer(lang):
-        return loaded(("ocr-rec", lang, str(root), options["enable_mkldnn"]), lambda: TextRecognition(
+        return loaded(("ocr-rec", lang, str(root), options["enable_mkldnn"], cpu_threads), lambda: TextRecognition(
             model_name="en_PP-OCRv5_mobile_rec" if lang == "en" else "devanagari_PP-OCRv5_mobile_rec",
             model_dir=str(root / ("ocr-" + lang)), **options))
+    from ai_gallery_pc.store import iou
+
+    dedup_mae = float(config.get("ocr_frame_dedup_mae", 2.5))
+    hi_cascade_thresh = config.get("ocr_hi_cascade_thresh", 0.90)
+    det_batch_size = max(1, int(config.get("ocr_det_batch_size", 4)))
+
     output = []
     exact_frames = {}
+    unique_to_detect = []
+    frame_meta = []
+    prev_gray_small = None
     for frame in frames:
         digest = frame_digest(frame)
         if digest in exact_frames:
-            output.extend({**entry, "timestamp_sec": frame["timestamp_sec"]} for entry in exact_frames[digest])
+            frame_meta.append(("digest", frame, digest, None))
             continue
-        frame_start = len(output)
-        image = cv2.imread(frame["path"])
-        h, w = image.shape[:2]
-        # Detect once. Empty detections skip both recognizers without relying on a caption.
-        detection = detector.predict(image)[0]
-        polygons = detection["dt_polys"]
+        img = cv2.imread(frame["path"])
+        if dedup_mae > 0.0 and frame["timestamp_sec"] is not None and unique_to_detect:
+            gray_small = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (64, 64), interpolation=cv2.INTER_AREA).astype(np.int16)
+            if prev_gray_small is not None and float(np.mean(np.abs(gray_small - prev_gray_small))) <= dedup_mae:
+                frame_meta.append(("clone_prev", frame, digest, None))
+                continue
+            prev_gray_small = gray_small
+        elif frame["timestamp_sec"] is not None:
+            prev_gray_small = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (64, 64), interpolation=cv2.INTER_AREA).astype(np.int16)
+        det_idx = len(unique_to_detect)
+        unique_to_detect.append((frame, img))
+        frame_meta.append(("detect", frame, digest, det_idx))
+
+    poly_results = _detect_ocr_polygons_batched(detector, unique_to_detect, batch_size=det_batch_size) if unique_to_detect else []
+    last_eval_regs = []
+    dedup_skipped = 0
+
+    for kind, frame, digest, det_idx in frame_meta:
+        if kind == "digest":
+            regs = [{**entry, "timestamp_sec": frame["timestamp_sec"]} for entry in exact_frames[digest]]
+            output.extend(regs)
+            last_eval_regs = exact_frames[digest]
+            continue
+        if kind == "clone_prev":
+            dedup_skipped += 1
+            regs = [{**entry, "timestamp_sec": frame["timestamp_sec"]} for entry in last_eval_regs]
+            output.extend(regs)
+            exact_frames[digest] = last_eval_regs
+            continue
+
+        img = unique_to_detect[det_idx][1]
+        h, w = img.shape[:2]
+        polygons = poly_results[det_idx]
         if len(polygons) == 0:
             exact_frames[digest] = []
+            last_eval_regs = []
             continue
-        crops = list(CropByPolys(det_box_type="quad")(image, polygons))
-        for language in ("en", "hi"):
-            predictions = recognizer(language).predict(crops, batch_size=8)
-            for polygon, prediction in zip(polygons, predictions):
+
+        crops = list(CropByPolys(det_box_type="quad")(img, polygons))
+        raw_frame = []
+        en_preds = recognizer("en").predict(crops, batch_size=8)
+        hi_indices = []
+        for idx, (polygon, prediction) in enumerate(zip(polygons, en_preds)):
+            text, score = prediction["rec_text"], float(prediction["rec_score"])
+            if score >= 0.55:
+                points = np.asarray(polygon)
+                box = [points[:, 0].min(), points[:, 1].min(), points[:, 0].max(), points[:, 1].max()]
+                raw_frame.append({"text": text, "confidence": score, "language": "en",
+                    "bbox_norm": [float(v) / (w if i % 2 == 0 else h) for i, v in enumerate(box)],
+                    "timestamp_sec": frame["timestamp_sec"], "recognizer_language": "en"})
+            if hi_cascade_thresh is None or score < float(hi_cascade_thresh) or not text.isascii():
+                hi_indices.append(idx)
+
+        if hi_indices:
+            hi_crops = [crops[i] for i in hi_indices]
+            hi_preds = recognizer("hi").predict(hi_crops, batch_size=8)
+            for idx, prediction in zip(hi_indices, hi_preds):
                 text, score = prediction["rec_text"], float(prediction["rec_score"])
                 if score >= 0.55:
-                    points = np.asarray(polygon)
+                    points = np.asarray(polygons[idx])
                     box = [points[:, 0].min(), points[:, 1].min(), points[:, 0].max(), points[:, 1].max()]
-                    output.append({"text": text, "confidence": score, "language": language,
+                    raw_frame.append({"text": text, "confidence": score, "language": "hi",
                         "bbox_norm": [float(v) / (w if i % 2 == 0 else h) for i, v in enumerate(box)],
-                        "timestamp_sec": frame["timestamp_sec"]})
-        exact_frames[digest] = output[frame_start:]
-    # Both recognizers may emit a result for the same line, including English text
-    # from the Devanagari recognizer. Retain the strongest overlapping candidate.
-    from ai_gallery_pc.store import iou
-    deduplicated = []
-    for candidate in sorted(output, key=lambda item: item["confidence"], reverse=True):
-        if any(other["timestamp_sec"] == candidate["timestamp_sec"] and iou(other["bbox_norm"], candidate["bbox_norm"]) >= 0.7 for other in deduplicated):
-            continue
-        candidate["recognizer_language"] = candidate["language"]
-        candidate["language"] = "hi" if any("\u0900" <= char <= "\u097f" for char in candidate["text"]) else "en"
-        deduplicated.append(candidate)
-    return {"ocr": deduplicated, "languages": ["en", "hi"], "model": "PP-OCRv5", "detection_passes_per_frame": 1,
-        "skipped_frames": skipped, "document_auxiliary_modules": False}
+                        "timestamp_sec": frame["timestamp_sec"], "recognizer_language": "hi"})
+
+        frame_dedup = []
+        for candidate in sorted(raw_frame, key=lambda item: item["confidence"], reverse=True):
+            if any(iou(other["bbox_norm"], candidate["bbox_norm"]) >= 0.7 for other in frame_dedup):
+                continue
+            candidate["language"] = "hi" if any("\u0900" <= char <= "\u097f" for char in candidate["text"]) else "en"
+            frame_dedup.append(candidate)
+        exact_frames[digest] = frame_dedup
+        last_eval_regs = frame_dedup
+        output.extend(frame_dedup)
+
+    return {"ocr": output, "languages": ["en", "hi"], "model": "PP-OCRv5", "detection_passes_per_frame": 1,
+        "skipped_frames": skipped + dedup_skipped, "document_auxiliary_modules": False}
 
 
 def speech(req):
@@ -462,12 +641,17 @@ def embedding_many(requests):
     if dimensions not in (256, 768):
         raise ValueError("Embedding dimensions must be 256 or 768")
     torch.set_num_threads(int(config.get("embedding_cpu_threads", 4)))
-    dtype = torch.bfloat16 if device == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
+    if device == "cuda":
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    else:
+        dtype = torch.float32
     model = loaded(("embedding", str(local_model), device, str(dtype)), lambda: SentenceTransformer(
         str(local_model) if (local_model / "config.json").exists() else model_id,
         revision=revision, cache_folder=req["models_dir"], device=device, config_kwargs={"audio_config": None},
         model_kwargs={"dtype": dtype}))
-    batch_size = max(1, min(16, int(config.get("embedding_batch_size", 8))))
+    image_batch_size = max(1, min(16, int(config.get("embedding_batch_size", 4))))
+    text_batch_size = max(image_batch_size, int(config.get("embedding_batch_size", 8)))
+    batch_size = image_batch_size
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
     images, texts, references, plans = [], [], {}, []
@@ -491,9 +675,11 @@ def embedding_many(requests):
 
     def encode(values, image_inputs=False):
         nonlocal batch_size
+        active_bs = image_batch_size if image_inputs else text_batch_size
+        batch_size = active_bs
         result, offset = [], 0
         while offset < len(values):
-            count = min(batch_size, len(values) - offset)
+            count = min(active_bs, len(values) - offset)
             try:
                 with contextlib.ExitStack() as resources:
                     inputs = values[offset:offset + count]
@@ -501,8 +687,9 @@ def embedding_many(requests):
                         inputs = [resources.enter_context(Image.open(path)).convert("RGB") for path in inputs]
                         for image in inputs:
                             resources.callback(image.close)
-                    encoded = model.encode(inputs, batch_size=count, normalize_embeddings=True,
-                        truncate_dim=dimensions, show_progress_bar=False, convert_to_numpy=True)
+                    with torch.inference_mode():
+                        encoded = model.encode(inputs, batch_size=count, normalize_embeddings=True,
+                            truncate_dim=dimensions, show_progress_bar=False, convert_to_numpy=True)
                     matrix = np.asarray(encoded, dtype=np.float32)
                     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
                     if not np.all(np.isfinite(matrix)) or np.any(norms < 1e-12):
@@ -512,7 +699,8 @@ def embedding_many(requests):
             except torch.cuda.OutOfMemoryError:
                 if device != "cuda" or count == 1:
                     raise
-                batch_size = max(1, count // 2)
+                active_bs = max(1, count // 2)
+                batch_size = active_bs
                 torch.cuda.empty_cache()
         return result
 

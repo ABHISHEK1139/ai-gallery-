@@ -2284,9 +2284,17 @@ async def api_save_settings(request: Request, _: None = Depends(verify_dashboard
     body = await _read_json_body(request, max_bytes=16_384)
     integer_settings = {"embedding_dimensions": (256, 768), "embedding_batch_size": range(1, 17),
         "embedding_cpu_threads": range(1, 33), "stage_group_items": range(1, 33),
-        "image_group_items": range(1, 129), "video_group_items": range(1, 9)}
-    allowed = {"caption_backend", "caption_endpoint", "caption_model", "caption_revision", "face_weights_revision", "speech_device", "stage_python", "cuda_dll_directories", "caption_managed", "caption_runtime", "embedding_device", "ocr_text_gate", "ocr_mkldnn", *integer_settings}
-    simple = {k: v for k, v in body.items() if k not in ("stage_python", "cuda_dll_directories", "caption_managed", "ocr_mkldnn", *integer_settings)}
+        "image_group_items": range(1, 129), "video_group_items": range(1, 9),
+        "caption_num_ctx": (1024, 2048, 4096, 8192), "face_cpu_threads": range(1, 33),
+        "ocr_cpu_threads": range(1, 33), "ocr_det_batch_size": range(1, 17)}
+    bool_settings = ("caption_managed", "ocr_mkldnn", "face_track_reuse", "heterogeneous_pipeline")
+    float_settings = {"ocr_hi_cascade_thresh": (0.0, 1.0), "ocr_frame_dedup_mae": (0.0, 32.0)}
+    allowed = {"caption_backend", "caption_endpoint", "caption_model", "caption_revision",
+        "face_weights_revision", "speech_device", "stage_python", "cuda_dll_directories",
+        "caption_runtime", "embedding_device", "ocr_text_gate", "gpu_co_residency",
+        *bool_settings, *integer_settings, *float_settings}
+    simple = {k: v for k, v in body.items()
+        if k not in ("stage_python", "cuda_dll_directories", *bool_settings, *integer_settings, *float_settings)}
     interpreters = body.get("stage_python", {})
     dll_paths = body.get("cuda_dll_directories", [])
     if (set(body) - allowed or any(not isinstance(v, str) or len(v) > 512 for v in simple.values())
@@ -2294,12 +2302,13 @@ async def api_save_settings(request: Request, _: None = Depends(verify_dashboard
             or any(not isinstance(p, str) or len(p) > 1024 or not Path(p).is_file() for p in interpreters.values())
             or not isinstance(dll_paths, list) or len(dll_paths) > 10
             or any(not isinstance(p, str) or len(p) > 1024 or not Path(p).is_dir() for p in dll_paths)
-            or ("caption_managed" in body and not isinstance(body["caption_managed"], bool))
-            or ("ocr_mkldnn" in body and not isinstance(body["ocr_mkldnn"], bool))
+            or any(key in body and not isinstance(body[key], bool) for key in bool_settings)
             or any(key in body and (type(body[key]) is not int or body[key] not in values) for key, values in integer_settings.items())
+            or any(key in body and body[key] is not None and (isinstance(body[key], bool) or not isinstance(body[key], (int, float)) or not (lo <= float(body[key]) <= hi)) for key, (lo, hi) in float_settings.items())
             or body.get("speech_device", "cpu") not in ("cpu", "cuda")
             or body.get("embedding_device", "cpu") not in ("cpu", "cuda")
-            or body.get("ocr_text_gate", "off") not in ("off", "caption")
+            or body.get("ocr_text_gate", "off") not in ("off", "caption", "qwen_primary")
+            or body.get("gpu_co_residency", "auto") not in ("auto", "serial", "pair", "all")
             or body.get("caption_backend", "llamacpp") not in ("llamacpp", "ollama")):
         raise HTTPException(status_code=400, detail="Invalid pipeline settings")
     endpoint = urllib.parse.urlparse(body.get("caption_endpoint", "http://127.0.0.1:8080/v1/chat/completions"))

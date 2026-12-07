@@ -23,18 +23,33 @@ def main():
     gpu_report = json.loads(gpu_report_path.read_text(encoding="utf-8")) if gpu_report_path.exists() else {}
     gpu_verified = (gpu_python.is_file() and gpu_report.get("status") == "passed" and
         gpu_report.get("model_revision") == "f9972ac22e696a105c482202646979e33e4b5a1e")
+    from ai_gallery_pc.engine import query_free_vram_mib
+    free_vram = query_free_vram_mib()
+    cores = os.cpu_count() or 8
     if gpu_verified:
-        settings.update(embedding_device="cuda", embedding_batch_size=8)
+        emb_bs = 4 if (free_vram is None or free_vram < 5200) else 8
+        if free_vram is not None and free_vram < 2600:
+            emb_bs = 2
+        settings.update(embedding_device="cuda", embedding_batch_size=emb_bs)
     settings.setdefault("embedding_dimensions", 768)
     settings.setdefault("image_group_items", 64)
     settings.setdefault("video_group_items", 8)
+    settings.setdefault("caption_num_ctx", 2048 if (free_vram is None or free_vram < 5200) else 4096)
+    settings.setdefault("face_cpu_threads", max(4, min(12, cores)))
+    settings.setdefault("ocr_cpu_threads", max(4, min(8, cores)))
+    settings.setdefault("face_track_reuse", True)
+    settings.setdefault("ocr_det_batch_size", 4)
+    settings.setdefault("ocr_hi_cascade_thresh", 0.90)
+    settings.setdefault("ocr_frame_dedup_mae", 2.5)
+    settings.setdefault("gpu_co_residency", "auto")
+    settings.setdefault("heterogeneous_pipeline", True)
     gate_pointer = root / "test_artifacts/acceleration/gating-latest.json"
     gate_verified = False
     if gate_pointer.exists():
         gate_dir = Path(json.loads(gate_pointer.read_text(encoding="utf-8"))["directory"])
         report = json.loads((gate_dir / "summary.json").read_text(encoding="utf-8"))
         gate_verified = report.get("items") == 20 and all(not item["dropped_baseline_regions"] for item in report["decisions"])
-    settings.setdefault("ocr_text_gate", "caption" if gate_verified else "off")
+    settings.setdefault("ocr_text_gate", "qwen_primary" if gate_verified else "off")
     mkldnn_path = root / "test_artifacts/acceleration/ocr-mkldnn/summary.json"
     if mkldnn_path.exists():
         checks = json.loads(mkldnn_path.read_text(encoding="utf-8"))

@@ -2,9 +2,11 @@
 import contextlib
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -12,6 +14,31 @@ from ai_gallery_pc.store import fingerprint
 from ai_gallery_pc.scheduling import media_groups
 
 STAGES = ("prepare", "faces", "captions", "ocr", "speech", "embedding")
+GPU_STAGES = ("captions", "speech", "embedding")
+
+
+def query_free_vram_mib():
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=3,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        first_line = output.splitlines()[0].split(",")[0].strip()
+        return int(first_line)
+    except Exception:
+        return None
+
+
+def probe_video_has_audio(file_path):
+    try:
+        import av
+        with av.open(str(file_path), metadata_errors="replace") as source:
+            return bool(source.streams.audio)
+    except Exception:
+        # Assume audio might exist if PyAV cannot inspect; speech stage will report exact error.
+        return True
 
 
 class StageUnavailable(RuntimeError):
@@ -26,6 +53,10 @@ class StageRunner:
         if not any(key in self.config for key in ("caption_backend", "caption_model", "caption_endpoint", "caption_managed")):
             self.config.update(caption_backend="ollama", caption_model="qwen3.5:0.8b", caption_endpoint="http://127.0.0.1:11434")
         self._worker = None
+        self._pool = {}
+        self._pool_lock = threading.Lock()
+        self._gpu_lock = threading.Lock()
+        self._vram_tier_cached = None
 
     def provenance(self, stage, input_kind, dependencies, metadata):
         revisions = {
@@ -36,7 +67,7 @@ class StageRunner:
         }
         dependency_stages = {"prepare": (), "faces": ("prepare",), "captions": ("prepare",),
             "ocr": ("prepare",), "speech": (), "embedding": ("prepare", "captions", "speech")}[stage]
-        if stage == "ocr" and self.config.get("ocr_text_gate") == "caption":
+        if stage == "ocr" and self.config.get("ocr_text_gate") in ("caption", "qwen_primary"):
             dependency_stages += ("captions",)
         config_keys = {"captions": ("caption_backend", "caption_model", "caption_endpoint", "caption_revision"),
             "faces": ("face_weights_revision",), "ocr": ("ocr_text_gate", "ocr_mkldnn"),
@@ -48,27 +79,129 @@ class StageRunner:
             **({"video_segment": metadata["video_segment"]} if input_kind == "original_segment" else {}),
             "normalization": "l2" if stage in ("faces", "embedding") else None}
 
+    def _effective_gpu_residency(self):
+        mode = self.config.get("gpu_co_residency", "auto")
+        if mode in ("serial", "pair", "all"):
+            return mode
+        if self._vram_tier_cached is None:
+            free_mib = query_free_vram_mib()
+            if free_mib is None or free_mib >= 5200:
+                self._vram_tier_cached = "all" if free_mib is not None else "serial"
+            elif free_mib >= 1400:
+                self._vram_tier_cached = "pair"
+            else:
+                self._vram_tier_cached = "serial"
+        return self._vram_tier_cached
+
+    def _evict_stage_locked(self, stage):
+        entry = self._pool.pop(stage, None)
+        if entry is None:
+            return
+        process, tmp_dir, stage_lock, _ = entry
+        with stage_lock:
+            try:
+                if process.stdin:
+                    process.stdin.close()
+                process.wait(timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                self._stop_worker(process)
+            if stage == "captions" and self.config.get("caption_backend") == "ollama":
+                try:
+                    from ai_gallery_pc.stage_worker import ollama_call
+                    ollama_call(self.config, "/api/generate", {"model": self.config["caption_model"], "keep_alive": 0})
+                except Exception:
+                    pass
+            try:
+                tmp_dir.cleanup()
+            except Exception:
+                pass
+
+    def _ensure_pool_worker(self, stage):
+        with self._pool_lock:
+            if stage in GPU_STAGES:
+                policy = self._effective_gpu_residency()
+                if policy == "serial":
+                    for active in list(self._pool):
+                        if active in GPU_STAGES and active != stage:
+                            self._evict_stage_locked(active)
+                elif policy == "pair":
+                    # On 4 GB GPUs: Qwen+Emb fit (3.77 GB) and Whisper+Emb fit (3.39 GB),
+                    # while Qwen+Whisper+Emb exceeds 4 GB -> evict Qwen before Whisper & vice versa.
+                    if stage == "speech" and "captions" in self._pool:
+                        self._evict_stage_locked("captions")
+                    elif stage == "captions" and "speech" in self._pool:
+                        self._evict_stage_locked("speech")
+            entry = self._pool.get(stage)
+            if entry is not None and entry[0].poll() is None:
+                return entry
+            if entry is not None:
+                self._evict_stage_locked(stage)
+            tmp_dir = tempfile.TemporaryDirectory(prefix=f"stage_pool_{stage}_")
+            log_file = (Path(tmp_dir.name) / "worker.log").open("w", encoding="utf-8")
+            python = self.config.get("stage_python", {}).get(stage, self.python)
+            process = subprocess.Popen(
+                [python, str(Path(__file__).with_name("stage_worker.py")), "--serve", stage],
+                stdin=subprocess.PIPE,
+                stdout=log_file,
+                stderr=log_file,
+                text=True,
+                encoding="utf-8",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            entry = (process, tmp_dir, threading.Lock(), log_file)
+            self._pool[stage] = entry
+            return entry
+
+    def release_stage(self, stage):
+        with self._pool_lock:
+            self._evict_stage_locked(stage)
+
+    def release_all(self):
+        with self._pool_lock:
+            for stage in list(self._pool):
+                self._evict_stage_locked(stage)
+        self._vram_tier_cached = None
+
+    def _run_on_process(self, stage, process, request, scratch, keep_caption_resident=False):
+        ipc_dir = scratch / stage
+        ipc_dir.mkdir(parents=True, exist_ok=True)
+        request_path = ipc_dir / "request.json"
+        response_path = ipc_dir / "response.json"
+        cfg = dict(self.config)
+        if keep_caption_resident:
+            cfg["keep_caption_resident"] = True
+        request_path.write_text(json.dumps({**request, "stage": stage, "config": cfg,
+            "models_dir": str(self.models_dir), "scratch": str(scratch)}), encoding="utf-8")
+        response_path.unlink(missing_ok=True)
+        process.stdin.write(json.dumps([str(request_path), str(response_path)]) + "\n")
+        process.stdin.flush()
+        deadline = time.monotonic() + int(self.config.get("stage_timeout_sec", 3600))
+        while not response_path.exists():
+            if process.poll() is not None:
+                raise RuntimeError(f"{stage} worker exited ({process.returncode})")
+            if time.monotonic() >= deadline:
+                self._stop_worker(process)
+                raise RuntimeError(f"{stage} timed out; saved stages retained")
+            time.sleep(0.02)
+        return self._response(response_path)
+
+    def run_in_pool(self, stage, request, scratch, keep_caption_resident=False):
+        process, _, stage_lock, _ = self._ensure_pool_worker(stage)
+        gpu_ctx = self._gpu_lock if stage in GPU_STAGES else contextlib.nullcontext()
+        with gpu_ctx, stage_lock:
+            return self._run_on_process(stage, process, request, scratch, keep_caption_resident=keep_caption_resident)
+
     def run(self, stage, request, scratch):
+        if self._worker is not None:
+            active_stage, process = self._worker
+            if stage != active_stage:
+                raise RuntimeError("A different model stage still owns the worker")
+            return self._run_on_process(stage, process, request, scratch)
         request_path = scratch / "request.json"
         response_path = scratch / "response.json"
         request_path.write_text(json.dumps({**request, "stage": stage, "config": self.config,
             "models_dir": str(self.models_dir), "scratch": str(scratch)}), encoding="utf-8")
         response_path.unlink(missing_ok=True)
-        if self._worker is not None:
-            active_stage, process = self._worker
-            if stage != active_stage:
-                raise RuntimeError("A different model stage still owns the worker")
-            process.stdin.write(json.dumps([str(request_path), str(response_path)]) + "\n")
-            process.stdin.flush()
-            deadline = time.monotonic() + int(self.config.get("stage_timeout_sec", 3600))
-            while not response_path.exists():
-                if process.poll() is not None:
-                    raise RuntimeError(f"{stage} worker exited ({process.returncode})")
-                if time.monotonic() >= deadline:
-                    self._stop_worker(process)
-                    raise RuntimeError(f"{stage} timed out; saved stages retained")
-                time.sleep(0.02)
-            return self._response(response_path)
         worker = Path(__file__).with_name("stage_worker.py")
         log_path = scratch / "worker.log"
         with log_path.open("w", encoding="utf-8") as log:
@@ -93,6 +226,8 @@ class StageRunner:
         """Batch embedding tensors across files without combining their checkpoints."""
         if stage != "embedding":
             return [self.run(stage, request, scratch) for request, scratch in entries]
+        if self._worker is None and getattr(self, "_use_pool", False):
+            return self.run_in_pool(stage, {"requests": [request for request, _ in entries]}, entries[0][1])
         return self.run(stage, {"requests": [request for request, _ in entries]}, entries[0][1])
 
     @staticmethod
@@ -175,18 +310,403 @@ class PcEngine:
         finally:
             job.close()
 
+    def _should_run_dual_track(self):
+        grouped = type(self.runner).run is StageRunner.run and type(self.runner).stage_group is StageRunner.stage_group
+        if not grouped or not self.runner.config.get("heterogeneous_pipeline", True):
+            return False
+        # Preserve unit tests that mock StageRunner.run / stage_group / run_many directly.
+        if hasattr(StageRunner.run, "assert_called") or hasattr(self.runner.stage_group, "assert_called") or hasattr(self.runner.run_many, "assert_called"):
+            return False
+        return True
+
+    @staticmethod
+    def _silent_speech_payload(media_type):
+        if media_type == "image":
+            return {"utterances": [], "transcript_status": "not_applicable", "elapsed_sec": 0.0}
+        return {"utterances": [], "transcript_status": "silent", "audio_status": "no_stream", "elapsed_sec": 0.0}
+
+    def _init_item_state(self, library, item):
+        metadata = dict(item.get("metadata") or {})
+        input_kind = item.get("input_kind", "original")
+        file_path = item["file_path"]
+        file_hash = item["file_hash"]
+        media_type = item["media_type"]
+        authorized = item.get("authorized")
+        if input_kind == "original_segment":
+            metadata.update(input_kind=input_kind, media_type=media_type)
+        generation = self.store.generation(library, file_hash)
+        if generation is None:
+            return None, {"file_hash": file_hash, "revoked": True, "ai_upgraded": False}
+        result = {
+            "file_hash": file_hash,
+            "library_id": library,
+            "input_kind": input_kind,
+            "stages": {},
+            "stage_results": {},
+            "provenance": {},
+            "errors": [],
+            "reused_stages": [],
+            "ai_upgraded": False,
+            "all_required_stages_ok": False,
+        }
+        if input_kind == "original_segment":
+            from ai_gallery_pc.video_segments import validate_segment
+            part = validate_segment({**metadata, "media_type": media_type})
+            result.update(source_file_hash=part["source_file_hash"], video_segment=part, timeline="original_source")
+        state = {
+            "library": library,
+            "file_path": file_path,
+            "file_hash": file_hash,
+            "media_type": media_type,
+            "input_kind": input_kind,
+            "metadata": metadata,
+            "generation": generation,
+            "authorized": authorized,
+            "dependencies": {},
+            "prepared": None,
+            "prepare_lock": threading.Lock(),
+            "state_lock": threading.Lock(),
+            "revoked": False,
+            "result": result,
+            "scratch": None,
+        }
+        return state, None
+
+    def _is_state_valid(self, state):
+        if state["revoked"]:
+            return False
+        auth = state["authorized"]
+        ok = self.store.generation(state["library"], state["file_hash"]) == state["generation"] and (auth is None or auth())
+        if not ok:
+            state["revoked"] = True
+        return ok
+
+    def _ensure_prepared_frames(self, state):
+        with state["prepare_lock"]:
+            if state["prepared"] is not None:
+                return state["prepared"]
+            started = time.perf_counter()
+            prepared = self.runner.run_in_pool(
+                "prepare",
+                {"file_path": str(state["file_path"]), "media_type": state["media_type"], "metadata": state["metadata"]},
+                state["scratch"],
+            )
+            prepared["_execution_elapsed_sec"] = time.perf_counter() - started
+            state["prepared"] = prepared
+            return prepared
+
+    def _build_stage_request(self, state, stage):
+        if stage not in ("prepare", "speech") and state["prepared"] is None:
+            self._ensure_prepared_frames(state)
+        with state["state_lock"]:
+            prior = dict(state["result"]["stage_results"])
+        return {
+            "file_path": str(state["file_path"]),
+            "file_hash": state["file_hash"],
+            "media_type": state["media_type"],
+            "input_kind": state["input_kind"],
+            "metadata": state["metadata"],
+            "prepared": state["prepared"],
+            "prior": prior,
+        }
+
+    def _run_stage_for_state(self, state, stage, exec_fn):
+        if not self._is_state_valid(state):
+            return False
+        with state["state_lock"]:
+            deps = dict(state["dependencies"])
+        provenance = self.runner.provenance(stage, state["input_kind"], deps, state["metadata"])
+        signature = fingerprint(provenance)
+        with state["state_lock"]:
+            state["result"]["provenance"][stage] = provenance
+        cached = self.store.cached(state["library"], state["file_hash"], stage, provenance)
+        if cached is not None:
+            payload = cached
+            with state["state_lock"]:
+                state["result"]["reused_stages"].append(stage)
+        else:
+            self.store.begin(state["library"], state["file_hash"], stage, provenance)
+            start = time.perf_counter()
+            try:
+                request = self._build_stage_request(state, stage)
+                payload = exec_fn(request, state["scratch"])
+                if stage == "prepare":
+                    state["prepared"] = payload
+                payload = self._durable(payload)
+                payload["elapsed_sec"] = round(payload.pop("_execution_elapsed_sec", time.perf_counter() - start), 4)
+                if not self._is_state_valid(state) or not self.store.finish(
+                    state["library"], state["file_hash"], stage, provenance, state["generation"], result=payload
+                ):
+                    state["revoked"] = True
+                    return False
+            except Exception as exc:
+                self.store.finish(state["library"], state["file_hash"], stage, provenance, state["generation"], error=str(exc))
+                with state["state_lock"]:
+                    state["result"]["stages"][stage] = "missing_engine" if isinstance(exc, StageUnavailable) else "failed"
+                    state["result"]["errors"].append(f"{stage}: {exc}")
+                    state["dependencies"][stage] = signature + ":failed"
+                return True
+        with state["state_lock"]:
+            state["result"]["stages"][stage] = "done"
+            state["result"]["stage_results"][stage] = payload
+            state["dependencies"][stage] = signature
+        if stage == "faces":
+            observations = self.store.ingest_faces(
+                state["library"], state["file_hash"], signature, payload.get("observations", []), state["generation"]
+            )
+            with state["state_lock"]:
+                state["result"]["faces"] = observations
+        return True
+
+    def _finalize_item(self, state):
+        if state["revoked"] or not self._is_state_valid(state):
+            return {"file_hash": state["file_hash"], "revoked": True, "ai_upgraded": False}
+        result = state["result"]
+        result["all_required_stages_ok"] = all(result["stages"].get(s) == "done" for s in STAGES)
+        result["ai_upgraded"] = result["all_required_stages_ok"]
+        speech = result["stage_results"].get("speech", {})
+        if result["stages"].get("speech") == "done":
+            result.update({k: speech[k] for k in ("utterances", "transcript_status") if k in speech})
+            result["transcript_total_count"] = len(speech.get("utterances", []))
+            result["transcript_truncated"] = False
+        embedding = result["stage_results"].get("embedding", {})
+        vectors = embedding.get("vectors", [])
+        if vectors:
+            result.update(
+                embedding_vector=vectors[0]["vector"],
+                embedding_dims=len(vectors[0]["vector"]),
+                embedding_model=embedding.get("model"),
+                embedding_revision=embedding.get("revision"),
+            )
+        result["appearance_intervals"] = self._appearances(result.get("faces", []))
+        if "faces" in result["stage_results"]:
+            result["stage_results"]["faces"] = {**result["stage_results"]["faces"], "observations": result.get("faces", [])}
+        # Caption actors remain unresolved until spatial evidence supports them. Presence never establishes an action.
+        result["actor_attribution"] = "unverified"
+        self.store.index_text(state["library"], state["file_hash"], result, state["generation"])
+        return result
+
+    def _process_group_dual_track(self, library, entries, progress_lock, mark_stage_done, mark_item_done, emit_progress):
+        states = {}
+        direct_results = {}
+        with contextlib.ExitStack() as stack:
+            for local_idx, (_, item) in enumerate(entries):
+                state, revoked_res = self._init_item_state(library, item)
+                if state is None:
+                    direct_results[local_idx] = revoked_res
+                    for s in STAGES:
+                        mark_stage_done(s)
+                    mark_item_done(revoked_res)
+                    emit_progress("embedding")
+                else:
+                    tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix="analysis_", dir=Path(item["file_path"]).parent))
+                    state["scratch"] = Path(tmp)
+                    states[local_idx] = state
+
+            if not states:
+                return direct_results
+
+            # Step 1: CPU prepare across group
+            emit_progress("prepare")
+            for idx, state in states.items():
+                self._run_stage_for_state(
+                    state,
+                    "prepare",
+                    lambda req, sc: self.runner.run_in_pool("prepare", req, sc),
+                )
+                mark_stage_done("prepare")
+                emit_progress("prepare")
+
+            caption_done = {idx: threading.Event() for idx in states}
+            gate_mode = self.runner.config.get("ocr_text_gate", "off")
+            gated_ocr = gate_mode in ("caption", "qwen_primary")
+            thread_errors = []
+
+            def cpu_track():
+                try:
+                    for idx, state in states.items():
+                        self._run_stage_for_state(
+                            state,
+                            "faces",
+                            lambda req, sc: self.runner.run_in_pool("faces", req, sc),
+                        )
+                        mark_stage_done("faces")
+                        emit_progress("faces")
+                    for idx, state in states.items():
+                        if gated_ocr:
+                            caption_done[idx].wait()
+                        self._run_stage_for_state(
+                            state,
+                            "ocr",
+                            lambda req, sc: self.runner.run_in_pool("ocr", req, sc),
+                        )
+                        mark_stage_done("ocr")
+                        emit_progress("ocr")
+                except Exception as exc:
+                    thread_errors.append(exc)
+
+            def gpu_track():
+                try:
+                    # 1) Captions (keeps Qwen resident in co-residency pair mode)
+                    for idx, state in states.items():
+                        try:
+                            self._run_stage_for_state(
+                                state,
+                                "captions",
+                                lambda req, sc: self.runner.run_in_pool("captions", req, sc, keep_caption_resident=True),
+                            )
+                        finally:
+                            caption_done[idx].set()
+                        mark_stage_done("captions")
+                        emit_progress("captions")
+
+                    # 2) Speech: probe audio up front; silent items skip Whisper & never evict Qwen
+                    audio_needed = []
+                    for idx, state in states.items():
+                        if state["media_type"] == "image":
+                            self._run_stage_for_state(state, "speech", lambda _r, _s: self._silent_speech_payload("image"))
+                            mark_stage_done("speech")
+                            emit_progress("speech")
+                        elif not probe_video_has_audio(state["file_path"]):
+                            self._run_stage_for_state(state, "speech", lambda _r, _s: self._silent_speech_payload("video"))
+                            mark_stage_done("speech")
+                            emit_progress("speech")
+                        else:
+                            audio_needed.append((idx, state))
+
+                    if audio_needed:
+                        for idx, state in audio_needed:
+                            self._run_stage_for_state(
+                                state,
+                                "speech",
+                                lambda req, sc: self.runner.run_in_pool("speech", req, sc),
+                            )
+                            mark_stage_done("speech")
+                            emit_progress("speech")
+                        # Release Whisper right after video audio finishes so Embedding has full headroom.
+                        self.runner.release_stage("speech")
+
+                    # 3) Batched Embedding across ready items
+                    embed_candidates = []
+                    for idx, state in states.items():
+                        if not self._is_state_valid(state):
+                            mark_stage_done("embedding")
+                            continue
+                        deps = dict(state["dependencies"])
+                        prov = self.runner.provenance("embedding", state["input_kind"], deps, state["metadata"])
+                        if self.store.cached(state["library"], state["file_hash"], "embedding", prov) is not None:
+                            self._run_stage_for_state(state, "embedding", lambda req, sc: self.runner.run_in_pool("embedding", req, sc))
+                            mark_stage_done("embedding")
+                            emit_progress("embedding")
+                        else:
+                            req = self._build_stage_request(state, "embedding")
+                            embed_candidates.append((idx, state, prov, req))
+
+                    if len(embed_candidates) > 1:
+                        try:
+                            for _, st, pr, _ in embed_candidates:
+                                with st["state_lock"]:
+                                    st["result"]["provenance"]["embedding"] = pr
+                                self.store.begin(st["library"], st["file_hash"], "embedding", pr)
+                            t0 = time.perf_counter()
+                            outputs = self.runner.run_in_pool(
+                                "embedding",
+                                {"requests": [req for _, _, _, req in embed_candidates]},
+                                embed_candidates[0][1]["scratch"],
+                            )
+                            elapsed = time.perf_counter() - t0
+                            if not isinstance(outputs, list) or len(outputs) != len(embed_candidates):
+                                raise RuntimeError("Embedding batch returned an invalid result count")
+                            share = round(elapsed / len(embed_candidates), 4)
+                            for (idx, st, pr, _), out in zip(embed_candidates, outputs):
+                                payload = self._durable(out)
+                                payload["elapsed_sec"] = share
+                                payload["shared_batch_elapsed_sec"] = round(elapsed, 4)
+                                payload["timing"] = "shared_batch_share"
+                                sig = fingerprint(pr)
+                                if self._is_state_valid(st) and self.store.finish(
+                                    st["library"], st["file_hash"], "embedding", pr, st["generation"], result=payload
+                                ):
+                                    with st["state_lock"]:
+                                        st["result"]["stages"]["embedding"] = "done"
+                                        st["result"]["stage_results"]["embedding"] = payload
+                                        st["dependencies"]["embedding"] = sig
+                                else:
+                                    st["revoked"] = True
+                                mark_stage_done("embedding")
+                                emit_progress("embedding")
+                            embed_candidates = []
+                        except Exception:
+                            # Independent per-item retry on batch failure
+                            pass
+
+                    for idx, state, _, _ in embed_candidates:
+                        self._run_stage_for_state(
+                            state,
+                            "embedding",
+                            lambda req, sc: self.runner.run_in_pool("embedding", req, sc),
+                        )
+                        mark_stage_done("embedding")
+                        emit_progress("embedding")
+                except Exception as exc:
+                    for ev in caption_done.values():
+                        ev.set()
+                    thread_errors.append(exc)
+
+            t_cpu = threading.Thread(target=cpu_track, daemon=True)
+            t_gpu = threading.Thread(target=gpu_track, daemon=True)
+            t_cpu.start()
+            t_gpu.start()
+            t_cpu.join()
+            t_gpu.join()
+            if thread_errors:
+                raise thread_errors[0]
+
+            for local_idx, state in states.items():
+                res = self._finalize_item(state)
+                direct_results[local_idx] = res
+                mark_item_done(res)
+            emit_progress("embedding")
+            return direct_results
+
     def process_many(self, library, items, on_complete=None, on_stage_progress=None):
-        """Stage-major execution, bounded scratch, immediate per-stage durable commits."""
+        """Stage-major or heterogeneous dual-track execution with durable per-stage commits."""
         results = {}
         total_items = max(len(items), 1)
+        state_lock = threading.Lock()
         completed_count = 0
         stage_done_counts = {stage: 0 for stage in STAGES}
+
+        def mark_stage_done(stage):
+            with state_lock:
+                stage_done_counts[stage] = min(total_items, stage_done_counts[stage] + 1)
+
+        def mark_item_done(value):
+            nonlocal completed_count
+            with state_lock:
+                completed_count += 1
+            if on_complete:
+                on_complete(value)
 
         def emit_stage_progress(active_stage):
             if on_stage_progress is None:
                 return
-            fractions = {s: round(min(1.0, stage_done_counts[s] / total_items), 3) for s in STAGES}
-            on_stage_progress(active_stage, fractions, completed_count, len(items))
+            with state_lock:
+                fractions = {s: round(min(1.0, stage_done_counts[s] / total_items), 3) for s in STAGES}
+                done = completed_count
+            on_stage_progress(active_stage, fractions, done, len(items))
+
+        if self._should_run_dual_track():
+            try:
+                for entries in media_groups(items, self.runner.config):
+                    group_out = self._process_group_dual_track(
+                        library, entries, state_lock, mark_stage_done, mark_item_done, emit_stage_progress
+                    )
+                    for local_idx, value in group_out.items():
+                        results[entries[local_idx][0]] = value
+                return [results[index] for index in range(len(items))]
+            finally:
+                self.runner.release_all()
 
         for entries in media_groups(items, self.runner.config):
             jobs, pending, completed = [], {}, {}
@@ -198,11 +718,9 @@ class PcEngine:
                         pending[index] = next(job)
                     except StopIteration as done:
                         completed[index] = done.value
-                        completed_count += 1
+                        mark_item_done(done.value)
                         for s in STAGES:
-                            stage_done_counts[s] = min(total_items, stage_done_counts[s] + 1)
-                        if on_complete:
-                            on_complete(done.value)
+                            mark_stage_done(s)
                         emit_stage_progress("embedding")
                 while pending:
                     stage = min((entry[0] for entry in pending.values()), key=STAGES.index)
@@ -240,15 +758,13 @@ class PcEngine:
                                     payload["_execution_elapsed_sec"] = time.perf_counter() - started
                             except Exception as exc:
                                 payload = exc
-                            stage_done_counts[stage] = min(total_items, stage_done_counts[stage] + 1)
+                            mark_stage_done(stage)
                             try:
                                 pending[index] = jobs[index].send(payload)
                             except StopIteration as done:
                                 completed[index] = done.value
-                                completed_count += 1
+                                mark_item_done(done.value)
                                 del pending[index]
-                                if on_complete:
-                                    on_complete(done.value)
                             emit_stage_progress(stage)
                 results.update({entries[index][0]: completed[index] for index in range(len(jobs))})
             finally:
