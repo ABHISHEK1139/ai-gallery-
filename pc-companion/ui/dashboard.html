@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>AI Gallery — Family Home PC Companion</title>
+<title>AI Gallery · PC Backend</title>
 <style>
   :root {
     --bg: #0b1120;
@@ -50,6 +50,10 @@
     border: 1px solid var(--border); border-radius: 12px; padding: 10px 14px; font-size: 14px; outline: none;
   }
   input:focus { border-color: var(--accent); }
+  select, textarea { background: var(--bg); color: var(--text); border: 1px solid var(--border); padding: 10px; border-radius: 10px; width: 100%; margin: 8px 0; }
+  textarea { min-height: 150px; font-family: ui-monospace, monospace; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px; overflow: auto; font-size: 12px; color: var(--muted); }
+  label { display: block; color: var(--muted); font-size: 13px; margin-top: 10px; }
   button {
     background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #0b1120; font-weight: 700;
     border: none; border-radius: 12px; padding: 9px 14px; cursor: pointer; font-size: 13px; white-space: nowrap;
@@ -103,8 +107,8 @@
 <div class="wrap">
   <div class="hero">
     <div>
-      <h1>AI Gallery · Family Home PC</h1>
-      <p class="sub">100% local Wi-Fi upgrade server · Isolated per-phone privacy · Auto-wiping temp sandboxes.</p>
+      <h1>AI Gallery · PC Backend</h1>
+      <p class="sub">Developer dashboard · PC-only inference · One phone job at a time · Separate data for every phone.</p>
       <div class="pills" id="hostPills"></div>
     </div>
     <div>
@@ -126,13 +130,9 @@
     <div class="stack">
       <div class="card">
         <div class="member-top">
-          <h2>AI Engines (Auto-Managed)</h2>
-          <div class="row">
-            <button id="installRecBtn" type="button">Install Recommended (~4 GB)</button>
-            <button id="clearCacheBtn" class="ghost" type="button">Clear Cache</button>
-          </div>
+          <h2>AI Engines</h2>
         </div>
-        <p class="sub" style="margin-top:4px">Pick only what you want—this PC app downloads and sets them up automatically.</p>
+        <p class="sub" style="margin-top:4px">All required models are included in the default setup. Their status is shown below.</p>
         <div class="meta-line" id="cacheMeta"></div>
         <div id="installerBanner"></div>
         <div id="modelsList" style="margin-top:8px"></div>
@@ -140,10 +140,28 @@
 
       <div class="card">
         <h2>Live Upgrade Queue</h2>
-        <p class="sub">Multiple family phones queue safely one-by-one. Abandoned uploads expire automatically.</p>
+        <p class="sub">Phones upload upcoming batches while the PC processes one job at a time. Abandoned uploads expire automatically.</p>
+        <p id="bufferStatus" class="sub"></p>
         <div id="queueList" style="margin-top:12px"></div>
       </div>
     </div>
+  </div>
+  <div class="card" style="margin-top:18px">
+    <h2>Backend diagnostics</h2>
+    <p class="sub">Independent stage history, errors and People link status. Browsing and naming are handled by Android.</p>
+    <div id="stageSummary" class="notice" role="status"></div>
+    <label for="debugLibrary">Paired library</label>
+    <select id="debugLibrary"></select>
+    <button id="inspectBtn" class="ghost" type="button">Inspect library</button>
+    <pre id="libraryDiagnostics">Select a phone to inspect its backend state.</pre>
+    <details>
+      <summary>Local model configuration</summary>
+        <p class="sub" style="margin-top:10px">Advanced developer settings. The default setup configures the installed models automatically. Changed revisions invalidate affected stages.</p>
+      <label for="pipelineConfig">Pipeline settings (JSON)</label>
+      <textarea id="pipelineConfig" spellcheck="false" aria-label="Pipeline settings JSON"></textarea>
+      <button id="saveConfigBtn" class="ghost" type="button">Save configuration</button>
+    </details>
+    <div id="backendLocation" class="meta-line" style="margin-top:12px;overflow-wrap:anywhere"></div>
   </div>
 </div>
 <div class="toast" id="toast"></div>
@@ -252,24 +270,6 @@ async function revokeMember(id, name) {
   }
 }
 
-async function installModels(models) {
-  if (!models || !models.length) {
-    showToast('All selected AI engines are already ready');
-    return;
-  }
-  const res = await fetch('/api/models/install', {
-    method: 'POST',
-    headers: apiHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ models })
-  });
-  if (res.ok) {
-    showToast('Started local AI engine setup');
-  } else {
-    showToast(await extractErrorDetail(res, 'Could not start AI engine install'));
-  }
-  refresh();
-}
-
 function renderHostPills(data) {
   const container = document.getElementById('hostPills');
   container.replaceChildren(
@@ -369,15 +369,9 @@ function renderMembers(members) {
 }
 
 function renderModels(models) {
-  const anyInstalling = models.some((m) => m.status === 'installing');
-  const recBtn = document.getElementById('installRecBtn');
-  recBtn.disabled = anyInstalling;
-  const clearBtn = document.getElementById('clearCacheBtn');
-  if (clearBtn) clearBtn.style.display = 'none';
-
   const readyCount = models.filter((m) => m.status === 'ready').length;
   document.getElementById('cacheMeta').textContent =
-    readyCount + ' of ' + models.length + ' implemented PC AI engines verified locally';
+    readyCount + ' of ' + models.length + ' AI engines ready';
 
   const banner = document.getElementById('installerBanner');
   const installingMod = models.find((m) => m.status === 'installing');
@@ -404,13 +398,9 @@ function renderModels(models) {
     if (mod.status === 'ready') {
       row.appendChild(el('span', 'badge ok', 'Ready'));
     } else if (mod.status === 'installing') {
-      row.appendChild(el('span', 'badge paused', 'Installing ' + (mod.progress || 0) + '%'));
+      row.appendChild(el('span', 'badge paused', 'Setting up ' + (mod.progress || 0) + '%'));
     } else {
-      const btn = el('button', 'ghost', mod.status === 'error' ? 'Retry' : 'Install');
-      btn.type = 'button';
-      btn.disabled = anyInstalling;
-      btn.addEventListener('click', () => installModels([mod.id]));
-      row.appendChild(btn);
+      row.appendChild(el('span', 'badge paused', mod.status === 'error' ? 'Needs attention' : 'Unavailable'));
     }
     return row;
   });
@@ -452,6 +442,23 @@ async function refresh() {
     latestModels = data.models || [];
     renderModels(latestModels);
     renderQueue(data.active_batches || []);
+    if (data.upload_buffer) {
+      const b = data.upload_buffer;
+      const gib = value => (value / (1024 ** 3)).toFixed(2);
+      document.getElementById('bufferStatus').textContent = `Upload buffer: ${gib(b.received_bytes)} GiB received · ${gib(b.reserved_bytes)} / ${gib(b.capacity_bytes)} GiB reserved · ${gib(b.available_bytes)} GiB available`;
+    }
+    const history = data.task_history || [];
+    const counts = (status) => history.filter(row => row.status === status).reduce((n, row) => n + row.count, 0);
+    document.getElementById('stageSummary').textContent = counts('done') + ' saved stages · ' + counts('running') + ' in progress or interrupted · ' + counts('failed') + ' need attention';
+    document.getElementById('backendLocation').textContent = 'Protocol 3 · Admin API: /docs · Data: ' + data.data_directory;
+    const select = document.getElementById('debugLibrary');
+    const ids = (data.members || []).map(m => m.member_id).join(',');
+    if (select.dataset.ids !== ids) {
+      const previous = select.value;
+      select.replaceChildren(...(data.members || []).map(m => { const option = el('option', '', m.name); option.value = m.member_id; return option; }));
+      select.dataset.ids = ids;
+      if (Array.from(select.options).some(o => o.value === previous)) select.value = previous;
+    }
   } catch (err) {
     // Retry on next poll tick
   }
@@ -461,14 +468,29 @@ document.getElementById('addMemberBtn').addEventListener('click', addMember);
 document.getElementById('newMemberName').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') addMember();
 });
-document.getElementById('installRecBtn').addEventListener('click', () => {
-  const missing = ['embeddings', 'speech', 'ocr'].filter((id) => {
-    const existing = latestModels.find((m) => m.id === id);
-    return !existing || existing.status !== 'ready';
-  });
-  installModels(missing);
+document.getElementById('inspectBtn').addEventListener('click', async () => {
+  const member = document.getElementById('debugLibrary').value;
+  if (!member) return;
+  const response = await fetch('/api/libraries/' + encodeURIComponent(member), { headers: apiHeaders() });
+  document.getElementById('libraryDiagnostics').textContent = response.ok ? JSON.stringify(await response.json(), null, 2) : await extractErrorDetail(response, 'Cannot inspect library');
 });
 
+document.getElementById('saveConfigBtn').addEventListener('click', async () => {
+  try {
+    const body = JSON.parse(document.getElementById('pipelineConfig').value);
+    const response = await fetch('/api/settings', { method: 'POST', headers: apiHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
+    showToast(response.ok ? 'Configuration saved' : await extractErrorDetail(response, 'Cannot save settings'));
+  } catch (error) { showToast(error.message); }
+});
+
+async function loadConfiguration() {
+  const response = await fetch('/api/settings', { headers: apiHeaders() });
+  if (!response.ok) return;
+  const current = await response.json();
+  document.getElementById('pipelineConfig').value = JSON.stringify(Object.assign({ caption_backend: 'ollama', caption_endpoint: 'http://127.0.0.1:11434', caption_model: 'qwen3.5:0.8b', caption_revision: '', face_weights_revision: '' }, current), null, 2);
+}
+
+loadConfiguration();
 refresh();
 setInterval(refresh, 3000);
 </script>

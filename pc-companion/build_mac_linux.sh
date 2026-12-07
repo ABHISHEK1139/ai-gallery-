@@ -21,10 +21,10 @@ fi
 
 echo "[2/3] Installing pinned server and PyInstaller dependencies..."
 .build-venv/bin/python -m pip install --upgrade pip -q
-.build-venv/bin/python -m pip install -r requirements.txt
+.build-venv/bin/python -m pip install -r requirements/server.txt
 
 echo "[3/3] Packaging standalone AI-Gallery-PC-Companion binary..."
-.build-venv/bin/pyinstaller --noconfirm --clean ai_gallery_pc.spec
+.build-venv/bin/pyinstaller --noconfirm --clean packaging/ai_gallery_pc.spec
 
 if [ ! -f "dist/AI-Gallery-PC-Companion" ]; then
   echo "ERROR: Expected binary dist/AI-Gallery-PC-Companion was not created."

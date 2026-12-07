@@ -17,19 +17,17 @@ import httpx
 
 def _load_isolated_app(tmp_dir: Path):
     os.environ["AI_GALLERY_SKIP_VENV"] = "1"
-    os.environ["USERPROFILE"] = str(tmp_dir)
-    os.environ["HOME"] = str(tmp_dir)
-    pc_dir = str(Path(__file__).resolve().parent)
+    os.environ["AI_GALLERY_DATA_DIR"] = str(tmp_dir)
+    pc_dir = str(Path(__file__).resolve().parent.parent)
     if pc_dir not in sys.path:
         sys.path.insert(0, pc_dir)
-    if "app" in sys.modules:
-        del sys.modules["app"]
-    return importlib.import_module("app")
+    sys.modules.pop("ai_gallery_pc.server", None)
+    return importlib.import_module("ai_gallery_pc.server")
 
 
 class PcCompanionTestCase(unittest.IsolatedAsyncioTestCase):
     def test_requirements_ai_pins_compatible_versions(self):
-        req_path = Path(__file__).resolve().parent / "requirements-ai.txt"
+        req_path = Path(__file__).resolve().parent.parent / "requirements/ai.txt"
         text = req_path.read_text(encoding="utf-8")
         self.assertIn("sentence-transformers==6.3.0", text)
         self.assertIn("transformers==5.26.0", text)
@@ -307,12 +305,12 @@ class PcCompanionTestCase(unittest.IsolatedAsyncioTestCase):
                 r0 = await client.post(
                     "/sync/upload-edits",
                     headers=headers,
-                    json={"batch_id": bid, "page_index": 0, "page_total": 2, "note_edits": [{"n": 1}]},
+                    json={"batch_id": bid, "page_index": 0, "page_total": 2, "note_edits": [{"file_hash": "a" * 64, "note_revision": 1, "body": "first"}]},
                 )
                 r1 = await client.post(
                     "/sync/upload-edits",
                     headers=headers,
-                    json={"batch_id": bid, "page_index": 1, "page_total": 2, "note_edits": [{"n": 999}]},
+                    json={"batch_id": bid, "page_index": 1, "page_total": 2, "note_edits": [{"file_hash": "a" * 64, "note_revision": 999, "body": "stale page"}]},
                 )
                 self.assertEqual(r0.status_code, 200)
                 self.assertEqual(r1.status_code, 200)
@@ -322,7 +320,7 @@ class PcCompanionTestCase(unittest.IsolatedAsyncioTestCase):
                 retry0 = await client.post(
                     "/sync/upload-edits",
                     headers=headers,
-                    json={"batch_id": bid, "page_index": 0, "page_total": 1, "note_edits": [{"n": 2}]},
+                    json={"batch_id": bid, "page_index": 0, "page_total": 1, "note_edits": [{"file_hash": "a" * 64, "note_revision": 2, "body": "replacement"}]},
                 )
                 self.assertEqual(retry0.status_code, 200)
                 self.assertFalse((staged_dir / "page_00001.json").exists())
@@ -363,7 +361,7 @@ class PcCompanionTestCase(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(pc.BATCHES[bid]["media_meta_explicit"])
                 self.assertEqual(pc.BATCHES[bid]["total_batch_bytes"], 0)
                 latest_edits = json.loads((pc.PROFILES_DIR / member["member_id"] / "latest_edits.json").read_text(encoding="utf-8"))
-                self.assertEqual(latest_edits["note_edits"], [{"n": 2}])
+                self.assertEqual(latest_edits["note_edits"], [{"file_hash": "a" * 64, "note_revision": 2, "body": "replacement"}])
 
                 # Uploading a revoked hash must fail with 409; failed/cleanup_pending trigger-upgrade returns 409
                 with pc.BATCHES_LOCK:

@@ -1,0 +1,11 @@
+.venv/
+.ocr-venv/
+.embedding-gpu-venv/
+.pytest_cache/
+test_artifacts/
+*.sqlite3*
+__pycache__/
+build/
+dist/
+.build-venv/
+phone-sync-state/

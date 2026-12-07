@@ -5,6 +5,9 @@ Builds a single self-contained executable bundling app.py + dashboard.html + web
 """
 
 from PyInstaller.utils.hooks import collect_submodules
+from pathlib import Path
+
+project = Path(SPECPATH).parent
 
 hidden_imports = (
     collect_submodules("uvicorn")
@@ -22,15 +25,17 @@ hidden_imports = (
 )
 
 a = Analysis(
-    ["app.py"],
-    pathex=[],
+    [str(project / "app.py")],
+    pathex=[str(project)],
     binaries=[],
-    datas=[("dashboard.html", ".")],
+    datas=[(str(project / "ui/dashboard.html"), "ui"),
+        *[(str(project / "ai_gallery_pc" / name), "ai_gallery_pc") for name in
+          ("__init__.py", "stage_worker.py", "store.py", "identity.py", "face_onnx.py", "qwen_runtime.py", "media_decode.py", "video_segments.py")]],
     hiddenimports=hidden_imports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["tkinter", "matplotlib"],
+    excludes=["tkinter", "matplotlib", "torch", "sentence_transformers", "transformers", "paddleocr", "paddle", "insightface", "cv2", "scenedetect", "av"],
     noarchive=False,
 )
 

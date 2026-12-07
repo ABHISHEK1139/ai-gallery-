@@ -40,21 +40,21 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
-          cache-dependency-path: pc-companion/requirements.txt
+          cache-dependency-path: pc-companion/requirements/server.txt
 
       - name: Install PC Companion dependencies
         working-directory: pc-companion
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements/server.txt
 
       - name: Syntax check PC Companion
         working-directory: pc-companion
-        run: python -m py_compile app.py
+        run: python -m compileall -q app.py ai_gallery_pc scripts examples
 
       - name: Build standalone PC executable
         working-directory: pc-companion
-        run: pyinstaller --noconfirm --clean ai_gallery_pc.spec
+        run: pyinstaller --noconfirm --clean packaging/ai_gallery_pc.spec
 
       - name: Upload PC Companion build artifact
         uses: actions/upload-artifact@v4

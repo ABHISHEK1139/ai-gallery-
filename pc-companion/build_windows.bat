@@ -22,11 +22,11 @@ if not exist ".build-venv\Scripts\python.exe" (
 echo [2/3] Installing server and PyInstaller dependencies...
 ".build-venv\Scripts\python.exe" -m pip install --upgrade pip -q
 if errorlevel 1 exit /b 1
-".build-venv\Scripts\python.exe" -m pip install -r requirements.txt
+".build-venv\Scripts\python.exe" -m pip install -r requirements\server.txt
 if errorlevel 1 exit /b 1
 
 echo [3/3] Packaging standalone AI-Gallery-PC-Companion.exe...
-".build-venv\Scripts\pyinstaller.exe" --noconfirm --clean ai_gallery_pc.spec
+".build-venv\Scripts\pyinstaller.exe" --noconfirm --clean packaging\ai_gallery_pc.spec
 if errorlevel 1 exit /b 1
 
 if not exist "dist\AI-Gallery-PC-Companion.exe" (

@@ -1,0 +1,20 @@
+# Pinned inference dependencies for the default PC backend model setup.
+# Configure main and isolated OCR environments as described in README.md:
+#   pip install -r requirements/ai.txt
+
+numpy==1.26.4
+pillow==11.0.0
+sentence-transformers==6.3.0
+transformers==5.26.0
+accelerate==1.6.0
+torch==2.15.0
+torchvision==0.29.2
+faster-whisper==1.1.0
+requests==2.34.2
+paddleocr==3.3.2
+paddlepaddle==3.2.2
+onnxruntime==1.23.2
+opencv-python-headless==4.10.0.84
+scenedetect==0.6.7
+imageio-ffmpeg==0.8.2
+av==16.0.1
