@@ -30,7 +30,22 @@ data class ParsedQuery(
     val semanticTerms: List<String>,
     val expandedActionHints: List<String>,
     val suggestions: List<QuerySuggestion>
-)
+) {
+    val hasStructuredFilters: Boolean
+        get() = personSlots.isNotEmpty() ||
+            placeFilter != null ||
+            solarPhases.isNotEmpty() ||
+            mediaTypeHint != null ||
+            yearFilter != null ||
+            monthFilter != null ||
+            explicitlyRequestsScreenshots
+
+    val hasSemanticTerms: Boolean
+        get() = semanticTerms.isNotEmpty()
+
+    val isPureMetadataQuery: Boolean
+        get() = hasStructuredFilters && !hasSemanticTerms && expandedActionHints.isEmpty()
+}
 
 class QueryParser {
 
@@ -245,7 +260,10 @@ class QueryParser {
                     }
                 }
                 tok in RelationshipRules.SCREENSHOT_KEYWORDS -> {
-                    explicitlyRequestsScreenshots = true
+                    if ("screenshots" !in droppedFilterKeys) {
+                        explicitlyRequestsScreenshots = true
+                        consumedIndices.add(idx)
+                    }
                 }
                 tok.matches(Regex("""(19|20)\d{2}""")) -> {
                     if ("year" !in droppedFilterKeys) {

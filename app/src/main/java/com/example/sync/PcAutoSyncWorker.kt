@@ -10,19 +10,15 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.data.GalleryRepository
 import com.example.data.db.GalleryDatabase
-import com.example.data.prefs.OperatingMode
 import com.example.data.prefs.PreferencesRepository
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.TimeUnit
 
 /**
  * Charging + unmetered local Wi-Fi WorkManager job that honors the user's explicit
- * "Auto-sync while charging" consent for paired Home PCs (never runs in Phone Only mode
- * or when a PC's TLS certificate mismatch block is active).
- * Resolves fresh DHCP hosts over mDNS by stable pc_id/tls_sha256 (R25) and bounds each PC's
- * runtime so one slow PC never stalls subsequent paired PCs (SYNC-NEW-M6).
+ * "Auto-sync while charging" consent for paired Home PCs (never runs when a PC's TLS
+ * certificate mismatch block is active).
  */
 class PcAutoSyncWorker(
     appContext: Context,
@@ -31,12 +27,6 @@ class PcAutoSyncWorker(
 
     override suspend fun doWork(): Result {
         val prefsRepo = PreferencesRepository(applicationContext)
-        val prefs = prefsRepo.preferences.first()
-        if (prefs.operatingMode == OperatingMode.PHONE_ONLY) {
-            return Result.success()
-        }
-
-        // GalleryDatabase.create returns the process-wide shared singleton instance (never leaks a second DB)
         val db = GalleryDatabase.create(applicationContext)
         val repo = GalleryRepository(db)
         val pcs = repo.dao.getAllPairedPcs().filter {
@@ -47,7 +37,6 @@ class PcAutoSyncWorker(
         val client = PcSyncClient(applicationContext, repo)
         val deviceId = prefsRepo.ensureDeviceId()
 
-        // Quick identity-verified mDNS rediscovery so DHCP IP changes work automatically in background (R25)
         val discoveredHosts: List<DiscoveredPcHost> = try {
             val latest = mutableListOf<DiscoveredPcHost>()
             withTimeoutOrNull(3_000L) {
@@ -76,7 +65,6 @@ class PcAutoSyncWorker(
             }?.host
 
             try {
-                // Bound each PC to 10 minutes so a stalled PC cannot block other paired PCs (SYNC-NEW-M6)
                 val outcome = withTimeoutOrNull(10L * 60_000L) {
                     client.syncWithPairedPc(
                         deviceId = deviceId,
@@ -86,7 +74,7 @@ class PcAutoSyncWorker(
                 }
                 when (outcome) {
                     is SyncRunOutcome.Success -> Unit
-                    is SyncRunOutcome.CertificateMismatch -> Unit // blocked in DB automatically
+                    is SyncRunOutcome.CertificateMismatch -> Unit
                     is SyncRunOutcome.IncompatibleVersion -> Unit
                     is SyncRunOutcome.Error, null -> anyTransientFailure = true
                 }
@@ -103,9 +91,9 @@ class PcAutoSyncWorker(
     companion object {
         private const val UNIQUE_WORK_NAME = "ai_gallery_pc_auto_sync_charging"
 
-        fun scheduleOrCancel(context: Context, mode: OperatingMode, hasAutoSyncPc: Boolean) {
+        fun scheduleOrCancel(context: Context, hasAutoSyncPc: Boolean) {
             val wm = WorkManager.getInstance(context)
-            if (mode == OperatingMode.PHONE_ONLY || !hasAutoSyncPc) {
+            if (!hasAutoSyncPc) {
                 wm.cancelUniqueWork(UNIQUE_WORK_NAME)
                 return
             }

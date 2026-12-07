@@ -178,8 +178,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 )
                 return@withContext Result.failure(SecurityException(msg))
             }
-            val net = com.example.domain.SettingsConflictGuard.checkNetwork(context)
-            if (!net.isOnline) {
+            if (!isNetworkAvailable(context)) {
                 val msg = "Device is offline. Connect to Wi-Fi to download the official Google pack."
                 _status.value = _status.value.copy(
                     isDownloading = false,
@@ -867,6 +866,17 @@ class EmbeddingGemmaEngine(private val context: Context) {
             }
             val denom = sqrt(na) * sqrt(nb)
             return if (denom <= 1e-6f) 0f else dot / denom
+        }
+
+        fun isNetworkAvailable(context: Context): Boolean {
+            return try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                val net = cm?.activeNetwork ?: return false
+                val caps = cm.getNetworkCapabilities(net) ?: return false
+                caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            } catch (_: Exception) {
+                true
+            }
         }
 
         fun detectTotalRamGb(context: Context): Int {

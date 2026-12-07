@@ -6,7 +6,7 @@ import com.example.data.db.MemoryNoteEntity
 import com.example.data.db.PendingManualCaptionEntity
 import com.example.data.db.PersonEntity
 import com.example.data.db.PersonRejectionEntity
-import com.example.data.db.VideoSegmentEntity
+import com.example.data.db.VideoMomentEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -39,14 +39,14 @@ data class RestoreOutcome(
 /**
  * Exports and restores versioned, privacy-safe JSON backups of user-authored people,
  * relationships, aliases, rejections, face corrections (including reverted tombstones),
- * manual spoken captions, and Memory Notes (including cleared revisions).
+ * protected manual spoken captions, and Memory Notes.
  * Never exports local URIs, credentials, thumbnails, or derived search vectors.
  */
 class BackupRestoreManager(private val repository: GalleryRepository) {
 
     companion object {
         const val FORMAT_VERSION = 1
-        private val ALLOWED_ACTIONS = setOf("assign", "unassign", "ignore")
+        private val ALLOWED_ACTIONS = setOf("assign", "unassign", "reject", "ignore")
         private val ALLOWED_STATUSES = setOf("applied", "needs_review", "reverted", "superseded")
 
         internal fun parseUtcIsoToEpochMillis(iso: String?): Long? {
@@ -91,8 +91,6 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         val isSelf: Boolean,
         val aliasesJson: String,
         val isIgnored: Boolean,
-        val mobileCentroidJson: String?,
-        val nudgeDismissedUntilUtc: String?,
         val updatedAt: String
     )
 
@@ -109,6 +107,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         val segmentTimeSec: Double,
         val bboxNormJson: String,
         val personUuid: String?,
+        val pcPersonId: String?,
         val action: String,
         val status: String,
         val updatedAt: String,
@@ -161,18 +160,18 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             val c = repository.dao.getAllFaceCorrections()
             val r = repository.dao.getAllPersonRejections()
             val captions = linkedMapOf<String, ExportedCaption>()
-            repository.dao.getAllManualUtterances().forEach { seg ->
-                val hash = repository.dao.getMediaItemById(seg.mediaId)?.fileHash ?: return@forEach
-                val text = seg.transcript.orEmpty().trim()
+            repository.dao.getAllProtectedManualMoments().forEach { moment ->
+                val hash = repository.dao.getMediaItemById(moment.mediaId)?.fileHash ?: return@forEach
+                val text = moment.transcript.orEmpty().trim()
                 if (text.isNotEmpty()) {
-                    val key = "$hash|${"%.2f".format(java.util.Locale.US, seg.startSec)}|${"%.2f".format(java.util.Locale.US, seg.endSec)}|$text"
-                    captions[key] = ExportedCaption(hash, seg.startSec, seg.endSec, text)
+                    val key = "$hash|${"%.2f".format(Locale.US, moment.startSec)}|${"%.2f".format(Locale.US, moment.endSec)}|$text"
+                    captions[key] = ExportedCaption(hash, moment.startSec, moment.endSec, text)
                 }
             }
             repository.dao.getAllPendingManualCaptions().forEach { pending ->
                 val text = pending.transcript.trim()
                 if (text.isNotEmpty()) {
-                    val key = "${pending.fileHash}|${"%.2f".format(java.util.Locale.US, pending.startSec)}|${"%.2f".format(java.util.Locale.US, pending.endSec)}|$text"
+                    val key = "${pending.fileHash}|${"%.2f".format(Locale.US, pending.startSec)}|${"%.2f".format(Locale.US, pending.endSec)}|$text"
                     captions.putIfAbsent(key, ExportedCaption(pending.fileHash, pending.startSec, pending.endSec, text))
                 }
             }
@@ -195,8 +194,6 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         put("is_self", p.isSelf)
                         put("aliases_json", p.aliasesJson)
                         put("is_ignored", p.isIgnored)
-                        put("mobile_centroid_json", p.mobileCentroidJson ?: JSONObject.NULL)
-                        put("nudge_dismissed_until_utc", p.nudgeDismissedUntilUtc ?: JSONObject.NULL)
                         put("updated_at", p.updatedAt)
                     })
                 }
@@ -221,6 +218,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         put("segment_time_sec", c.segmentTimeSec)
                         put("bbox_norm_json", c.bboxNormJson)
                         put("person_uuid", c.personUuid ?: JSONObject.NULL)
+                        put("pc_person_id", c.pcPersonId ?: JSONObject.NULL)
                         put("action", c.action)
                         put("status", c.status)
                         put("edit_sequence", c.editSequence)
@@ -260,10 +258,6 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         return value
     }
 
-    /**
-     * Parses and validates every single record up-front into typed immutable objects (R27)
-     * so previewRestore and applyRestore validate the exact same contract.
-     */
     private fun parseAndValidateBackup(root: JSONObject, fallbackNow: String): ParsedBackup {
         val version = root.optInt("format_version", -1)
         require(version == FORMAT_VERSION) {
@@ -283,12 +277,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             val displayName = optNullableStringStrict(obj, "display_name")
             val relationship = optNullableStringStrict(obj, "relationship")
             val aliasesRaw = optNullableStringStrict(obj, "aliases_json")?.takeIf { it.isNotBlank() } ?: "[]"
-            JSONArray(aliasesRaw) // validates JSON array syntax
-            val centroidRaw = optNullableStringStrict(obj, "mobile_centroid_json")?.takeIf { it.isNotBlank() }
-            if (centroidRaw != null) {
-                JSONArray(centroidRaw)
-            }
-            val nudgeUntil = optNullableStringStrict(obj, "nudge_dismissed_until_utc")?.takeIf { it.isNotBlank() }
+            JSONArray(aliasesRaw)
             val updatedAt = optNullableStringStrict(obj, "updated_at")?.takeIf { it.isNotBlank() } ?: fallbackNow
             people.add(
                 ValidatedPerson(
@@ -299,8 +288,6 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     isSelf = obj.optBoolean("is_self", false),
                     aliasesJson = aliasesRaw,
                     isIgnored = obj.optBoolean("is_ignored", false),
-                    mobileCentroidJson = centroidRaw,
-                    nudgeDismissedUntilUtc = nudgeUntil,
                     updatedAt = updatedAt
                 )
             )
@@ -341,7 +328,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                 parseUtcIsoToEpochMillis(rawUpdatedAt)
                     ?: throw IllegalArgumentException("Invalid updated_at ISO-8601 timestamp at correction index $i.")
             } else {
-                0L // Missing timestamp is treated as oldest, never overriding newer local edits (DATA-NEW-LOW-2)
+                0L
             }
             val editSequence = obj.optLong("edit_sequence", 0L)
             require(editSequence >= 0L) { "Negative edit_sequence at correction index $i." }
@@ -352,6 +339,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     segmentTimeSec = obj.optDouble("segment_time_sec", 0.0),
                     bboxNormJson = bbox,
                     personUuid = optNullableStringStrict(obj, "person_uuid")?.takeIf { it.isNotBlank() },
+                    pcPersonId = optNullableStringStrict(obj, "pc_person_id")?.takeIf { it.isNotBlank() },
                     action = action,
                     status = rawStatus,
                     updatedAt = rawUpdatedAt ?: "1970-01-01T00:00:00Z",
@@ -393,10 +381,6 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         return ParsedBackup(version, sourceDeviceId, people, notes, corrections, rejections, manualCaptions)
     }
 
-    /**
-     * Validates the complete backup file BEFORE opening any write transaction, returning
-     * linked vs waiting-for-originals preview counts.
-     */
     suspend fun previewRestore(rawJson: String): Result<RestorePreview> = withContext(Dispatchers.IO) {
         try {
             val root = JSONObject(rawJson)
@@ -441,11 +425,6 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         }
     }
 
-    /**
-     * Idempotently applies a validated backup inside a single atomic transaction (including
-     * face-correction reconciliation and FTS rebuild). Newer local revisions (including explicitly
-     * cleared notes, reverted undo tombstones, and newer applied face corrections) are NEVER overwritten.
-     */
     suspend fun applyRestore(preview: RestorePreview): Result<RestoreOutcome> = withContext(Dispatchers.IO) {
         try {
             val now = repository.nowUtcIso()
@@ -472,8 +451,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 isSelf = p.isSelf,
                                 aliasesJson = p.aliasesJson,
                                 isIgnored = p.isIgnored,
-                                mobileCentroidJson = p.mobileCentroidJson,
-                                nudgeDismissedUntilUtc = p.nudgeDismissedUntilUtc,
+                                syncPending = true,
                                 updatedAt = p.updatedAt
                             )
                         )
@@ -487,8 +465,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 isSelf = p.isSelf,
                                 aliasesJson = p.aliasesJson,
                                 isIgnored = p.isIgnored,
-                                mobileCentroidJson = p.mobileCentroidJson ?: existing.mobileCentroidJson,
-                                nudgeDismissedUntilUtc = p.nudgeDismissedUntilUtc ?: existing.nudgeDismissedUntilUtc,
+                                syncPending = true,
                                 updatedAt = p.updatedAt
                             )
                         )
@@ -525,12 +502,9 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 c.editSequence > existingCorr.editSequence
                             c.editSequence > 0L && existingCorr.editSequence == 0L ->
                                 c.updatedAtEpochMs >= existingEpoch
-                            c.editSequence == 0L && existingCorr.editSequence > 0L ->
-                                c.updatedAtEpochMs > existingEpoch
                             else ->
                                 c.updatedAtEpochMs > existingEpoch
                         }
-                        // Never allow an older or equal backup row to resurrect a locally reverted/superseded tombstone (R05)
                         if (existingCorr.status == "reverted" || existingCorr.status == "superseded") {
                             incomingIsStrictlyNewer && (c.status == "reverted" || c.status == "superseded")
                         } else {
@@ -539,7 +513,6 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     }
 
                     if (shouldApply) {
-                        // Preserve authored status (applied / reverted / superseded / needs_review) instead of reactivating retired rows (R05)
                         val preservedStatus = when (c.status) {
                             "reverted", "superseded" -> c.status
                             "applied" -> if (repository.dao.getMediaItemByHash(c.fileHash) != null) "applied" else "needs_review"
@@ -552,6 +525,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 segmentTimeSec = c.segmentTimeSec,
                                 bboxNormJson = c.bboxNormJson,
                                 personUuid = c.personUuid,
+                                pcPersonId = c.pcPersonId,
                                 action = c.action,
                                 status = preservedStatus,
                                 updatedAt = c.updatedAt,
@@ -561,7 +535,6 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         correctionsApplied++
                         if (repository.dao.getMediaItemByHash(c.fileHash) != null) {
                             if (preservedStatus != "superseded") {
-                                // Include 'reverted' tombstones so a newer undo backup unlocks faces on other devices
                                 hashesToReconcile.add(c.fileHash)
                             }
                         } else {
@@ -578,24 +551,20 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     )
                 }
 
-                // Restore manually authored spoken captions without duplicates (R03).
-                // If the video has not been scanned yet (restore -> scan order on a replacement phone),
-                // durably queue the caption in pending_manual_captions for automatic reconciliation on scan!
                 for (mc in parsed.manualCaptions) {
                     val item = repository.dao.getMediaItemByHash(mc.fileHash)
                     if (item != null) {
-                        val existingSegs = repository.dao.getSegmentsForMedia(item.id)
-                        val alreadyExists = existingSegs.any {
-                            it.segmentType == "utterance" &&
-                                (it.source == "manual" || it.source == "legacy_unknown") &&
+                        val existingMoments = repository.dao.getMomentsForMedia(item.id)
+                        val alreadyExists = existingMoments.any {
+                            (it.source == "manual" || it.source == "legacy_unknown") &&
                                 kotlin.math.abs(it.startSec - mc.startSec) < 0.25 &&
                                 it.transcript.orEmpty().trim() == mc.transcript
                         }
                         if (!alreadyExists) {
-                            repository.dao.insertVideoSegment(
-                                VideoSegmentEntity(
+                            repository.dao.insertVideoMoment(
+                                VideoMomentEntity(
                                     mediaId = item.id,
-                                    segmentType = "utterance",
+                                    momentType = "manual_caption",
                                     startSec = mc.startSec,
                                     endSec = mc.endSec,
                                     transcript = mc.transcript,
@@ -621,11 +590,11 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     }
                 }
 
-                // Run reconciliation & FTS rebuild inside the same transaction so DB and FTS stay strictly atomic
-                hashesToReconcile.forEach { repository.reconcileFaceCorrectionsInTransaction(it, now) }
-                touchedMediaIds.forEach { repository.rebuildFtsInTransaction(it) }
+                hashesToReconcile.forEach { repository.reconcileFaceCorrectionsInTx(it, now) }
+                touchedMediaIds.forEach { repository.rebuildFtsForMediaInTx(it) }
             }
 
+            repository.bumpLibraryRevision()
             Result.success(RestoreOutcome(peopleApplied, notesApplied, correctionsApplied, waitingHashes.size))
         } catch (ce: CancellationException) {
             throw ce

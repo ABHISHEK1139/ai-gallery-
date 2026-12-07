@@ -5,88 +5,73 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
 import java.util.UUID
 
-private val Context.galleryDataStore: DataStore<Preferences> by preferencesDataStore(name = "ai_gallery_prefs")
+private val Context.galleryDataStore: DataStore<Preferences> by preferencesDataStore(name = "ai_gallery_pc_prefs")
 
-enum class OperatingMode(
-    val key: String,
-    val title: String,
-    val subtitle: String,
-    val downloadEstimateLabel: String
-) {
-    PC_ASSISTED(
-        key = "pc_assisted",
-        title = "PC First",
-        subtitle = "Best quality via Home PC over Wi-Fi. Basic search still works on phone.",
-        downloadEstimateLabel = "Optional 485 MB pack"
-    ),
-    HYBRID(
-        key = "hybrid",
-        title = "Hybrid",
-        subtitle = "Instant search on phone, upgraded to HD whenever your Home PC syncs.",
-        downloadEstimateLabel = "Best balance"
-    ),
-    PHONE_ONLY(
-        key = "phone_only",
-        title = "Phone Only",
-        subtitle = "Everything stays 100% on this phone. No PC or internet needed.",
-        downloadEstimateLabel = "No PC needed"
-    );
+enum class AppThemeMode(val key: String, val label: String) {
+    SYSTEM("system", "System"),
+    LIGHT("light", "Light"),
+    DARK("dark", "Dark");
 
     companion object {
-        fun fromKey(key: String?): OperatingMode = entries.firstOrNull { it.key == key } ?: PHONE_ONLY
+        fun fromKey(key: String?): AppThemeMode = entries.firstOrNull { it.key == key } ?: SYSTEM
     }
 }
 
 data class UserPreferences(
     val deviceId: String = "android-local",
-    val operatingMode: OperatingMode = OperatingMode.PHONE_ONLY,
-    val easyViewEnabled: Boolean = false,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    val gridColumns: Int = 3, // 2 (Large), 3 (Comfortable), 4 (Dense)
+    val largeThumbnailsEnabled: Boolean = false,
+    val reducedMotionEnabled: Boolean = false,
+    val showTechnicalSearchDetails: Boolean = false,
     val hideScreenshotsDefault: Boolean = true,
     val captionsEnabledDefault: Boolean = true,
-    val onDeviceVisualEnabled: Boolean = true,
-    val onDeviceFacesEnabled: Boolean = true,
-    val onDeviceVoicePackPreferred: Boolean = true,
-    val dismissedTryAlbumCard: Boolean = false,
+    val dismissedPendingBannerCount: Int = 0,
     val connectedFolderUris: Set<String> = emptySet(),
-    val localIndexingPaused: Boolean = false
-)
+    val recentSearches: List<String> = emptyList()
+) {
+    val effectiveGridColumns: Int
+        get() = if (largeThumbnailsEnabled) 2 else gridColumns.coerceIn(2, 4)
+}
 
 class PreferencesRepository(private val context: Context) {
 
     private object Keys {
         val DEVICE_ID = stringPreferencesKey("device_id")
-        val OPERATING_MODE = stringPreferencesKey("operating_mode")
-        val EASY_VIEW = booleanPreferencesKey("easy_view_enabled")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val GRID_COLUMNS = intPreferencesKey("grid_columns")
+        val LARGE_THUMBNAILS = booleanPreferencesKey("large_thumbnails_enabled")
+        val REDUCED_MOTION = booleanPreferencesKey("reduced_motion_enabled")
+        val TECHNICAL_SEARCH_DETAILS = booleanPreferencesKey("show_technical_search_details")
         val HIDE_SCREENSHOTS = booleanPreferencesKey("hide_screenshots_default")
         val CAPTIONS_DEFAULT = booleanPreferencesKey("captions_enabled_default")
-        val VISUAL_PACK = booleanPreferencesKey("on_device_visual_enabled")
-        val FACES_PACK = booleanPreferencesKey("on_device_faces_enabled")
-        val VOICE_PACK = booleanPreferencesKey("on_device_voice_preferred")
-        val DISMISSED_TRY_CARD = booleanPreferencesKey("dismissed_try_album_card")
+        val DISMISSED_PENDING_BANNER_COUNT = intPreferencesKey("dismissed_pending_banner_count")
         val CONNECTED_FOLDER_URIS = stringSetPreferencesKey("connected_folder_uris")
-        val LOCAL_INDEXING_PAUSED = booleanPreferencesKey("local_indexing_paused")
+        val RECENT_SEARCHES_JSON = stringPreferencesKey("recent_searches_json")
     }
 
     val preferences: Flow<UserPreferences> = context.galleryDataStore.data.map { prefs ->
         UserPreferences(
             deviceId = prefs[Keys.DEVICE_ID] ?: "android-local",
-            operatingMode = OperatingMode.fromKey(prefs[Keys.OPERATING_MODE]),
-            easyViewEnabled = prefs[Keys.EASY_VIEW] ?: false,
+            themeMode = AppThemeMode.fromKey(prefs[Keys.THEME_MODE]),
+            gridColumns = (prefs[Keys.GRID_COLUMNS] ?: 3).coerceIn(2, 4),
+            largeThumbnailsEnabled = prefs[Keys.LARGE_THUMBNAILS] ?: false,
+            reducedMotionEnabled = prefs[Keys.REDUCED_MOTION] ?: false,
+            showTechnicalSearchDetails = prefs[Keys.TECHNICAL_SEARCH_DETAILS] ?: false,
             hideScreenshotsDefault = prefs[Keys.HIDE_SCREENSHOTS] ?: true,
             captionsEnabledDefault = prefs[Keys.CAPTIONS_DEFAULT] ?: true,
-            onDeviceVisualEnabled = prefs[Keys.VISUAL_PACK] ?: true,
-            onDeviceFacesEnabled = prefs[Keys.FACES_PACK] ?: true,
-            onDeviceVoicePackPreferred = prefs[Keys.VOICE_PACK] ?: true,
-            dismissedTryAlbumCard = prefs[Keys.DISMISSED_TRY_CARD] ?: false,
+            dismissedPendingBannerCount = prefs[Keys.DISMISSED_PENDING_BANNER_COUNT] ?: 0,
             connectedFolderUris = prefs[Keys.CONNECTED_FOLDER_URIS] ?: emptySet(),
-            localIndexingPaused = prefs[Keys.LOCAL_INDEXING_PAUSED] ?: false
+            recentSearches = parseRecentSearches(prefs[Keys.RECENT_SEARCHES_JSON])
         )
     }
 
@@ -105,18 +90,33 @@ class PreferencesRepository(private val context: Context) {
         return resolved
     }
 
-    suspend fun setOperatingMode(mode: OperatingMode) {
+    suspend fun setThemeMode(mode: AppThemeMode) {
+        context.galleryDataStore.edit { it[Keys.THEME_MODE] = mode.key }
+    }
+
+    suspend fun setGridColumns(columns: Int) {
+        val clamped = columns.coerceIn(2, 4)
         context.galleryDataStore.edit { prefs ->
-            prefs[Keys.OPERATING_MODE] = mode.key
-            // Core on-device AI (OCR, Scenes, Faces & Smiles) always stays active irrespective of mode;
-            // only optional downloadable packs (like EmbeddingGemma 2 740M) can be added or deleted.
-            prefs[Keys.VISUAL_PACK] = true
-            prefs[Keys.FACES_PACK] = true
+            prefs[Keys.GRID_COLUMNS] = clamped
+            if (clamped != 2) {
+                prefs[Keys.LARGE_THUMBNAILS] = false
+            }
         }
     }
 
-    suspend fun setEasyViewEnabled(enabled: Boolean) {
-        context.galleryDataStore.edit { it[Keys.EASY_VIEW] = enabled }
+    suspend fun setLargeThumbnailsEnabled(enabled: Boolean) {
+        context.galleryDataStore.edit { prefs ->
+            prefs[Keys.LARGE_THUMBNAILS] = enabled
+            if (enabled) prefs[Keys.GRID_COLUMNS] = 2
+        }
+    }
+
+    suspend fun setReducedMotionEnabled(enabled: Boolean) {
+        context.galleryDataStore.edit { it[Keys.REDUCED_MOTION] = enabled }
+    }
+
+    suspend fun setShowTechnicalSearchDetails(enabled: Boolean) {
+        context.galleryDataStore.edit { it[Keys.TECHNICAL_SEARCH_DETAILS] = enabled }
     }
 
     suspend fun setHideScreenshotsDefault(hide: Boolean) {
@@ -127,16 +127,12 @@ class PreferencesRepository(private val context: Context) {
         context.galleryDataStore.edit { it[Keys.CAPTIONS_DEFAULT] = enabled }
     }
 
-    suspend fun setOnDeviceVisualEnabled(enabled: Boolean) {
-        context.galleryDataStore.edit { it[Keys.VISUAL_PACK] = enabled }
+    suspend fun dismissPendingBanner(currentPendingCount: Int) {
+        context.galleryDataStore.edit { it[Keys.DISMISSED_PENDING_BANNER_COUNT] = currentPendingCount }
     }
 
-    suspend fun setOnDeviceFacesEnabled(enabled: Boolean) {
-        context.galleryDataStore.edit { it[Keys.FACES_PACK] = enabled }
-    }
-
-    suspend fun dismissTryAlbumCard() {
-        context.galleryDataStore.edit { it[Keys.DISMISSED_TRY_CARD] = true }
+    suspend fun resetDismissedPendingBanner() {
+        context.galleryDataStore.edit { it[Keys.DISMISSED_PENDING_BANNER_COUNT] = 0 }
     }
 
     suspend fun addConnectedFolderUri(uriString: String) {
@@ -153,7 +149,47 @@ class PreferencesRepository(private val context: Context) {
         }
     }
 
-    suspend fun setLocalIndexingPaused(paused: Boolean) {
-        context.galleryDataStore.edit { it[Keys.LOCAL_INDEXING_PAUSED] = paused }
+    suspend fun addRecentSearch(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) return
+        context.galleryDataStore.edit { prefs ->
+            val existing = parseRecentSearches(prefs[Keys.RECENT_SEARCHES_JSON])
+            val updated = buildList {
+                add(trimmed)
+                existing.forEach { prev ->
+                    if (!prev.equals(trimmed, ignoreCase = true) && size < 8) {
+                        add(prev)
+                    }
+                }
+            }
+            prefs[Keys.RECENT_SEARCHES_JSON] = JSONArray(updated).toString()
+        }
+    }
+
+    suspend fun removeRecentSearch(query: String) {
+        context.galleryDataStore.edit { prefs ->
+            val existing = parseRecentSearches(prefs[Keys.RECENT_SEARCHES_JSON])
+            val updated = existing.filterNot { it.equals(query, ignoreCase = true) }
+            prefs[Keys.RECENT_SEARCHES_JSON] = JSONArray(updated).toString()
+        }
+    }
+
+    suspend fun clearRecentSearches() {
+        context.galleryDataStore.edit { it.remove(Keys.RECENT_SEARCHES_JSON) }
+    }
+
+    private fun parseRecentSearches(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i).trim()
+                    if (v.isNotBlank()) add(v)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 }

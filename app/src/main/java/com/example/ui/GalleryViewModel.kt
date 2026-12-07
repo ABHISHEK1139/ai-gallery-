@@ -6,1252 +6,865 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.EmbeddingGemmaEngine
 import com.example.ai.EmbeddingModelStatus
-import com.example.ai.OnDeviceAnalyzer
 import com.example.data.BackupRestoreManager
+import com.example.data.EditActionResult
 import com.example.data.GalleryRepository
 import com.example.data.RestorePreview
 import com.example.data.db.AlbumSummary
 import com.example.data.db.FaceEntity
 import com.example.data.db.GalleryDatabase
-import com.example.data.db.MediaItemEntity
+import com.example.data.db.LibrarySyncCounts
 import com.example.data.db.MemoryNoteEntity
 import com.example.data.db.PairedPcEntity
-import com.example.data.db.PersonRejectionEntity
+import com.example.data.db.PcPersonLinkEntity
+import com.example.data.db.PersonEntity
 import com.example.data.db.PersonWithCount
-import com.example.data.db.ProcessingStatusEntity
-import com.example.data.db.SyncBatchEntity
 import com.example.data.db.TimelineMediaItem
-import com.example.data.db.VideoSegmentEntity
-import com.example.data.prefs.OperatingMode
+import com.example.data.db.UncertainFaceReviewItem
+import com.example.data.db.VideoMomentEntity
+import com.example.data.prefs.AppThemeMode
 import com.example.data.prefs.PreferencesRepository
 import com.example.data.prefs.UserPreferences
-import com.example.domain.LibraryQualityCounts
-import com.example.domain.SettingsConflictGuard
-import com.example.media.ClipExportResult
 import com.example.media.MediaClipExporter
-import com.example.media.VoiceAvailabilityChecker
-import com.example.media.VoiceCapabilityInfo
+import com.example.media.MediaMetadataIngestor
+import com.example.media.SafFolderScanner
 import com.example.search.HybridRanker
 import com.example.search.SearchResponse
 import com.example.sync.DiscoveredPcHost
-import com.example.sync.LocalIndexWorker
 import com.example.sync.PcAutoSyncWorker
+import com.example.sync.PcCompanionScriptGenerator
+import com.example.sync.PcConnectionUiState
+import com.example.sync.PcStageProgress
 import com.example.sync.PcSyncClient
 import com.example.sync.PinCertificateProbe
 import com.example.sync.SyncProgressUpdate
 import com.example.sync.SyncRunOutcome
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
-data class SnackbarEvent(
+data class SnackbarNotification(
+    val id: Long = System.nanoTime(),
     val message: String,
-    val undoEditUuid: String? = null,
-    val undoRemovedUri: String? = null
+    val undoEditUuid: String? = null
 )
 
-data class SearchUiState(
-    val query: String = "",
-    val voiceTranscriptRaw: String? = null,
-    val includeScreenshots: Boolean = false,
-    val droppedFilterKeys: Set<String> = emptySet(),
-    val isSearching: Boolean = false,
-    val response: SearchResponse? = null,
-    val voiceCapability: VoiceCapabilityInfo
-)
-
-data class IngestProgressState(
-    val isRunning: Boolean = false,
-    val done: Int = 0,
-    val total: Int = 0,
-    val statusText: String = ""
-)
-
-data class SyncUiState(
+data class PcSyncUiModel(
+    val uiState: PcConnectionUiState = PcConnectionUiState.NO_PC_CONNECTED,
+    val statusSubtitle: String = "Pair your Home PC over local Wi-Fi to analyze photos and videos.",
     val isSyncing: Boolean = false,
-    val progress: SyncProgressUpdate? = null,
-    val discoveredHosts: List<DiscoveredPcHost> = emptyList(),
-    val pendingPinProbe: PinCertificateProbe? = null,
-    val pinProbeError: String? = null,
-    val postPairingConsentPc: PairedPcEntity? = null,
-    val proxyFailures: List<com.example.sync.ProxyConversionFailure> = emptyList(),
-    val proxyFailurePcId: String? = null,
-    val lastMessage: String? = null
+    val transferFraction: Float = 0f,
+    val analysisFraction: Float = 0f,
+    val stageProgress: PcStageProgress = PcStageProgress(),
+    val completedItems: Int = 0,
+    val totalItems: Int = 0,
+    val disconnectedWhileProcessing: Boolean = false,
+    val discoveredPcs: List<DiscoveredPcHost> = emptyList(),
+    val activePinProbe: PinCertificateProbe? = null,
+    val activePinPcName: String = "Home PC"
 )
 
 class GalleryViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val database = GalleryDatabase.create(application)
-    val repository = GalleryRepository(database)
-    private val preferencesRepository = PreferencesRepository(application)
-    val embeddingEngine = EmbeddingGemmaEngine(application)
-    private val analyzer = OnDeviceAnalyzer(application, repository, embeddingEngine)
-    private val ranker = HybridRanker(repository.dao, repository.ftsManager, embeddingEngine = embeddingEngine)
-    val syncClient = PcSyncClient(application, repository)
-    val backupManager = BackupRestoreManager(repository)
-    val clipExporter = MediaClipExporter(application)
+    private val appContext = application.applicationContext
+    val database: GalleryDatabase = GalleryDatabase.create(appContext)
+    val repository: GalleryRepository = GalleryRepository(database)
+    val preferencesRepository: PreferencesRepository = PreferencesRepository(appContext)
+    val embeddingEngine: EmbeddingGemmaEngine = EmbeddingGemmaEngine(appContext)
+    val hybridRanker: HybridRanker = HybridRanker(repository, embeddingEngine)
+    val metadataIngestor: MediaMetadataIngestor = MediaMetadataIngestor(appContext, repository)
+    val pcSyncClient: PcSyncClient = PcSyncClient(appContext, repository)
+    val backupRestoreManager: BackupRestoreManager = BackupRestoreManager(repository)
+    val clipExporter: MediaClipExporter = MediaClipExporter(appContext)
+
+    // --- Core Reactive Library Streams ---
+    val preferences: StateFlow<UserPreferences> = preferencesRepository.preferences
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
+
+    val timeline: StateFlow<List<TimelineMediaItem>> = repository.observeTimeline()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val albums: StateFlow<List<AlbumSummary>> = repository.observeAlbums()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val confirmedPeople: StateFlow<List<PersonWithCount>> = repository.observeConfirmedPeople()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val hiddenPeople: StateFlow<List<PersonEntity>> = repository.observeHiddenPeople()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val unnamedPcGroups: StateFlow<List<PcPersonLinkEntity>> = repository.observeUnnamedPcGroups()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val uncertainFaces: StateFlow<List<UncertainFaceReviewItem>> = repository.observeUncertainFaces()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val removedItems: StateFlow<List<TimelineMediaItem>> = repository.observeRemovedItems()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val pairedPcs: StateFlow<List<PairedPcEntity>> = repository.observePairedPcs()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val syncCounts: StateFlow<LibrarySyncCounts> = repository.observeLibrarySyncCounts()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LibrarySyncCounts())
 
     val embeddingModelStatus: StateFlow<EmbeddingModelStatus> = embeddingEngine.status
 
-    val embeddedMediaCount: StateFlow<Int> = repository.embeddedMediaCount.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        0
-    )
+    // --- Ingestion State ---
+    private val _isIngesting = MutableStateFlow(false)
+    val isIngesting: StateFlow<Boolean> = _isIngesting.asStateFlow()
 
-    val qualityCounts: StateFlow<LibraryQualityCounts> = repository.qualityCounts.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        LibraryQualityCounts()
-    )
+    private val _ingestionLabel = MutableStateFlow("")
+    val ingestionLabel: StateFlow<String> = _ingestionLabel.asStateFlow()
 
-    private val _modeTransitionNotice = MutableStateFlow<String?>(null)
-    val modeTransitionNotice: StateFlow<String?> = _modeTransitionNotice.asStateFlow()
+    // --- Photos Multi-Select State ---
+    private val _selectedUris = MutableStateFlow<Set<String>>(emptySet())
+    val selectedUris: StateFlow<Set<String>> = _selectedUris.asStateFlow()
 
-    val preferences: StateFlow<UserPreferences> = preferencesRepository.preferences.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        UserPreferences()
-    )
+    // --- Search State (Debounced + Cancellable) ---
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
-    val timeline: StateFlow<List<TimelineMediaItem>> = repository.activeTimeline.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    private val _droppedFilters = MutableStateFlow<Set<String>>(emptySet())
+    val droppedFilters: StateFlow<Set<String>> = _droppedFilters.asStateFlow()
 
-    val removedCopies: StateFlow<List<TimelineMediaItem>> = repository.removedCopies.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    private val _includeScreenshotsInSearch = MutableStateFlow(false)
+    val includeScreenshotsInSearch: StateFlow<Boolean> = _includeScreenshotsInSearch.asStateFlow()
 
-    val albums: StateFlow<List<AlbumSummary>> = repository.albums.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    private val _isSearching = MutableStateFlow(false)
+    val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
 
-    val people: StateFlow<List<PersonWithCount>> = repository.peopleWithCounts.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    private val _searchResponse = MutableStateFlow<SearchResponse?>(null)
+    val searchResponse: StateFlow<SearchResponse?> = _searchResponse.asStateFlow()
 
-    val personRejections: StateFlow<List<PersonRejectionEntity>> = repository.personRejections.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    // --- PC & Sync 7-State Model ---
+    private val _liveSyncProgress = MutableStateFlow<SyncProgressUpdate?>(null)
+    private val _isSyncing = MutableStateFlow(false)
+    private val _discoveredPcs = MutableStateFlow<List<DiscoveredPcHost>>(emptyList())
+    private val _activePinProbe = MutableStateFlow<PinCertificateProbe?>(null)
+    private val _activePinPcName = MutableStateFlow("Home PC")
 
-    val distinctPlaces: StateFlow<List<String>> = repository.distinctPlaces.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    val pcSyncUi: StateFlow<PcSyncUiModel> = combine(
+        pairedPcs,
+        syncCounts,
+        _liveSyncProgress,
+        _isSyncing,
+        _discoveredPcs
+    ) { pcs, counts, progress, syncing, discovered ->
+        val primaryPc = pcs.firstOrNull()
+        val derivedState: PcConnectionUiState = when {
+            pcs.isEmpty() -> PcConnectionUiState.NO_PC_CONNECTED
+            progress != null && syncing -> progress.uiState
+            progress != null && progress.disconnectedWhileProcessing -> PcConnectionUiState.ANALYZING_ON_PC
+            counts.processingCount > 0 -> PcConnectionUiState.ANALYZING_ON_PC
+            counts.waitingCount > 0 || counts.failedCount > 0 -> PcConnectionUiState.PC_AVAILABLE
+            else -> PcConnectionUiState.UP_TO_DATE
+        }
+        val subtitle = when {
+            pcs.isEmpty() -> "Pair your Home PC over local Wi-Fi to analyze photos and videos."
+            progress != null && (syncing || progress.disconnectedWhileProcessing) -> progress.phaseLabel
+            primaryPc?.certMismatchBlocked == true -> "Security certificate changed on ${primaryPc.pcName}. Re-pair to resume."
+            counts.failedCount > 0 -> "${counts.failedCount} items need a retry on ${primaryPc?.pcName ?: "your PC"}."
+            counts.waitingCount > 0 -> "${counts.waitingCount} items waiting for ${primaryPc?.pcName ?: "your PC"}."
+            else -> "All ${counts.readyCount} analyzed items are searchable offline."
+        }
+        PcSyncUiModel(
+            uiState = derivedState,
+            statusSubtitle = subtitle,
+            isSyncing = syncing,
+            transferFraction = progress?.transferFraction ?: if (derivedState == PcConnectionUiState.UP_TO_DATE) 1f else 0f,
+            analysisFraction = progress?.analysisFraction ?: if (derivedState == PcConnectionUiState.UP_TO_DATE) 1f else 0f,
+            stageProgress = progress?.stageProgress ?: PcStageProgress(),
+            completedItems = progress?.completedItems ?: counts.readyCount,
+            totalItems = progress?.totalItems ?: counts.totalEligible,
+            disconnectedWhileProcessing = progress?.disconnectedWhileProcessing ?: false,
+            discoveredPcs = discovered,
+            activePinProbe = _activePinProbe.value,
+            activePinPcName = _activePinPcName.value
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PcSyncUiModel())
 
-    val pairedPcs: StateFlow<List<PairedPcEntity>> = repository.pairedPcs.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    // Expose PIN probe reactively alongside pcSyncUi
+    val activePinProbe: StateFlow<PinCertificateProbe?> = _activePinProbe.asStateFlow()
+    val activePinPcName: StateFlow<String> = _activePinPcName.asStateFlow()
 
-    val recentSyncBatches: StateFlow<List<SyncBatchEntity>> = repository.recentSyncBatches.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
-
-    val pickerGrantCount: StateFlow<Int> = repository.pickerGrantCount.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        0
-    )
-
-    private val _searchState = MutableStateFlow(
-        SearchUiState(voiceCapability = VoiceAvailabilityChecker.check(application))
-    )
-    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
-
-    private val _ingestProgress = MutableStateFlow(IngestProgressState())
-    val ingestProgress: StateFlow<IngestProgressState> = _ingestProgress.asStateFlow()
-
-    private val _syncState = MutableStateFlow(SyncUiState())
-    val syncState: StateFlow<SyncUiState> = _syncState.asStateFlow()
-
+    // --- Backup Restore Preview & Global Undo Snackbar ---
     private val _restorePreview = MutableStateFlow<RestorePreview?>(null)
     val restorePreview: StateFlow<RestorePreview?> = _restorePreview.asStateFlow()
 
-    private val _snackbarEvents = MutableSharedFlow<SnackbarEvent>(extraBufferCapacity = 4)
-    val snackbarEvents: SharedFlow<SnackbarEvent> = _snackbarEvents.asSharedFlow()
+    private val _snackbar = MutableStateFlow<SnackbarNotification?>(null)
+    val snackbar: StateFlow<SnackbarNotification?> = _snackbar.asStateFlow()
 
+    private var searchJob: Job? = null
     private var syncJob: Job? = null
     private var discoveryJob: Job? = null
-    private var activeIndexJob: Job? = null
-    private var searchJob: Job? = null
-    private var lastAutoScanMs: Long = 0L
 
     init {
         viewModelScope.launch {
             preferencesRepository.ensureDeviceId()
-            syncAutoSyncSchedule()
-            try {
-                embeddingEngine.prewarmIfReady()
-            } catch (_: Throwable) {
-            }
+            embeddingEngine.refreshStatus()
+            embeddingEngine.prewarmIfReady()
         }
-        // Automatically refresh active search results whenever timeline finishes indexing new items
         viewModelScope.launch {
-            timeline.collect { items ->
-                if (items.isNotEmpty() && _searchState.value.query.isNotBlank()) {
-                    runSearch(debounceMs = 250L)
-                }
+            pairedPcs.collect { pcs ->
+                val anyAutoSync = pcs.any { it.autoSyncWhileCharging && !it.certMismatchBlocked }
+                PcAutoSyncWorker.scheduleOrCancel(appContext, anyAutoSync)
             }
         }
-    }
-
-    private suspend fun syncAutoSyncSchedule(modeOverride: OperatingMode? = null) {
-        val mode = modeOverride ?: preferencesRepository.preferences.first().operatingMode
-        val pcs = withContext(Dispatchers.IO) { repository.dao.getAllPairedPcs() }
-        val hasAutoSyncPc = pcs.any { it.autoSyncWhileCharging && !it.certMismatchBlocked }
-        PcAutoSyncWorker.scheduleOrCancel(getApplication(), mode, hasAutoSyncPc)
-    }
-
-    private fun isLocalPaused(): Boolean = preferences.value.localIndexingPaused
-
-    fun pauseLocalIndexing() {
-        activeIndexJob?.cancel()
-        activeIndexJob = null
-        _ingestProgress.value = IngestProgressState()
+        // Re-run active search immediately whenever libraryRevision changes (exclusion, People edit, PC sync)
         viewModelScope.launch {
-            preferencesRepository.setLocalIndexingPaused(true)
-            LocalIndexWorker.scheduleOrCancel(getApplication(), preferences.value.operatingMode, isPaused = true)
-            emitSnackbar("Local indexing paused — resume anytime")
-        }
-    }
-
-    fun resumeLocalIndexing() {
-        viewModelScope.launch {
-            preferencesRepository.setLocalIndexingPaused(false)
-            val prefs = preferences.value
-            val app = getApplication<Application>()
-            LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = false)
-            if (activeIndexJob?.isActive == true) return@launch
-            activeIndexJob = launch {
-                val currentJob = coroutineContext[Job]
-                try {
-                    resumePendingAnalysisInternal()
-                    if (!isLocalPaused() && prefs.connectedFolderUris.isNotEmpty()) {
-                        scanAndImportNewFolderEntries(silentIfEmpty = true)
-                    }
-                    if (!isLocalPaused() && embeddingEngine.isModelReady()) {
-                        analyzer.backfillMissingEmbeddingsOnDevice(isPaused = ::isLocalPaused)
-                    }
-                } finally {
-                    if (activeIndexJob === currentJob) {
-                        _ingestProgress.value = IngestProgressState()
-                    }
+            repository.libraryRevision.collect {
+                if (_searchQuery.value.isNotBlank()) {
+                    executeSearchImmediate(_searchQuery.value)
                 }
             }
         }
+        startPcDiscovery()
     }
 
-    fun toggleLocalIndexingPaused() {
-        if (preferences.value.localIndexingPaused) resumeLocalIndexing() else pauseLocalIndexing()
+    fun showMessage(message: String, undoEditUuid: String? = null) {
+        _snackbar.value = SnackbarNotification(message = message, undoEditUuid = undoEditUuid)
     }
 
-    /**
-     * Automatically resumes any half-analyzed items (e.g. if the user closed/locked their phone mid-analysis)
-     * AND silently checks connected gallery folders for newly captured photos & videos on app launch/resume.
-     * Shows zero UI or progress banners when everything is already up to date.
-     */
-    fun autoRefreshConnectedFoldersIfNeeded(force: Boolean = false) {
-        if (activeIndexJob?.isActive == true) return
-        val nowMs = System.currentTimeMillis()
-        if (!force && nowMs - lastAutoScanMs < 10_000L) return
-        lastAutoScanMs = nowMs
-
-        activeIndexJob = viewModelScope.launch {
-            val currentJob = coroutineContext[Job]
-            try {
-                // Always read real persisted DataStore preferences (never cold-start default emptySet!)
-                val prefs = preferencesRepository.preferences.first()
-                if (prefs.localIndexingPaused) return@launch
-
-                // 1. Always resume any interrupted or half-analyzed items first!
-                resumePendingAnalysisInternal(prefs)
-                // 2. Then check connected gallery folders for newly added photos & videos
-                if (!isLocalPaused() && prefs.connectedFolderUris.isNotEmpty()) {
-                    scanAndImportNewFolderEntries(silentIfEmpty = true, prefsOverride = prefs)
-                }
-                // 3. Backfill optional EmbeddingGemma vectors silently if pack is installed
-                if (!isLocalPaused() && embeddingEngine.isModelReady()) {
-                    analyzer.backfillMissingEmbeddingsOnDevice(isPaused = ::isLocalPaused)
-                }
-            } finally {
-                if (activeIndexJob === currentJob) {
-                    _ingestProgress.value = IngestProgressState()
-                }
-            }
-        }
+    fun dismissSnackbar() {
+        _snackbar.value = null
     }
 
-    private suspend fun resumePendingAnalysisInternal(prefsOverride: UserPreferences? = null): Int {
-        val prefs = prefsOverride ?: preferencesRepository.preferences.first()
-        val app = getApplication<Application>()
-        val pending = withContext(Dispatchers.IO) { repository.dao.getItemsNeedingLocalAnalysis() }
-        if (pending.isEmpty()) return 0
+    // --- Scoped Detail Observers ---
+    fun observeAlbumItems(volumeName: String, bucketId: String): Flow<List<TimelineMediaItem>> =
+        repository.observeAlbumTimeline(volumeName, bucketId)
 
-        // Also schedule WorkManager immediate continuation so locking the phone again keeps finishing in background
-        LocalIndexWorker.enqueueImmediatePendingWork(app, isPaused = false)
+    fun observePersonItems(personId: Long): Flow<List<TimelineMediaItem>> =
+        repository.observeMediaForPerson(personId)
 
-        _ingestProgress.value = IngestProgressState(
-            isRunning = true,
-            done = 0,
-            total = pending.size,
-            statusText = "Organizing ${pending.size} photos..."
-        )
-        val analyzed = analyzer.analyzePendingOnDevice(
-            enableVisual = prefs.onDeviceVisualEnabled,
-            enableFaces = prefs.onDeviceFacesEnabled,
-            isPaused = ::isLocalPaused
-        ) { done, total ->
-            _ingestProgress.update { it.copy(done = done, total = total) }
-        }
-        return analyzed
-    }
+    fun observeMomentsForMedia(mediaId: Long): Flow<List<VideoMomentEntity>> =
+        repository.observeMomentsForMedia(mediaId)
 
-    private suspend fun scanAndImportNewFolderEntries(
-        silentIfEmpty: Boolean,
-        prefsOverride: UserPreferences? = null
-    ): Int {
-        val app = getApplication<Application>()
-        val prefs = prefsOverride ?: preferencesRepository.preferences.first()
-        val folders = prefs.connectedFolderUris
-        if (folders.isEmpty()) return 0
+    fun observeFacesForMedia(mediaId: Long): Flow<List<FaceEntity>> =
+        repository.observeFacesForMedia(mediaId)
 
-        val discovered = mutableListOf<com.example.media.SafMediaEntry>()
-        var reconciledRemoved = 0
-        for (uriStr in folders) {
-            if (isLocalPaused()) return 0
-            try {
-                val treeUri = Uri.parse(uriStr)
-                val scan = com.example.media.SafFolderScanner.scanFolderTree(app, treeUri)
-                discovered.addAll(scan.entries)
-                if (scan.isComplete) {
-                    reconciledRemoved += reconcileDeletedSafCopies(treeUri, scan.entries)
-                }
-            } catch (_: Exception) {
-            }
-        }
+    fun observeMemoryNote(fileHash: String): Flow<MemoryNoteEntity?> =
+        repository.observeMemoryNote(fileHash)
 
-        val entriesToImportOrRefresh = withContext(Dispatchers.IO) {
-            discovered.filter { entry ->
-                val existing = repository.dao.getMediaCopyByUri(entry.uri.toString())
-                if (existing == null) {
-                    true
-                } else if (existing.copyRemovalState != "active") {
-                    // R08: Never reactivate a copy the user explicitly removed from the app or trashed
-                    false
-                } else {
-                    val entryModSec = entry.lastModifiedMs / 1000L
-                    val modifiedChanged = entryModSec > 0L && existing.modifiedEpoch > 0L && entryModSec != existing.modifiedEpoch
-                    val sizeChanged = entry.sizeBytes > 0L && existing.sizeBytes > 0L && entry.sizeBytes != existing.sizeBytes
-                    !existing.accessible || modifiedChanged || sizeChanged
-                }
-            }
-        }
-
-        if (entriesToImportOrRefresh.isEmpty()) {
-            if (!silentIfEmpty) {
-                emitSnackbar(
-                    if (reconciledRemoved > 0) "Folders synced ($reconciledRemoved deleted items cleaned up)"
-                    else "All connected folders are up to date"
-                )
-            }
-            return 0
-        }
-
-        LocalIndexWorker.enqueueImmediatePendingWork(app, isPaused = isLocalPaused())
-        _ingestProgress.value = IngestProgressState(
-            isRunning = true,
-            done = 0,
-            total = entriesToImportOrRefresh.size,
-            statusText = "Adding ${entriesToImportOrRefresh.size} new or updated items..."
-        )
-        val summary = analyzer.ingestSafFolderEntries(
-            entries = entriesToImportOrRefresh,
-            operatingMode = prefs.operatingMode,
-            enableVisual = prefs.onDeviceVisualEnabled,
-            enableFaces = prefs.onDeviceFacesEnabled,
-            isPaused = ::isLocalPaused
-        ) { done, total ->
-            _ingestProgress.update { it.copy(done = done, total = total) }
-        }
-        if (summary.importedCount > 0) {
-            emitSnackbar("Added ${summary.importedCount} new photos & videos")
-        }
-        LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = isLocalPaused())
-        return summary.importedCount
-    }
-
-    /**
-     * Reconciles SAF copies belonging to [treeUri] that were deleted or moved externally on disk
-     * so they disappear from the active timeline, FTS search, and People counts.
-     */
-    private suspend fun reconcileDeletedSafCopies(
-        treeUri: Uri,
-        scannedEntries: List<com.example.media.SafMediaEntry>
-    ): Int = withContext(Dispatchers.IO) {
-        val treePrefix = treeUri.toString()
-        val liveUris = scannedEntries.map { it.uri.toString() }.toSet()
-        val activeCopies = repository.dao.getAllActiveCopies()
-        val affectedMediaIds = mutableSetOf<Long>()
-        var removedCount = 0
-
-        for (copy in activeCopies) {
-            if (copy.sourceKind != "saf_tree") continue
-            if (!isSafCopyUnderTree(copy.mobileUri, treePrefix)) continue
-            if (copy.mobileUri !in liveUris) {
-                repository.dao.upsertMediaCopy(copy.copy(accessible = false))
-                copy.mediaId?.let { affectedMediaIds.add(it) }
-                removedCount++
-            }
-        }
-
-        val now = repository.nowUtcIso()
-        val affectedPeople = mutableSetOf<Long>()
-        for (mid in affectedMediaIds) {
-            repository.rebuildFtsForMedia(mid)
-            repository.dao.getFacesForMedia(mid).mapNotNullTo(affectedPeople) { it.personId }
-        }
-        for (pid in affectedPeople) {
-            repository.replenishPersonCoverAndCrops(pid, now)
-        }
-        removedCount
-    }
-
-    // --- Media Import & On-Device Analysis ---
-
-    fun importPickedMedia(uris: List<Uri>, albumName: String = "Selected Photos") {
+    // --- Zero-Permission Media Ingestion (Metadata-Only, Instant Display) ---
+    fun importPickerUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        val prefs = preferences.value
-        val currentPickerCount = pickerGrantCount.value
-        if (currentPickerCount + uris.size > 4800) {
-            emitSnackbar("Approaching Android's 5,000 selected-item limit. Consider connecting a Gallery Folder instead.")
-        }
-        if (activeIndexJob?.isActive == true) {
-            emitSnackbar("Please wait for current import to finish or tap Pause first.")
-            return
-        }
-        activeIndexJob = viewModelScope.launch {
-            val currentJob = coroutineContext[Job]
+        viewModelScope.launch {
+            _isIngesting.value = true
+            _ingestionLabel.value = "Adding ${uris.size} items..."
             try {
-                LocalIndexWorker.enqueueImmediatePendingWork(getApplication(), isPaused = isLocalPaused())
-                _ingestProgress.value = IngestProgressState(
-                    isRunning = true,
-                    done = 0,
-                    total = uris.size,
-                    statusText = if (prefs.localIndexingPaused) {
-                        "Adding photos (AI paused)..."
-                    } else {
-                        "Organizing photos on this phone..."
-                    }
-                )
-                val summary = analyzer.ingestSelectedUris(
-                    uris = uris,
-                    albumName = albumName,
-                    operatingMode = prefs.operatingMode,
-                    enableVisual = prefs.onDeviceVisualEnabled,
-                    enableFaces = prefs.onDeviceFacesEnabled,
-                    isPaused = ::isLocalPaused
-                ) { done, total ->
-                    _ingestProgress.update { it.copy(done = done, total = total) }
+                val summary = metadataIngestor.ingestPickerUris(uris) { done, total ->
+                    _ingestionLabel.value = "Adding $done of $total..."
                 }
-                val msg = when {
-                    summary.analyzedOnDeviceCount > 0 ->
-                        "Added ${summary.importedCount} items · Ready to search offline"
-                    else ->
-                        "Added ${summary.importedCount} items"
-                }
-                emitSnackbar(msg)
-                LocalIndexWorker.scheduleOrCancel(getApplication(), prefs.operatingMode, isPaused = isLocalPaused())
+                preferencesRepository.resetDismissedPendingBanner()
+                showMessage("Added ${summary.importedCount} items. Ready to browse now.")
+            } catch (e: Exception) {
+                showMessage("Could not add some items: ${e.localizedMessage ?: "error"}")
             } finally {
-                if (activeIndexJob === currentJob) {
-                    _ingestProgress.value = IngestProgressState()
-                }
+                _isIngesting.value = false
+                _ingestionLabel.value = ""
             }
         }
     }
 
-    /**
-     * Connects a whole gallery folder (e.g. DCIM, Camera, Pictures, or WhatsApp Images) via
-     * Android's zero-permission SAF folder picker, recursively importing all photos & videos
-     * inside and preserving real subfolder album names.
-     */
-    fun importGalleryFolder(treeUri: Uri) {
-        val app = getApplication<Application>()
-        com.example.media.SafFolderScanner.persistTreePermission(app, treeUri)
-        activeIndexJob?.cancel()
-        activeIndexJob = viewModelScope.launch {
-            val currentJob = coroutineContext[Job]
+    fun connectAndScanFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            _isIngesting.value = true
+            _ingestionLabel.value = "Scanning folder..."
             try {
-                if (preferences.value.localIndexingPaused) {
-                    preferencesRepository.setLocalIndexingPaused(false)
-                }
-                val prefs = preferences.value
+                SafFolderScanner.persistTreePermission(appContext, treeUri)
                 preferencesRepository.addConnectedFolderUri(treeUri.toString())
-                lastAutoScanMs = System.currentTimeMillis()
-                val folderName = com.example.media.SafFolderScanner.resolveFolderLabel(app, treeUri)
-                _ingestProgress.value = IngestProgressState(
-                    isRunning = true,
-                    done = 0,
-                    total = 0,
-                    statusText = "Scanning \"$folderName\"..."
-                )
-                val scan = com.example.media.SafFolderScanner.scanFolderTree(app, treeUri)
+                val scan = SafFolderScanner.scanFolderTree(appContext, treeUri)
                 if (scan.entries.isEmpty()) {
-                    emitSnackbar("No photos or videos found in \"${scan.rootFolderName}\".")
-                    return@launch
-                }
-                val newEntries = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    scan.entries.filter { entry ->
-                        repository.dao.getMediaCopyByUri(entry.uri.toString()) == null
+                    showMessage("No photos or videos found in ${scan.rootFolderName}.")
+                } else {
+                    val summary = metadataIngestor.ingestSafEntries(scan.entries) { done, total ->
+                        _ingestionLabel.value = "Importing $done of $total from ${scan.rootFolderName}..."
                     }
+                    preferencesRepository.resetDismissedPendingBanner()
+                    showMessage("Connected ${scan.rootFolderName} (${summary.importedCount} items).")
                 }
-                if (newEntries.isEmpty()) {
-                    emitSnackbar("\"${scan.rootFolderName}\" is already connected & up to date (${scan.entries.size} items)")
-                    return@launch
-                }
-                LocalIndexWorker.enqueueImmediatePendingWork(app, isPaused = isLocalPaused())
-                _ingestProgress.value = IngestProgressState(
-                    isRunning = true,
-                    done = 0,
-                    total = newEntries.size,
-                    statusText = "Organizing \"${scan.rootFolderName}\"..."
-                )
-                val summary = analyzer.ingestSafFolderEntries(
-                    entries = newEntries,
-                    operatingMode = prefs.operatingMode,
-                    enableVisual = prefs.onDeviceVisualEnabled,
-                    enableFaces = prefs.onDeviceFacesEnabled,
-                    isPaused = ::isLocalPaused
-                ) { done, total ->
-                    _ingestProgress.update { it.copy(done = done, total = total) }
-                }
-                val msg = when {
-                    isLocalPaused() ->
-                        "Paused after ${summary.importedCount} items — tap Resume anytime"
-                    summary.importedCount == 0 ->
-                        "\"${scan.rootFolderName}\" is already up to date"
-                    else ->
-                        "Added ${summary.importedCount} items from \"${scan.rootFolderName}\" · Auto-sync active"
-                }
-                emitSnackbar(msg)
-                LocalIndexWorker.scheduleOrCancel(app, prefs.operatingMode, isPaused = isLocalPaused())
+            } catch (e: Exception) {
+                showMessage("Folder scan failed: ${e.localizedMessage ?: "error"}")
             } finally {
-                if (activeIndexJob === currentJob) {
-                    _ingestProgress.value = IngestProgressState()
-                }
+                _isIngesting.value = false
+                _ingestionLabel.value = ""
             }
         }
     }
 
-    /**
-     * Re-scans all previously connected gallery folders for newly captured photos & videos.
-     */
     fun rescanConnectedFolders() {
-        val prefs = preferences.value
-        if (prefs.connectedFolderUris.isEmpty()) {
-            emitSnackbar("No gallery folders connected yet.")
+        val uris = preferences.value.connectedFolderUris
+        if (uris.isEmpty()) {
+            showMessage("No folders connected yet. Tap Connect folder to add one.")
             return
         }
-        if (activeIndexJob?.isActive == true) return
-        activeIndexJob = viewModelScope.launch {
-            val currentJob = coroutineContext[Job]
+        viewModelScope.launch {
+            _isIngesting.value = true
+            var totalAdded = 0
             try {
-                if (preferences.value.localIndexingPaused) {
-                    preferencesRepository.setLocalIndexingPaused(false)
+                for (raw in uris) {
+                    val treeUri = Uri.parse(raw)
+                    _ingestionLabel.value = "Refreshing ${SafFolderScanner.resolveFolderLabel(appContext, treeUri)}..."
+                    val scan = SafFolderScanner.scanFolderTree(appContext, treeUri)
+                    if (scan.entries.isNotEmpty()) {
+                        val summary = metadataIngestor.ingestSafEntries(scan.entries)
+                        totalAdded += summary.importedCount
+                    }
                 }
-                lastAutoScanMs = System.currentTimeMillis()
-                _ingestProgress.value = IngestProgressState(
-                    isRunning = true,
-                    statusText = "Checking ${prefs.connectedFolderUris.size} folder(s)..."
-                )
-                scanAndImportNewFolderEntries(silentIfEmpty = false)
+                showMessage("Refreshed connected folders ($totalAdded items checked).")
+            } catch (e: Exception) {
+                showMessage("Refresh failed: ${e.localizedMessage ?: "error"}")
             } finally {
-                if (activeIndexJob === currentJob) {
-                    _ingestProgress.value = IngestProgressState()
-                }
+                _isIngesting.value = false
+                _ingestionLabel.value = ""
             }
         }
     }
 
-    fun analyzePendingOnDeviceNow() {
-        if (activeIndexJob?.isActive == true) return
-        activeIndexJob = viewModelScope.launch {
-            val currentJob = coroutineContext[Job]
-            try {
-                if (preferences.value.localIndexingPaused) {
-                    preferencesRepository.setLocalIndexingPaused(false)
-                }
-                // Explicit user retry: allow previously failed_permanent items to retry cleanly
-                withContext(Dispatchers.IO) {
-                    repository.dao.resetProcessingStatusByStageAndState("visual", "failed_permanent")
-                    repository.dao.resetProcessingStatusByStageAndState("local_face", "failed_permanent")
-                }
-                val count = resumePendingAnalysisInternal()
-                if (!isLocalPaused()) {
-                    emitSnackbar(
-                        if (count > 0) "Finished offline analysis for $count items."
-                        else "All eligible photos are already up to date."
-                    )
-                }
-            } finally {
-                if (activeIndexJob === currentJob) {
-                    _ingestProgress.value = IngestProgressState()
-                }
-            }
+    // --- Photos Multi-Select ---
+    fun toggleSelection(mobileUri: String) {
+        _selectedUris.update { cur -> if (mobileUri in cur) cur - mobileUri else cur + mobileUri }
+    }
+
+    fun clearSelection() {
+        _selectedUris.value = emptySet()
+    }
+
+    fun moveSelectedToAlbum(albumName: String) {
+        val uris = _selectedUris.value.toList()
+        val cleanName = albumName.trim()
+        if (uris.isEmpty() || cleanName.isEmpty()) return
+        val bucketId = "custom_${cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
+        viewModelScope.launch {
+            repository.moveCopiesToAlbum(uris, cleanName, bucketId)
+            clearSelection()
+            showMessage("Moved ${uris.size} items to $cleanName")
         }
     }
 
-    // --- Search & Voice ---
-
-    fun refreshVoiceCapability() {
-        _searchState.update { it.copy(voiceCapability = VoiceAvailabilityChecker.check(getApplication())) }
-    }
-
-    fun updateSearchQuery(query: String, fromVoice: Boolean = false) {
-        _searchState.update {
-            it.copy(
-                query = query,
-                voiceTranscriptRaw = if (fromVoice) query else it.voiceTranscriptRaw.takeIf { _ -> query.isNotBlank() },
-                droppedFilterKeys = emptySet()
-            )
+    fun removeSelectedFromApp() {
+        val uris = _selectedUris.value.toList()
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            repository.removeCopiesFromApp(uris)
+            clearSelection()
+            showMessage("Removed ${uris.size} items from AI Gallery (originals untouched)")
         }
-        runSearch(debounceMs = if (fromVoice) 0L else 140L)
     }
 
-    fun applySuggestionReplacement(originalToken: String, replacement: String) {
-        val current = _searchState.value.query
-        val updated = current.replace(originalToken, replacement, ignoreCase = true)
-        _searchState.update { it.copy(query = updated, droppedFilterKeys = emptySet()) }
-        runSearch(debounceMs = 0L)
+    fun removeSingleItemFromApp(mobileUri: String) {
+        viewModelScope.launch {
+            repository.removeCopyFromApp(mobileUri)
+            showMessage("Removed from AI Gallery. Restore anytime from Recently Removed.")
+        }
     }
 
-    fun dropFilter(filterKey: String) {
-        _searchState.update { it.copy(droppedFilterKeys = it.droppedFilterKeys + filterKey) }
-        runSearch(debounceMs = 0L)
+    fun restoreRemovedItem(mobileUri: String) {
+        viewModelScope.launch {
+            repository.restoreRemovedCopy(mobileUri)
+            showMessage("Restored item to your gallery")
+        }
     }
 
-    fun toggleIncludeScreenshots() {
-        _searchState.update { it.copy(includeScreenshots = !it.includeScreenshots) }
-        runSearch(debounceMs = 0L)
-    }
-
-    fun clearSearch() {
+    // --- Fast Offline Search (Debounced + Cancellable) ---
+    fun updateSearchQuery(query: String, immediate: Boolean = false) {
+        _searchQuery.value = query
+        _droppedFilters.value = emptySet()
         searchJob?.cancel()
-        _searchState.update {
-            it.copy(query = "", voiceTranscriptRaw = null, droppedFilterKeys = emptySet(), response = null, isSearching = false)
-        }
-    }
-
-    private fun runSearch(debounceMs: Long = 0L) {
-        val state = _searchState.value
-        searchJob?.cancel()
-        if (state.query.isBlank()) {
-            _searchState.update { it.copy(response = null, isSearching = false) }
+        if (query.isBlank()) {
+            _searchResponse.value = null
+            _isSearching.value = false
             return
         }
         searchJob = viewModelScope.launch {
-            if (debounceMs > 0L) delay(debounceMs)
-            val snapshotState = _searchState.value
-            if (snapshotState.query.isBlank()) {
-                _searchState.update { it.copy(response = null, isSearching = false) }
-                return@launch
-            }
-            _searchState.update { it.copy(isSearching = true) }
-            try {
-                val activeList = timeline.value.ifEmpty {
-                    withContext(Dispatchers.IO) { repository.dao.getActiveTimelineSnapshot() }
-                }
-                val result = ranker.search(
-                    rawQuery = snapshotState.query,
-                    activeTimeline = activeList,
-                    includeScreenshots = snapshotState.includeScreenshots,
-                    droppedFilterKeys = snapshotState.droppedFilterKeys
-                )
-                // Only apply result if the query hasn't changed while searching
-                if (_searchState.value.query == snapshotState.query) {
-                    _searchState.update { it.copy(isSearching = false, response = result) }
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                _searchState.update { it.copy(isSearching = false) }
-            }
+            if (!immediate) delay(180L)
+            executeSearchImmediate(query)
         }
     }
 
-    // --- Viewer Helpers ---
-
-    fun observeSegments(mediaId: Long): Flow<List<VideoSegmentEntity>> = repository.observeSegments(mediaId)
-    fun observeFaces(mediaId: Long): Flow<List<FaceEntity>> = repository.observeFaces(mediaId)
-    fun observeNote(fileHash: String): Flow<MemoryNoteEntity?> = repository.observeNote(fileHash)
-    fun observeProcessingStatus(mediaId: Long): Flow<List<ProcessingStatusEntity>> = repository.observeProcessingStatus(mediaId)
-
-    suspend fun findSimilarTaggedOriginal(mediaId: Long): MediaItemEntity? =
-        repository.findSimilarTaggedOriginal(mediaId)
-
-    suspend fun exportVideoMoment(sourceUri: Uri, startMs: Long, endMs: Long): ClipExportResult =
-        clipExporter.exportMomentClip(sourceUri, startMs, endMs)
-
-    fun saveMemoryNote(fileHash: String, body: String) {
-        viewModelScope.launch {
-            repository.saveMemoryNote(fileHash, body)
-            emitSnackbar("Memory note saved")
+    fun submitSearchQuery(query: String) {
+        val trimmed = query.trim()
+        _searchQuery.value = trimmed
+        if (trimmed.isNotEmpty()) {
+            viewModelScope.launch { preferencesRepository.addRecentSearch(trimmed) }
+            updateSearchQuery(trimmed, immediate = true)
         }
     }
 
-    fun clearMemoryNote(fileHash: String) {
-        viewModelScope.launch {
-            repository.clearMemoryNote(fileHash)
-            emitSnackbar("Memory note cleared")
+    fun toggleDropFilter(filterKey: String) {
+        _droppedFilters.update { cur -> if (filterKey in cur) cur - filterKey else cur + filterKey }
+        if (_searchQuery.value.isNotBlank()) {
+            searchJob?.cancel()
+            searchJob = viewModelScope.launch { executeSearchImmediate(_searchQuery.value) }
         }
     }
 
-    fun addVideoCaptionUtterance(mediaId: Long, startSec: Double, endSec: Double, transcript: String) {
-        if (transcript.isBlank()) return
-        viewModelScope.launch {
-            repository.addOrUpdateVideoUtterance(mediaId, startSec, endSec, transcript)
-            emitSnackbar("Spoken caption saved & searchable offline")
+    fun setIncludeScreenshotsInSearch(include: Boolean) {
+        _includeScreenshotsInSearch.value = include
+        if (_searchQuery.value.isNotBlank()) {
+            searchJob?.cancel()
+            searchJob = viewModelScope.launch { executeSearchImmediate(_searchQuery.value) }
         }
     }
 
-    // --- Copy-Scoped Removal & System Trash ---
+    fun removeRecentSearch(query: String) {
+        viewModelScope.launch { preferencesRepository.removeRecentSearch(query) }
+    }
 
-    fun removeCopyFromGallery(mobileUri: String) {
-        viewModelScope.launch {
-            repository.removeCopyFromApp(mobileUri)
-            _snackbarEvents.emit(
-                SnackbarEvent(
-                    message = "Removed from AI Gallery (original file untouched)",
-                    undoRemovedUri = mobileUri
-                )
+    fun clearRecentSearches() {
+        viewModelScope.launch { preferencesRepository.clearRecentSearches() }
+    }
+
+    private suspend fun executeSearchImmediate(query: String) {
+        _isSearching.value = true
+        try {
+            val includeShots = _includeScreenshotsInSearch.value || !preferences.value.hideScreenshotsDefault
+            val resp = hybridRanker.search(
+                rawQuery = query,
+                includeScreenshots = includeShots,
+                droppedFilterKeys = _droppedFilters.value
             )
+            _searchResponse.value = resp
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            showMessage("Search error: ${e.localizedMessage ?: "try again"}")
+        } finally {
+            _isSearching.value = false
         }
     }
 
-    fun markCopySystemTrashed(mobileUri: String) {
+    // --- People & PC Identity Link Actions (with Undo) ---
+    private fun handleEditResult(res: EditActionResult) {
+        showMessage(res.message, undoEditUuid = res.editUuid.takeIf { it.isNotBlank() })
+    }
+
+    fun namePcPersonGroup(
+        pcId: String,
+        pcPersonId: String,
+        displayName: String,
+        relationship: String? = null,
+        isSelf: Boolean = false,
+        customAliases: List<String> = emptyList()
+    ) {
         viewModelScope.launch {
-            repository.markCopySystemTrashed(mobileUri)
-            emitSnackbar("Device file moved to Android Trash")
+            runCatching {
+                repository.namePcPersonGroup(pcId, pcPersonId, displayName, relationship, isSelf, customAliases)
+            }.onSuccess { handleEditResult(it) }
+                .onFailure { showMessage(it.localizedMessage ?: "Could not save name") }
         }
     }
 
-    fun restoreRemovedCopy(mobileUri: String) {
+    fun linkPcGroupToExistingPerson(pcId: String, pcPersonId: String, targetPersonId: Long) {
         viewModelScope.launch {
-            repository.restoreRemovedCopy(mobileUri)
-            emitSnackbar("Restored to AI Gallery")
+            runCatching {
+                repository.linkPcGroupToExistingPerson(pcId, pcPersonId, targetPersonId)
+            }.onSuccess { handleEditResult(it) }
+                .onFailure { showMessage(it.localizedMessage ?: "Could not link person") }
         }
     }
 
-    fun forgetRemovedCopyPermanently(mobileUri: String) {
+    fun splitPcPersonGroup(pcId: String, pcPersonId: String) {
         viewModelScope.launch {
-            repository.permanentlyForgetRemovedCopy(mobileUri)
-            emitSnackbar("Entry cleared from Removed Items")
+            runCatching { repository.splitOrRejectPcPersonGroup(pcId, pcPersonId) }
+                .onSuccess { handleEditResult(it) }
+                .onFailure { showMessage(it.localizedMessage ?: "Action failed") }
         }
     }
 
-    // --- People & Relationships ---
+    fun hidePcPersonGroup(pcId: String, pcPersonId: String) {
+        viewModelScope.launch {
+            runCatching { repository.hidePcPersonGroup(pcId, pcPersonId) }
+                .onSuccess { handleEditResult(it) }
+                .onFailure { showMessage(it.localizedMessage ?: "Action failed") }
+        }
+    }
 
-    fun namePerson(
+    fun renameOrUpdatePerson(
         personId: Long,
-        displayName: String,
+        displayName: String?,
         relationship: String?,
         isSelf: Boolean,
-        aliases: List<String>
+        customAliases: List<String>
     ) {
         viewModelScope.launch {
-            val editUuid = repository.nameOrUpdatePerson(personId, displayName, relationship, isSelf, aliases)
-            if (editUuid.isNotBlank()) {
-                _snackbarEvents.emit(
-                    SnackbarEvent("Saved ${displayName.ifBlank { "person" }}", undoEditUuid = editUuid)
-                )
-            } else {
-                emitSnackbar("Could not update person — profile was not found")
-            }
-        }
-    }
-
-    fun createAndAssignPerson(
-        mediaId: Long,
-        faceId: Long?,
-        displayName: String,
-        relationship: String?,
-        isSelf: Boolean,
-        aliases: List<String>
-    ) {
-        viewModelScope.launch {
-            val createdId = repository.createAndAssignPerson(mediaId, faceId, displayName, relationship, isSelf, aliases)
-            if (createdId > 0L) {
-                emitSnackbar("Tagged $displayName")
-            } else {
-                emitSnackbar("Could not tag face on this photo")
-            }
+            runCatching {
+                repository.renameOrUpdatePerson(personId, displayName, relationship, isSelf, customAliases)
+            }.onSuccess { handleEditResult(it) }
+                .onFailure { showMessage(it.localizedMessage ?: "Could not update person") }
         }
     }
 
     fun mergePeople(targetPersonId: Long, sourcePersonIds: List<Long>) {
         viewModelScope.launch {
-            val editUuid = repository.mergePeople(targetPersonId, sourcePersonIds)
-            if (editUuid.isNotBlank()) {
-                _snackbarEvents.emit(SnackbarEvent("Merged people", undoEditUuid = editUuid))
-            }
+            runCatching { repository.mergePeople(targetPersonId, sourcePersonIds) }
+                .onSuccess { handleEditResult(it) }
+                .onFailure { showMessage(it.localizedMessage ?: "Merge failed") }
         }
     }
 
-    fun reassignFace(faceId: Long, newPersonId: Long?) {
+    fun markDifferentPeople(personAId: Long, personBId: Long) {
         viewModelScope.launch {
-            val editUuid = repository.reassignFace(faceId, newPersonId)
-            if (editUuid.isNotBlank()) {
-                _snackbarEvents.emit(SnackbarEvent("Face assignment updated", undoEditUuid = editUuid))
-            }
+            runCatching { repository.markDifferentPeople(personAId, personBId) }
+                .onSuccess { handleEditResult(it) }
+                .onFailure { showMessage(it.localizedMessage ?: "Could not mark different") }
         }
     }
 
-    fun hidePerson(personId: Long, hide: Boolean = true) {
+    fun hidePerson(personId: Long, hide: Boolean) {
         viewModelScope.launch {
-            val editUuid = repository.hidePerson(personId, hide)
-            if (editUuid.isNotBlank()) {
-                _snackbarEvents.emit(
-                    SnackbarEvent(if (hide) "Person hidden" else "Person restored", undoEditUuid = editUuid)
-                )
-            }
+            runCatching { repository.hidePerson(personId, hide) }
+                .onSuccess { handleEditResult(it) }
         }
     }
 
-    fun dismissPersonNudge(personId: Long) {
-        viewModelScope.launch { repository.dismissPersonNudge(personId) }
-    }
-
-    fun rejectLookalike(uuidA: String, uuidB: String) {
+    fun reassignFace(faceId: Long, targetPersonId: Long?) {
         viewModelScope.launch {
-            repository.rejectLookalikePair(uuidA, uuidB)
-            emitSnackbar("Marked as different people")
+            runCatching { repository.reassignFace(faceId, targetPersonId) }
+                .onSuccess { handleEditResult(it) }
         }
     }
 
-    fun undoPersonEdit(editUuid: String) {
+    fun reviewUncertainFace(faceId: Long, approve: Boolean) {
+        viewModelScope.launch {
+            runCatching { repository.reviewUncertainFace(faceId, approve) }
+                .onSuccess { handleEditResult(it) }
+        }
+    }
+
+    fun undoLastEdit(editUuid: String) {
         viewModelScope.launch {
             val ok = repository.undoEdit(editUuid)
-            if (ok) emitSnackbar("Change undone")
+            if (ok) showMessage("Change undone")
         }
     }
 
-    // --- Album Exclusions ---
+    // --- Viewer Actions ---
+    fun saveMemoryNote(fileHash: String, body: String) {
+        viewModelScope.launch {
+            repository.saveMemoryNote(fileHash, body)
+            showMessage(if (body.isBlank()) "Memory note cleared" else "Memory note saved")
+        }
+    }
 
-    fun excludeAlbum(album: AlbumSummary, purgeDerivedData: Boolean = false) {
+    fun addManualVideoCaption(mediaId: Long, startSec: Double, endSec: Double, transcript: String) {
+        viewModelScope.launch {
+            repository.addManualVideoCaption(mediaId, startSec, endSec, transcript)
+            showMessage("Protected caption saved")
+        }
+    }
+
+    fun reportIncorrectResult(mediaId: Long, reason: String = "Incorrect match") {
+        viewModelScope.launch {
+            val res = repository.reportIncorrectResult(mediaId, reason)
+            handleEditResult(res)
+        }
+    }
+
+    fun exportVideoClip(sourceUri: Uri, startSec: Double, endSec: Double, title: String) {
+        viewModelScope.launch {
+            val result = clipExporter.exportClip(sourceUri, startSec, endSec, title)
+            result.onSuccess {
+                showMessage("Exported clip to ${it.name}")
+            }.onFailure {
+                showMessage("Clip export failed: ${it.localizedMessage ?: "error"}")
+            }
+        }
+    }
+
+    // --- Albums & PC Privacy Controls ---
+    fun setAlbumPcAllowed(volumeName: String, bucketId: String, albumName: String, allowPc: Boolean) {
         viewModelScope.launch {
             val deviceId = preferencesRepository.ensureDeviceId()
-            repository.excludeAlbum(
-                deviceId = deviceId,
-                volumeName = album.volumeName,
-                bucketId = album.bucketId,
-                albumName = album.albumName,
-                purgeDerivedData = purgeDerivedData
-            )
-            emitSnackbar("${album.albumName} excluded from smart gallery")
-        }
-    }
-
-    fun reincludeAlbum(album: AlbumSummary) {
-        viewModelScope.launch {
-            val deviceId = preferencesRepository.ensureDeviceId()
-            repository.reincludeAlbum(
-                deviceId = deviceId,
-                volumeName = album.volumeName,
-                bucketId = album.bucketId
-            )
-            emitSnackbar("${album.albumName} included again")
-        }
-    }
-
-    // --- Preferences & Modes ---
-
-    fun setOperatingMode(mode: OperatingMode) {
-        val previous = preferences.value.operatingMode
-        val plan = SettingsConflictGuard.planModeTransition(
-            previousMode = previous,
-            newMode = mode,
-            counts = qualityCounts.value,
-            hasPairedPc = pairedPcs.value.isNotEmpty(),
-            isOptionalPackInstalled = embeddingModelStatus.value.isInstalled
-        )
-        viewModelScope.launch {
-            if (plan.shouldCancelActivePcSync && _syncState.value.isSyncing) {
-                syncJob?.cancel()
-                _syncState.update {
-                    it.copy(isSyncing = false, progress = null, lastMessage = "PC sync paused in Phone Only mode.")
-                }
-            }
-            preferencesRepository.setOperatingMode(mode)
-            LocalIndexWorker.scheduleOrCancel(getApplication(), mode, isPaused = isLocalPaused())
-            syncAutoSyncSchedule(modeOverride = mode)
-            if (previous != mode) {
-                _modeTransitionNotice.value = plan.bannerMessage
-                emitSnackbar("Switched to ${mode.title}")
-            }
-            if (plan.shouldTriggerLocalPendingIndex && !isLocalPaused()) {
-                analyzePendingOnDeviceNow()
-            }
-        }
-    }
-
-    fun dismissModeTransitionNotice() {
-        _modeTransitionNotice.value = null
-    }
-
-    fun toggleEasyView() {
-        viewModelScope.launch {
-            preferencesRepository.setEasyViewEnabled(!preferences.value.easyViewEnabled)
-        }
-    }
-
-    fun setOnDeviceVisualEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            preferencesRepository.setOnDeviceVisualEnabled(enabled)
-            if (enabled) {
-                withContext(Dispatchers.IO) {
-                    repository.dao.resetProcessingStatusByStageAndState("visual", "skipped")
-                }
-                if (!isLocalPaused()) {
-                    LocalIndexWorker.enqueueImmediatePendingWork(getApplication(), isPaused = false)
+            if (allowPc) {
+                repository.reincludeAlbum(volumeName, bucketId, albumName)
+                showMessage("PC analysis enabled for $albumName")
+            } else {
+                val revokedHashes = repository.excludeAlbum(deviceId, volumeName, bucketId, albumName)
+                val pcs = pairedPcs.value.filter { !it.certMismatchBlocked }
+                if (pcs.isNotEmpty() && revokedHashes.isNotEmpty()) {
+                    var cleaned = false
+                    for (pc in pcs) {
+                        if (pcSyncClient.revokeExcludedItemsOnPc(pc, revokedHashes, volumeName, bucketId)) {
+                            cleaned = true
+                        }
+                    }
+                    showMessage(
+                        if (cleaned) "$albumName excluded and cleaned up on your PC."
+                        else "$albumName excluded. PC cleanup will finish next time you connect."
+                    )
+                } else {
+                    showMessage("$albumName excluded from PC analysis and search. Still browsable here.")
                 }
             }
         }
     }
 
-    fun setOnDeviceFacesEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            preferencesRepository.setOnDeviceFacesEnabled(enabled)
-            if (enabled) {
-                withContext(Dispatchers.IO) {
-                    repository.dao.resetProcessingStatusByStageAndState("local_face", "skipped")
-                }
-                if (!isLocalPaused()) {
-                    LocalIndexWorker.enqueueImmediatePendingWork(getApplication(), isPaused = false)
-                }
-            }
-        }
-    }
-
-    fun dismissTryAlbumCard() {
-        viewModelScope.launch { preferencesRepository.dismissTryAlbumCard() }
-    }
-
-    // --- PC Companion Pairing & Sync ---
-
+    // --- PC Discovery, Pairing & Sync ---
     fun startPcDiscovery() {
         discoveryJob?.cancel()
         discoveryJob = viewModelScope.launch {
-            syncClient.discoverLocalHelpers().collect { hosts ->
-                _syncState.update { it.copy(discoveredHosts = hosts) }
+            try {
+                pcSyncClient.discoverLocalHelpers().collect { hosts ->
+                    _discoveredPcs.value = hosts
+                }
+            } catch (_: Exception) {
             }
         }
     }
 
-    fun stopPcDiscovery() {
-        discoveryJob?.cancel()
-    }
-
-    fun pairWithQrPayload(rawQr: String): Boolean {
-        val parsed = PcSyncClient.parseQrPairingPayload(rawQr).getOrElse { err ->
-            emitSnackbar(err.localizedMessage ?: "Invalid QR code")
-            return false
-        }
-        val pc = PairedPcEntity(
-            pcId = parsed.pcId,
-            pcName = parsed.pcName,
-            hostHint = parsed.host,
-            port = parsed.port,
-            tlsSha256 = parsed.tlsSha256,
-            sessionToken = parsed.sessionToken,
-            autoSyncWhileCharging = false // Never auto-enables on pairing!
+    fun pairFromQrPayload(rawQr: String): Boolean {
+        val parsed = PcSyncClient.parseQrPairingPayload(rawQr)
+        return parsed.fold(
+            onSuccess = { payload ->
+                viewModelScope.launch {
+                    repository.savePairedPc(
+                        PairedPcEntity(
+                            pcId = payload.pcId,
+                            pcName = payload.pcName,
+                            hostHint = payload.host,
+                            port = payload.port,
+                            tlsSha256 = payload.tlsSha256,
+                            sessionToken = payload.sessionToken,
+                            certMismatchBlocked = false
+                        )
+                    )
+                    showMessage("Connected to ${payload.pcName}")
+                }
+                true
+            },
+            onFailure = { err ->
+                showMessage(err.localizedMessage ?: "Invalid pairing QR code")
+                false
+            }
         )
-        viewModelScope.launch {
-            repository.savePairedPc(pc)
-            syncAutoSyncSchedule()
-            _syncState.update { it.copy(postPairingConsentPc = pc) }
-        }
-        return true
     }
 
-    fun probePinCertificate(host: String, port: Int, pin: String) {
+    fun probePinPairing(host: String, port: Int, pin: String, pcName: String = "Home PC") {
         viewModelScope.launch {
-            _syncState.update { it.copy(pinProbeError = null, pendingPinProbe = null) }
-            val result = syncClient.probeCertificateForPinPairing(host.trim(), port, pin.trim())
+            _activePinPcName.value = pcName.ifBlank { "Home PC" }
+            val result = pcSyncClient.probeCertificateForPinPairing(host, port, pin)
             result.onSuccess { probe ->
-                _syncState.update { it.copy(pendingPinProbe = probe, pinProbeError = null) }
+                _activePinProbe.value = probe
             }.onFailure { err ->
-                _syncState.update { it.copy(pinProbeError = err.localizedMessage) }
+                showMessage(err.localizedMessage ?: "Could not reach PC at $host:$port")
             }
         }
     }
 
-    fun confirmPinPairing(probe: PinCertificateProbe, pcName: String) {
+    fun cancelPinProbe() {
+        _activePinProbe.value = null
+    }
+
+    fun confirmPinPairing() {
+        val probe = _activePinProbe.value ?: return
         viewModelScope.launch {
             val deviceId = preferencesRepository.ensureDeviceId()
-            val exchanged = syncClient.exchangePinForToken(
-                probe = probe,
-                deviceId = deviceId,
-                fallbackPcName = pcName
-            )
-            exchanged.onSuccess { res ->
-                val pc = PairedPcEntity(
-                    pcId = res.pcId,
-                    pcName = res.pcName,
-                    hostHint = probe.host,
-                    port = probe.port,
-                    tlsSha256 = probe.certSha256Hex,
-                    sessionToken = res.sessionToken,
-                    autoSyncWhileCharging = false
+            val result = pcSyncClient.exchangePinForToken(probe, deviceId, _activePinPcName.value)
+            result.onSuccess { paired ->
+                repository.savePairedPc(
+                    PairedPcEntity(
+                        pcId = paired.pcId,
+                        pcName = paired.pcName,
+                        hostHint = paired.host,
+                        port = paired.port,
+                        tlsSha256 = paired.tlsSha256,
+                        sessionToken = paired.sessionToken,
+                        certMismatchBlocked = false
+                    )
                 )
-                repository.savePairedPc(pc)
-                syncAutoSyncSchedule()
-                _syncState.update { it.copy(pendingPinProbe = null, pinProbeError = null, postPairingConsentPc = pc) }
+                _activePinProbe.value = null
+                showMessage("Connected to ${paired.pcName}")
             }.onFailure { err ->
-                val msg = err.localizedMessage ?: "PIN pairing failed. Generate a new PIN on your PC."
-                _syncState.update { it.copy(pinProbeError = msg) }
-                emitSnackbar(msg)
+                showMessage(err.localizedMessage ?: "PIN pairing failed")
             }
         }
     }
 
-    fun dismissPinProbe() {
-        _syncState.update { it.copy(pendingPinProbe = null, pinProbeError = null) }
-    }
+    fun syncNow(pcId: String? = null) {
+        val targetPc = pairedPcs.value.firstOrNull { pcId == null || it.pcId == pcId }
+        if (targetPc == null) {
+            showMessage("Connect a Home PC first to start analysis.")
+            return
+        }
+        syncJob?.cancel()
+        syncJob = viewModelScope.launch {
+            _isSyncing.value = true
+            try {
+                val deviceId = preferencesRepository.ensureDeviceId()
+                val matchedHost = _discoveredPcs.value.firstOrNull {
+                    it.pcId == targetPc.pcId ||
+                        it.tlsSha256.equals(targetPc.tlsSha256, ignoreCase = true)
+                }?.host
 
-    fun setPostPairingAutoSyncConsent(pc: PairedPcEntity, autoWhileCharging: Boolean) {
-        viewModelScope.launch {
-            val latest = withContext(Dispatchers.IO) { repository.dao.getPairedPc(pc.pcId) }
-            if (latest == null) {
-                _syncState.update { it.copy(postPairingConsentPc = null) }
-                return@launch
+                val outcome = pcSyncClient.syncWithPairedPc(
+                    deviceId = deviceId,
+                    pc = targetPc,
+                    resolvedHostOverride = matchedHost,
+                    onProgress = { upd -> _liveSyncProgress.value = upd }
+                )
+                when (outcome) {
+                    is SyncRunOutcome.Success -> showMessage(outcome.message)
+                    is SyncRunOutcome.CertificateMismatch -> showMessage(
+                        "Security fingerprint changed on ${targetPc.pcName}. Re-pair before syncing."
+                    )
+                    is SyncRunOutcome.IncompatibleVersion -> showMessage(outcome.message)
+                    is SyncRunOutcome.Error -> {
+                        if (outcome.disconnectedWhileProcessing) {
+                            _liveSyncProgress.value = SyncProgressUpdate(
+                                uiState = PcConnectionUiState.ANALYZING_ON_PC,
+                                phaseLabel = PcSyncClient.DISCONNECTED_PROCESSING_MESSAGE,
+                                transferFraction = 1f,
+                                analysisFraction = 0.5f,
+                                disconnectedWhileProcessing = true
+                            )
+                        }
+                        showMessage(outcome.message)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                showMessage("Transfer paused. Progress is saved to resume anytime.")
+                throw ce
+            } finally {
+                _isSyncing.value = false
             }
-            repository.savePairedPc(latest.copy(autoSyncWhileCharging = autoWhileCharging))
-            syncAutoSyncSchedule()
-            _syncState.update { it.copy(postPairingConsentPc = null) }
-            emitSnackbar(
-                if (autoWhileCharging) "Paired with ${latest.pcName} · Auto-sync while charging ON"
-                else "Paired with ${latest.pcName} · Manual sync only"
-            )
         }
     }
 
-    fun updatePcAutoSync(pc: PairedPcEntity, enabled: Boolean) {
+    fun pauseSync() {
+        syncJob?.cancel()
+        syncJob = null
+        _isSyncing.value = false
+    }
+
+    fun retryFailedItems() {
         viewModelScope.launch {
-            val latest = withContext(Dispatchers.IO) { repository.dao.getPairedPc(pc.pcId) } ?: return@launch
-            repository.savePairedPc(latest.copy(autoSyncWhileCharging = enabled))
-            syncAutoSyncSchedule()
+            val primaryPc = pairedPcs.value.firstOrNull()
+            repository.retryFailedPcItems(primaryPc?.pcId)
+            showMessage("Queued failed items for retry")
+            if (primaryPc != null) syncNow(primaryPc.pcId)
         }
     }
 
-    fun updatePcVideoMode(pc: PairedPcEntity, mode: String) {
+    fun setAutoSyncWhileCharging(pcId: String, enabled: Boolean) {
         viewModelScope.launch {
-            val latest = withContext(Dispatchers.IO) { repository.dao.getPairedPc(pc.pcId) } ?: return@launch
-            repository.savePairedPc(latest.copy(videoUploadMode = mode))
+            repository.setPairedPcAutoSync(pcId, enabled)
+            showMessage(if (enabled) "Auto-sync while charging enabled" else "Auto-sync disabled")
+        }
+    }
+
+    fun setVideoUploadMode(pcId: String, mode: String) {
+        viewModelScope.launch {
+            repository.setPairedPcVideoUploadMode(pcId, mode)
+            showMessage(if (mode == "original") "Sending original video files" else "Sending faster 720p video copies")
         }
     }
 
     fun forgetPc(pcId: String) {
-        syncJob?.cancel()
         viewModelScope.launch {
+            pauseSync()
             repository.forgetPairedPc(pcId)
-            syncAutoSyncSchedule()
-            _syncState.update { it.copy(isSyncing = false, progress = null) }
-            emitSnackbar("PC forgotten and local pairing removed")
+            _liveSyncProgress.value = null
+            showMessage("Disconnected PC from this phone")
         }
     }
 
-    fun triggerPcSync(
-        pc: PairedPcEntity,
-        allowOriginalForHashes: Set<String> = emptySet()
-    ) {
-        if (_syncState.value.isSyncing) return
-        val basePcName = pc.pcName.substringBefore(" (").trim()
-        val matchedHost = _syncState.value.discoveredHosts.firstOrNull { discovered ->
-            (!discovered.pcId.isNullOrBlank() && discovered.pcId == pc.pcId) ||
-                (!discovered.tlsSha256.isNullOrBlank() && discovered.tlsSha256.equals(pc.tlsSha256, ignoreCase = true)) ||
-                discovered.serviceName.equals(basePcName, ignoreCase = true) ||
-                pc.pcName.startsWith(discovered.serviceName, ignoreCase = true)
-        }?.host
-
-        syncJob = viewModelScope.launch {
-            _syncState.update {
-                it.copy(
-                    isSyncing = true,
-                    lastMessage = null,
-                    proxyFailures = emptyList(),
-                    proxyFailurePcId = null
-                )
-            }
-            val deviceId = preferencesRepository.ensureDeviceId()
-            val latestPc = withContext(Dispatchers.IO) { repository.dao.getPairedPc(pc.pcId) } ?: pc
-            val outcome = syncClient.syncWithPairedPc(
-                deviceId = deviceId,
-                pc = latestPc,
-                resolvedHostOverride = matchedHost,
-                allowOriginalForHashes = allowOriginalForHashes
-            ) { progress ->
-                _syncState.update { it.copy(progress = progress) }
-            }
-            val msg = when (outcome) {
-                is SyncRunOutcome.Success -> outcome.message
-                is SyncRunOutcome.IncompatibleVersion -> outcome.message
-                is SyncRunOutcome.CertificateMismatch ->
-                    "PC security certificate changed! Transfers blocked for safety. Re-verify or forget PC."
-                is SyncRunOutcome.Error -> outcome.message
-            }
-            val failures = (outcome as? SyncRunOutcome.Success)?.proxyFailures.orEmpty()
-            _syncState.update {
-                it.copy(
-                    isSyncing = false,
-                    lastMessage = msg,
-                    proxyFailures = failures,
-                    proxyFailurePcId = if (failures.isNotEmpty()) pc.pcId else null
-                )
-            }
-            emitSnackbar(msg)
-        }
-    }
-
-    fun dismissProxyFailures() {
-        _syncState.update { it.copy(proxyFailures = emptyList(), proxyFailurePcId = null) }
-    }
-
-    fun pausePcSync() {
-        syncJob?.cancel()
-        _syncState.update { it.copy(isSyncing = false, lastMessage = "Sync paused. Tap Sync Now to resume.") }
-        emitSnackbar("Sync paused")
-    }
+    fun buildCompanionExportText(): String = PcCompanionScriptGenerator.companionScriptText()
 
     // --- Backup & Restore ---
+    suspend fun buildBackupJson(): String {
+        val deviceId = preferencesRepository.ensureDeviceId()
+        return backupRestoreManager.exportBackupJson(deviceId)
+    }
 
-    suspend fun exportBackupJson(): String =
-        backupManager.exportBackupJson(preferencesRepository.ensureDeviceId())
-
-    fun previewBackupRestore(rawJson: String) {
+    fun previewRestoreJson(rawJson: String) {
         viewModelScope.launch {
-            backupManager.previewRestore(rawJson)
-                .onSuccess { preview -> _restorePreview.value = preview }
-                .onFailure { err -> emitSnackbar(err.localizedMessage ?: "Invalid backup file") }
+            backupRestoreManager.previewRestore(rawJson)
+                .onSuccess { _restorePreview.value = it }
+                .onFailure { showMessage(it.localizedMessage ?: "Invalid backup file") }
         }
     }
 
-    fun applyPendingRestore() {
+    fun applyRestorePreview() {
         val preview = _restorePreview.value ?: return
         viewModelScope.launch {
-            backupManager.applyRestore(preview)
-                .onSuccess { outcome ->
+            backupRestoreManager.applyRestore(preview)
+                .onSuccess { out ->
                     _restorePreview.value = null
-                    emitSnackbar(
-                        "Restored ${outcome.peopleApplied} people, ${outcome.notesApplied} notes (${outcome.waitingForOriginals} waiting for originals)"
-                    )
+                    showMessage("Restored ${out.peopleApplied} people and ${out.notesApplied} notes")
                 }
-                .onFailure { err -> emitSnackbar(err.localizedMessage ?: "Restore failed") }
+                .onFailure { showMessage(it.localizedMessage ?: "Restore failed") }
         }
     }
 
-    fun dismissRestorePreview() {
+    fun clearRestorePreview() {
         _restorePreview.value = null
     }
 
-    // --- EmbeddingGemma 2 740M Model Pack Management ---
-
+    // --- Optional Query-Only Search Model ---
     fun downloadEmbeddingModel() {
         viewModelScope.launch {
             embeddingEngine.downloadModelOnce()
-                .onSuccess {
-                    emitSnackbar("Enhanced Search Pack installed from Google — upgrading photos offline")
-                    backfillAndAnalyzeAfterPackReady()
-                }
-                .onFailure { err ->
-                    emitSnackbar(err.localizedMessage ?: "Download paused — connect to Wi-Fi and try again")
-                }
-        }
-    }
-
-    private fun backfillAndAnalyzeAfterPackReady() {
-        if (activeIndexJob?.isActive == true || isLocalPaused()) return
-        val prefs = preferences.value
-        activeIndexJob = viewModelScope.launch {
-            val currentJob = coroutineContext[Job]
-            try {
-                _ingestProgress.value = IngestProgressState(
-                    isRunning = true,
-                    statusText = "Adding 740M deep search vectors..."
-                )
-                val pendingCount = analyzer.analyzePendingOnDevice(
-                    enableVisual = prefs.onDeviceVisualEnabled,
-                    enableFaces = prefs.onDeviceFacesEnabled,
-                    isPaused = ::isLocalPaused
-                )
-                val backfilledCount = analyzer.backfillMissingEmbeddingsOnDevice(
-                    isPaused = ::isLocalPaused
-                ) { done, total ->
-                    _ingestProgress.update { it.copy(done = done, total = total) }
-                }
-                val totalUpgraded = pendingCount + backfilledCount
-                if (totalUpgraded > 0) {
-                    emitSnackbar("740M deep search ready for $totalUpgraded photos (PC HD preserved)")
-                }
-            } finally {
-                if (activeIndexJob === currentJob) {
-                    _ingestProgress.value = IngestProgressState()
-                }
-            }
+                .onSuccess { showMessage("Offline semantic search model ready") }
+                .onFailure { showMessage(it.localizedMessage ?: "Download interrupted") }
         }
     }
 
     fun removeEmbeddingModel() {
         viewModelScope.launch {
             embeddingEngine.removeModelPack()
-            emitSnackbar("Removed local 740M pack · Core Phone AI & PC HD data kept intact")
+            hybridRanker.clearCaches()
+            showMessage("Removed offline semantic search model")
         }
+    }
+
+    // --- Preferences & Appearance ---
+    fun setThemeMode(mode: AppThemeMode) {
+        viewModelScope.launch { preferencesRepository.setThemeMode(mode) }
+    }
+
+    fun setGridColumns(columns: Int) {
+        viewModelScope.launch { preferencesRepository.setGridColumns(columns) }
+    }
+
+    fun setLargeThumbnails(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setLargeThumbnailsEnabled(enabled) }
+    }
+
+    fun setReducedMotion(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setReducedMotionEnabled(enabled) }
+    }
+
+    fun setShowTechnicalSearchDetails(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setShowTechnicalSearchDetails(enabled) }
+    }
+
+    fun setHideScreenshotsDefault(hide: Boolean) {
+        viewModelScope.launch { preferencesRepository.setHideScreenshotsDefault(hide) }
+    }
+
+    fun setCaptionsDefault(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setCaptionsEnabledDefault(enabled) }
+    }
+
+    fun dismissPendingBanner(currentPendingCount: Int) {
+        viewModelScope.launch { preferencesRepository.dismissPendingBanner(currentPendingCount) }
     }
 
     override fun onCleared() {
         super.onCleared()
-        analyzer.close()
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-            embeddingEngine.closeEngine()
-        }
-    }
-
-    private fun emitSnackbar(message: String) {
-        viewModelScope.launch {
-            _snackbarEvents.emit(SnackbarEvent(message))
-        }
+        searchJob?.cancel()
+        syncJob?.cancel()
+        discoveryJob?.cancel()
     }
 }
-
-internal fun isSafCopyUnderTree(copyUri: String, treePrefix: String): Boolean =
-    copyUri == treePrefix ||
-        copyUri.startsWith("$treePrefix/") ||
-        copyUri.startsWith("$treePrefix%2F", ignoreCase = true)
-
