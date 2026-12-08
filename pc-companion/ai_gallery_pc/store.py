@@ -214,7 +214,9 @@ class PcStore:
                     value = dict(value)
                     if table == "decisions" and "bbox_norm_json" in value:
                         value["bbox_norm"] = json.loads(value["bbox_norm_json"])
-                        value["confirmed"] = value.get("action") in ("assign", "reassign") and value.get("status") == "active"
+                        action = value.get("action")
+                        status = value.get("status", "active")
+                        value["confirmed"] = action in ("assign", "reassign", "link", "reject") and status in ("active", "applied")
                     revision = value.get("edit_revision", value.get("note_revision", value.get("revision", value.get("updated_at", 0))))
                     if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
                         raise ValueError("Edit revision must be a nonnegative integer")
@@ -223,6 +225,12 @@ class PcStore:
                     data = canonical(value)
                     if old and revision <= old[0]:
                         if revision == old[0] and data != old[1]:
+                            if table == "decisions" and self._is_same_decision_observation_upgrade(db, library, old[1], value):
+                                from ai_gallery_pc.identity import validate_snapshot
+                                validate_snapshot(table, value)
+                                db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?,?)", (library, entity_id, revision, data))
+                                accepted["decisions"].append({key: entity_id, "stored_revision": old[0], "status": "unchanged"})
+                                continue
                             raise ValueError("Conflicting edit at the same revision")
                         accepted[{"phone_people": "people", "decisions": "decisions", "notes": "notes"}[table]].append(
                             {key: entity_id, "stored_revision": old[0], "status": "unchanged" if revision == old[0] else "stale_ignored"})
@@ -301,12 +309,60 @@ class PcStore:
             links, _ = self._identity_context(db, library)
             return [links.annotate(obs) for obs in observations]
 
+    def _is_same_decision_observation_upgrade(self, db, library, old_json, new_value):
+        """Allow upgrading a stored location-based decision to its matching observation_id at the same revision."""
+        try:
+            old_val = json.loads(old_json)
+        except Exception:
+            return False
+        if (
+            old_val.get("person_uuid") != new_value.get("person_uuid")
+            or old_val.get("action", "link") != new_value.get("action", "link")
+            or bool(old_val.get("confirmed", old_val.get("manual_lock", False))) != bool(new_value.get("confirmed", new_value.get("manual_lock", False)))
+            or bool(old_val.get("deleted", False)) != bool(new_value.get("deleted", False))
+        ):
+            return False
+        old_obs_id = old_val.get("observation_id")
+        new_obs_id = new_value.get("observation_id")
+        if old_obs_id or not new_obs_id:
+            return False
+        row = db.execute("SELECT data FROM observations WHERE library=? AND id=?", (library, new_obs_id)).fetchone()
+        if not row:
+            return False
+        try:
+            obs = json.loads(row[0])
+        except Exception:
+            return False
+        return self._decision_matches(old_val, obs)
+
     def ingest_faces(self, library, file_hash, model, observations, generation):
         """Use only authorized signatures from the same model. Never merge existing identities."""
         with self.connection() as db:
             row = db.execute("SELECT generation FROM media WHERE library=? AND hash=? AND authorized=1", (library, file_hash)).fetchone()
             if not row or row[0] != generation:
                 return []
+            links, _ = self._identity_context(db, library)
+            clean_pcs_by_person = {}
+            for pc_id, linked_person in links.group_links.items():
+                if linked_person:
+                    clean_pcs_by_person.setdefault(linked_person, set()).add(pc_id)
+
+            def _ref_bucket(pc_id, obs_id):
+                direct = links.links[obs_id] - links.rejected[obs_id]
+                if obs_id in links.explicit:
+                    if len(direct) == 1:
+                        person = next(iter(direct))
+                        # Only vote under a canonical person bucket when a clean cluster exists for that person;
+                        # otherwise skip so a reassigned outlier never pollutes its old pc_id cluster.
+                        return ("person", person) if clean_pcs_by_person.get(person) else None
+                    return None
+                proposed = links.group_links.get(pc_id)
+                if proposed:
+                    if proposed in links.rejected[obs_id]:
+                        return None
+                    return ("person", proposed)
+                return ("pc", pc_id)
+
             cache_key = (library, model)
             with self._face_cache_lock:
                 cached_refs = self._face_ref_cache.get(cache_key)
@@ -319,6 +375,7 @@ class PcStore:
             # Pre-pack NumPy matrix when available for fast exact cosine similarity on large galleries
             use_numpy = _np is not None and len(refs) >= 16 and len({len(r[1]) for r in refs}) == 1
             ref_matrix = _np.asarray([r[1] for r in refs], dtype=_np.float64) if use_numpy else None
+            ref_buckets = [_ref_bucket(r[0], r[2]) for r in refs]
             ref_pcs = [r[0] for r in refs]
             extra_refs = []
             output = []
@@ -333,25 +390,35 @@ class PcStore:
                 existing = db.execute("SELECT pc_id FROM observations WHERE library=? AND id=?", (library, obs_id)).fetchone()
                 if existing:
                     pc_id = existing[0]
+                    assigned_bucket = _ref_bucket(pc_id, obs_id) or ("pc", pc_id)
                 else:
                     scores = {}
+                    person_pc_scores = {}
+
+                    def _accumulate(bucket, ref_pc, score):
+                        if bucket is None:
+                            return
+                        scores.setdefault(bucket, []).append(score)
+                        if bucket[0] == "person" and ref_pc in clean_pcs_by_person.get(bucket[1], ()):
+                            person_pc_scores.setdefault(bucket[1], {}).setdefault(ref_pc, []).append(score)
+
                     if use_numpy and ref_matrix is not None and ref_matrix.shape[1] == len(vector):
                         q = _np.asarray(vector, dtype=_np.float64)
                         dots = (ref_matrix @ q).tolist()
-                        for pc, score in zip(ref_pcs, dots):
-                            scores.setdefault(pc, []).append(score)
-                        for pc, ref_vec in extra_refs:
-                            scores.setdefault(pc, []).append(similarity(vector, ref_vec))
+                        for bucket, ref_pc, score in zip(ref_buckets, ref_pcs, dots):
+                            _accumulate(bucket, ref_pc, score)
+                        for bucket, ref_pc, ref_vec in extra_refs:
+                            _accumulate(bucket, ref_pc, similarity(vector, ref_vec))
                     else:
-                        for pc, ref_vec, _, _ in refs:
-                            scores.setdefault(pc, []).append(similarity(vector, ref_vec))
+                        for (ref_pc, ref_vec, _, _), bucket in zip(refs, ref_buckets):
+                            _accumulate(bucket, ref_pc, similarity(vector, ref_vec))
                     # Two views, where available, must support a match; one lucky outlier cannot merge relatives.
                     is_illustrated = bool(obs.pop("illustrated_scene", False))
                     raw_norm = obs.get("raw_norm")
                     quality = float(obs.get("quality", 1.0) or 0.0)
                     min_cluster_sim = 0.55 if is_illustrated else 0.62
-                    ranked = sorted(((sum(sorted(v, reverse=True)[:2]) / min(2, len(v)), pc) for pc, v in scores.items()), reverse=True)
-                    certain = ranked and ranked[0][0] >= min_cluster_sim and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 0.08)
+                    ranked = sorted(((sum(sorted(v, reverse=True)[:2]) / min(2, len(v)), bucket) for bucket, v in scores.items()), reverse=True)
+                    certain = bool(ranked) and ranked[0][0] >= min_cluster_sim and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 0.08)
                     if certain and ranked[0][1] in occupied.get(obs.get("timestamp_sec"), set()):
                         certain = False
                     if not certain:
@@ -359,13 +426,31 @@ class PcStore:
                             continue
                         if raw_norm is not None and (float(raw_norm) < 16.0 or (quality < 0.75 and float(raw_norm) < 18.0)):
                             continue
-                    pc_id = ranked[0][1] if certain else "pcperson_" + uuid.uuid4().hex
+                    if certain:
+                        winning_bucket = ranked[0][1]
+                        if winning_bucket[0] == "pc":
+                            pc_id = winning_bucket[1]
+                        else:
+                            person_uuid = winning_bucket[1]
+                            pc_candidates = person_pc_scores.get(person_uuid, {})
+                            if pc_candidates:
+                                pc_id = max(
+                                    pc_candidates.items(),
+                                    key=lambda item: sum(sorted(item[1], reverse=True)[:2]) / min(2, len(item[1])),
+                                )[0]
+                            else:
+                                pc_id = sorted(clean_pcs_by_person[person_uuid])[0]
+                        assigned_bucket = winning_bucket
+                    else:
+                        pc_id = "pcperson_" + uuid.uuid4().hex
+                        assigned_bucket = ("pc", pc_id)
                     db.execute("INSERT OR IGNORE INTO people VALUES(?,?,?)", (library, pc_id, model))
                 obs.update(observation_id=obs_id, pc_person_id=pc_id, file_hash=file_hash, face_model_revision=model)
                 db.execute("INSERT OR REPLACE INTO observations VALUES(?,?,?,?,?,?,?)", (library, obs_id, file_hash, pc_id, model, canonical(obs), canonical(vector)))
                 refs.append((pc_id, vector, obs_id, file_hash))
-                extra_refs.append((pc_id, vector))
-                occupied.setdefault(obs.get("timestamp_sec"), set()).add(pc_id)
+                ref_buckets.append(assigned_bucket)
+                extra_refs.append((assigned_bucket, pc_id, vector))
+                occupied.setdefault(obs.get("timestamp_sec"), set()).add(assigned_bucket)
                 output.append(obs)
             # Replace observations only for this model. Keep previous model results usable until a successful rebuild.
             keep = {o["observation_id"] for o in output}

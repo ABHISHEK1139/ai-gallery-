@@ -1261,17 +1261,24 @@ class PcEngine:
     @staticmethod
     def _appearances(faces):
         groups = {}
+        person_uuids = {}
         for face in faces:
             if face.get("timestamp_sec") is not None:
                 key = (face["pc_person_id"], face.get("shot_id", 0), face.get("track_id"))
                 groups.setdefault(key, []).append(face["timestamp_sec"])
+                if face.get("person_uuid"):
+                    person_uuids.setdefault(key, set()).add(face["person_uuid"])
         intervals = []
         for (person, shot, track), times in groups.items():
+            resolved_uuids = person_uuids.get((person, shot, track), set())
+            resolved_person_uuid = next(iter(resolved_uuids)) if len(resolved_uuids) == 1 else None
             current = None
             for timestamp in sorted(set(times)):
                 if current is None or timestamp - current["end_sec"] > 1.5:
                     current = {"pc_person_id": person, "shot_id": shot, "track_id": track,
                         "start_sec": timestamp, "end_sec": timestamp, "boundary_precision": "sampled"}
+                    if resolved_person_uuid:
+                        current["person_uuid"] = resolved_person_uuid
                     intervals.append(current)
                 else:
                     current["end_sec"] = timestamp

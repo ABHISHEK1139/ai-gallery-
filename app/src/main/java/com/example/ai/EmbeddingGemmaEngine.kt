@@ -35,6 +35,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.min
 import kotlin.math.sqrt
 
@@ -464,6 +465,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
      * so corrupted downloads are caught without wiping a working backup (R24).
      */
     private fun validateStagedModelFileLocked(stagedFile: File) {
+        ensureNativeLibraryLoaded()
         var probe: EmbeddingEngine? = null
         try {
             probe = EmbeddingEngine(
@@ -632,6 +634,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
     private fun getOrInitEngineLocked(): EmbeddingEngine? {
         if (!verifyInstalledModelDigestLocked()) return null
         activeEngine?.let { return it }
+        ensureNativeLibraryLoaded()
 
         // Text-only query encoder: no vision/audio subgraphs loaded on phone; prefer GPU with CPU fallback
         val candidates = listOf(
@@ -1144,6 +1147,25 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
             } catch (_: Exception) {
                 true
+            }
+        }
+
+        private val nativeLibraryPreloaded = AtomicBoolean(false)
+
+        /**
+         * Loads `liblitertlm_jni.so` explicitly before LiteRT-LM's `NativeLibraryLoader.load()`
+         * invokes `nativeCheckLoaded()`, preventing a spurious ART `No implementation found` log.
+         */
+        internal fun ensureNativeLibraryLoaded() {
+            if (nativeLibraryPreloaded.get()) return
+            synchronized(nativeLibraryPreloaded) {
+                if (nativeLibraryPreloaded.get()) return
+                try {
+                    System.loadLibrary("litertlm_jni")
+                    nativeLibraryPreloaded.set(true)
+                } catch (e: UnsatisfiedLinkError) {
+                    Log.w(TAG, "Direct preload of liblitertlm_jni skipped: ${e.message}")
+                }
             }
         }
 

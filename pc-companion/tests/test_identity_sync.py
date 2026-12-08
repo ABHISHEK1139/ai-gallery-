@@ -124,3 +124,69 @@ def test_rejected_alias_tombstones_and_deleted_alias_keep_faces_unresolved(store
     store.apply_edits("phone", decisions=[link(obs, "alias", 2)])
     store.apply_edits("phone", [person("alias", 2, merged_into_uuid="alice", deleted=True)])
     assert store.identity_state("phone", "observations")["items"][0]["person_uuid"] is None
+
+
+def test_merged_pc_clusters_pool_scores_without_margin_failure_on_new_face(store):
+    # Two separate PC clusters for the same person (cosine ~0.54 < 0.62 initially)
+    a = discover(store, "1" * 64, observations=[face((0.96, 0.28, 0.0))])[0]
+    b = discover(store, "2" * 64, observations=[face((0.28, 0.96, 0.0))])[0]
+    assert a["pc_person_id"] != b["pc_person_id"]
+    # Phone merges both PC clusters into Alice
+    store.apply_edits("phone", [person("alice", name="Alice")], [link(a, "alice"), link(b, "alice")])
+    # A new photo equidistant between the two clusters (~0.88 cosine to both!) would previously fail 0.08 margin
+    c = discover(store, "3" * 64, observations=[face((0.707, 0.707, 0.0))])[0]
+    assert c["pc_person_id"] in {a["pc_person_id"], b["pc_person_id"]}
+    assert c["person_uuid"] == "alice"
+    assert c["display_name"] == "Alice"
+    assert c["identity_basis"] == "pc_group_inferred"
+
+
+def test_reassigned_outlier_does_not_pull_new_faces_into_old_cluster(store):
+    a = discover(store, "4" * 64, observations=[face((1.0, 0.0, 0.0))])[0]
+    outlier = discover(store, "5" * 64, observations=[face((0.86, 0.51, 0.0))])[0]
+    assert outlier["pc_person_id"] == a["pc_person_id"]
+    bob_clean = discover(store, "6" * 64, observations=[face((0.0, 1.0, 0.0))])[0]
+    assert bob_clean["pc_person_id"] != a["pc_person_id"]
+    # User corrects outlier to Bob while keeping bob_clean as Bob
+    store.apply_edits(
+        "phone",
+        [person("alice", name="Alice"), person("bob", name="Bob")],
+        [link(a, "alice"), link(outlier, "bob"), link(bob_clean, "bob")],
+    )
+    # New photo matching the reassigned outlier should go to Bob's clean cluster, NOT Alice's old cluster
+    follow = discover(store, "7" * 64, observations=[face((0.80, 0.60, 0.0))])[0]
+    assert follow["pc_person_id"] == bob_clean["pc_person_id"]
+    assert follow["person_uuid"] == "bob"
+
+
+def test_same_revision_decision_observation_id_upgrade_is_idempotent_while_conflicts_still_fail(store):
+    obs = discover(store, "8" * 64, observations=[face((1.0, 0.0, 0.0))])[0]
+    store.apply_edits("phone", [person("alice", name="Alice"), person("bob", name="Bob")])
+    loc_decision = {
+        "decision_id": "ref_face_1",
+        "edit_revision": 1,
+        "file_hash": "8" * 64,
+        "bbox_norm": [0.1, 0.1, 0.4, 0.5],
+        "timestamp_sec": None,
+        "orientation": 0,
+        "person_uuid": "alice",
+        "confirmed": True,
+        "action": "link",
+        "deleted": False,
+    }
+    assert store.apply_edits("phone", decisions=[loc_decision])["decisions"][0]["status"] == "applied"
+    # Upgrading the exact same decision to observation_id at revision 1 must succeed as idempotent
+    obs_decision = {
+        "decision_id": "ref_face_1",
+        "edit_revision": 1,
+        "observation_id": obs["observation_id"],
+        "person_uuid": "alice",
+        "confirmed": True,
+        "action": "link",
+        "deleted": False,
+    }
+    assert store.apply_edits("phone", decisions=[obs_decision])["decisions"][0]["status"] == "unchanged"
+    # Genuine conflict (different person at same revision) must still raise ValueError
+    with pytest.raises(ValueError, match="Conflicting"):
+        store.apply_edits("phone", decisions=[{**obs_decision, "person_uuid": "bob"}])
+

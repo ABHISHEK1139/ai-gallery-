@@ -85,7 +85,14 @@ internal class PcDeltaCommitter(
                 return null
             }
 
-            fun resolvePersonForCluster(pcPersonId: String, hintedUuid: String?): PersonEntity? {
+            fun resolvePersonForCluster(
+                pcPersonId: String,
+                hintedUuid: String?,
+                identityBasis: String? = null
+            ): PersonEntity? {
+                if (identityBasis == "phone_confirmed" && !hintedUuid.isNullOrBlank()) {
+                    return resolveCanonicalPerson(hintedUuid)
+                }
                 val existingLink = linkCache[pcPersonId]
                 return when {
                     existingLink?.linkState == "confirmed" && !existingLink.personUuid.isNullOrBlank() ->
@@ -399,7 +406,8 @@ internal class PcDeltaCommitter(
                         if (pcPersonId.isBlank()) continue
                         val obsId = fObj.optString("observation_id", "").trim().takeIf { it.isNotBlank() }
                         val hintedUuid = fObj.optString("person_uuid", "").trim().takeIf { it.isNotBlank() }
-                        val resolvedPerson = resolvePersonForCluster(pcPersonId, hintedUuid)
+                        val identityBasis = fObj.optString("identity_basis", "unresolved").ifBlank { "unresolved" }
+                        val resolvedPerson = resolvePersonForCluster(pcPersonId, hintedUuid, identityBasis)
                         val existingLink = linkCache[pcPersonId]
 
                         val bboxArr = fObj.optJSONArray("bbox_norm") ?: fObj.optJSONArray("bbox")
@@ -413,7 +421,6 @@ internal class PcDeltaCommitter(
                         val endSec = fObj.optDouble("end_sec", startSec).takeIf { it.isFinite() }?.coerceAtLeast(startSec) ?: startSec
                         val confidence = fObj.optDouble("confidence", fObj.optDouble("quality", 0.85)).toFloat().coerceIn(0f, 1f)
                         val quality = fObj.optDouble("quality", fObj.optDouble("quality_score", confidence.toDouble())).toFloat().coerceIn(0f, 1f)
-                        val identityBasis = fObj.optString("identity_basis", "unresolved").ifBlank { "unresolved" }
                         val isUncertain = fObj.optBoolean("uncertain", false) ||
                             (identityBasis == "pc_group_inferred" && confidence < 0.62f)
 
@@ -443,11 +450,17 @@ internal class PcDeltaCommitter(
                         if (matchingFace != null && matchingFace.manualLock) {
                             // Preserve manual lock while backfilling immutable observation_id if missing!
                             if (obsId != null && matchingFace.observationId != obsId) {
+                                val nextRev = if (matchingFace.personId != null && matchingFace.observationId.isNullOrBlank()) {
+                                    max(matchingFace.decisionRevision, 1) + 1
+                                } else {
+                                    matchingFace.decisionRevision
+                                }
                                 repository.dao.updateFace(
                                     matchingFace.copy(
                                         pcId = pcId,
                                         pcPersonId = pcPersonId,
-                                        observationId = obsId
+                                        observationId = obsId,
+                                        decisionRevision = nextRev
                                     )
                                 )
                             }
@@ -574,7 +587,9 @@ internal class PcDeltaCommitter(
                 if (pcPersonId.isBlank()) continue
                 val hintedUuid = pObj.optString("person_uuid", "").trim().takeIf { it.isNotBlank() }
                 val isHiddenOnPc = pObj.optBoolean("is_hidden", false)
-                val observations = pObj.optJSONArray("observations") ?: JSONArray()
+                val observations = pObj.optJSONArray("observations")
+                    ?: pObj.optJSONArray("sample_observations")
+                    ?: JSONArray()
 
                 val existingLink = linkCache[pcPersonId]
                 val resolvedPerson = resolvePersonForCluster(pcPersonId, hintedUuid)
@@ -628,6 +643,8 @@ internal class PcDeltaCommitter(
                         }
                     }
 
+                    val obsHintedUuid = oObj.optString("person_uuid", "").trim().takeIf { it.isNotBlank() } ?: hintedUuid
+                    val obsResolvedPerson = resolvePersonForCluster(pcPersonId, obsHintedUuid, identityBasis)
                     val existingFaces = repository.dao.getFacesForMedia(media.id)
                     val matchingFace = existingFaces.firstOrNull { ef ->
                         (obsId != null && ef.observationId == obsId) || (
@@ -638,13 +655,30 @@ internal class PcDeltaCommitter(
                                 } == true
                             )
                     }
-                    if (matchingFace != null && matchingFace.manualLock) continue
+                    if (matchingFace != null && matchingFace.manualLock) {
+                        if (obsId != null && matchingFace.observationId != obsId) {
+                            val nextRev = if (matchingFace.personId != null && matchingFace.observationId.isNullOrBlank()) {
+                                max(matchingFace.decisionRevision, 1) + 1
+                            } else {
+                                matchingFace.decisionRevision
+                            }
+                            repository.dao.updateFace(
+                                matchingFace.copy(
+                                    pcId = pcId,
+                                    pcPersonId = pcPersonId,
+                                    observationId = obsId,
+                                    decisionRevision = nextRev
+                                )
+                            )
+                        }
+                        continue
+                    }
                     if (matchingFace != null && matchingFace.reviewState == "rejected") continue
 
-                    val rejectedConflict = resolvedPerson != null && existingFaces.any { ef ->
+                    val rejectedConflict = obsResolvedPerson != null && existingFaces.any { ef ->
                         val otherUuid = ef.personId?.let { repository.dao.getPersonById(it)?.personUuid }
-                        otherUuid != null && otherUuid != resolvedPerson.personUuid &&
-                            isPairRejected(otherUuid, resolvedPerson.personUuid) &&
+                        otherUuid != null && otherUuid != obsResolvedPerson.personUuid &&
+                            isPairRejected(otherUuid, obsResolvedPerson.personUuid) &&
                             ef.pcPersonId == pcPersonId
                     }
                     if (rejectedConflict) continue
@@ -652,7 +686,7 @@ internal class PcDeltaCommitter(
                     val reviewState = when {
                         existingLink?.linkState == "rejected" -> "rejected"
                         isUncertain -> "uncertain"
-                        resolvedPerson != null -> "confirmed"
+                        obsResolvedPerson != null -> "confirmed"
                         else -> "pc_auto"
                     }
 
@@ -661,7 +695,7 @@ internal class PcDeltaCommitter(
                             id = matchingFace?.id ?: 0L,
                             faceUuid = matchingFace?.faceUuid ?: UUID.randomUUID().toString(),
                             mediaId = media.id,
-                            personId = if (isUncertain) null else resolvedPerson?.id,
+                            personId = if (isUncertain) null else obsResolvedPerson?.id,
                             pcId = pcId,
                             pcPersonId = pcPersonId,
                             observationId = obsId ?: matchingFace?.observationId,
@@ -675,14 +709,14 @@ internal class PcDeltaCommitter(
                             qualityScore = quality,
                             manualLock = false,
                             reviewState = reviewState,
-                            suggestedPersonUuid = if (isUncertain) resolvedPerson?.personUuid ?: hintedUuid else null
+                            suggestedPersonUuid = if (isUncertain) obsResolvedPerson?.personUuid ?: obsHintedUuid else null
                         )
                     )
-                    if (media.mediaType == "video" && resolvedPerson != null && !isUncertain) {
+                    if (media.mediaType == "video" && obsResolvedPerson != null && !isUncertain) {
                         val existingMoments = repository.dao.getMomentsForMedia(media.id)
                         val hasNearby = existingMoments.any {
                             it.momentType == "person_appearance" &&
-                                it.actorPersonUuid == resolvedPerson.personUuid &&
+                                it.actorPersonUuid == obsResolvedPerson.personUuid &&
                                 abs(it.startSec - startSec) < 1.5
                         }
                         if (!hasNearby) {
@@ -692,7 +726,7 @@ internal class PcDeltaCommitter(
                                     momentType = "person_appearance",
                                     startSec = startSec,
                                     endSec = max(endSec, startSec + 1.0),
-                                    actorPersonUuid = resolvedPerson.personUuid,
+                                    actorPersonUuid = obsResolvedPerson.personUuid,
                                     actorConfidence = confidence,
                                     source = "pc_machine"
                                 )
@@ -758,6 +792,70 @@ internal class PcDeltaCommitter(
             totalProcessed = totalProcessed,
             newUnnamedPeopleCount = newUnnamedPeopleCount
         )
+    }
+
+    /**
+     * Applies `people_updates[]` returned by `POST /sync/identity-decisions` so cluster link states
+     * and observation IDs stay synchronized even when no new media batches are uploaded.
+     */
+    suspend fun applyPeopleUpdates(pcId: String, peopleUpdates: JSONArray) {
+        if (peopleUpdates.length() == 0) return
+        val now = repository.nowUtcIso()
+        repository.database.withTransaction {
+            val linkCache = repository.dao.getAllPcPersonLinksForPc(pcId)
+                .associateBy { it.pcPersonId }
+                .toMutableMap()
+            val personByUuidCache = repository.dao.getAllPeople()
+                .associateBy { it.personUuid }
+
+            fun resolveCanonicalPerson(uuid: String?): PersonEntity? {
+                if (uuid.isNullOrBlank()) return null
+                var cur: String? = uuid
+                val visited = HashSet<String>()
+                while (!cur.isNullOrBlank() && visited.add(cur)) {
+                    val p = personByUuidCache[cur] ?: return null
+                    if (p.deleted) return null
+                    if (!p.mergedIntoUuid.isNullOrBlank()) cur = p.mergedIntoUuid else return p
+                }
+                return null
+            }
+
+            for (i in 0 until peopleUpdates.length()) {
+                val pObj = peopleUpdates.optJSONObject(i) ?: continue
+                val pcPersonId = pObj.optString("pc_person_id", "").trim()
+                if (pcPersonId.isBlank()) continue
+                val existingLink = linkCache[pcPersonId]
+                if (existingLink?.linkState in setOf("rejected", "hidden")) continue
+                val hintedUuid = pObj.optString("person_uuid", "").trim().takeIf { it.isNotBlank() }
+                val pcStatus = pObj.optString("status", "").trim()
+                val resolvedPerson = when {
+                    !hintedUuid.isNullOrBlank() -> resolveCanonicalPerson(hintedUuid)
+                    pcStatus == "needs_review" -> null
+                    existingLink?.linkState == "confirmed" -> resolveCanonicalPerson(existingLink.personUuid)
+                    else -> null
+                }
+                val obsCount = pObj.optInt("observation_count", existingLink?.observationCount ?: 0)
+                if (obsCount <= 0 && existingLink == null) continue
+                val nextState = when {
+                    pObj.optBoolean("is_hidden", false) -> "hidden"
+                    resolvedPerson != null -> "confirmed"
+                    else -> "unnamed"
+                }
+                val updatedLink = PcPersonLinkEntity(
+                    pcId = pcId,
+                    pcPersonId = pcPersonId,
+                    personUuid = resolvedPerson?.personUuid,
+                    linkState = nextState,
+                    linkRevision = max(existingLink?.linkRevision ?: 1, pObj.optInt("link_revision", 1)),
+                    observationCount = max(obsCount, existingLink?.observationCount ?: 0),
+                    sampleObservationsJson = existingLink?.sampleObservationsJson ?: "[]",
+                    updatedAt = now
+                )
+                repository.dao.upsertPcPersonLink(updatedLink)
+                linkCache[pcPersonId] = updatedLink
+            }
+        }
+        repository.bumpLibraryRevision()
     }
 
     private fun decodeFloatArray(vecArr: JSONArray?, vecB64: String?): FloatArray? = runCatching {

@@ -10,9 +10,12 @@ import com.example.data.db.MediaCopyEntity
 import com.example.data.db.MediaEmbeddingEntity
 import com.example.data.db.MediaItemEntity
 import com.example.data.db.PairedPcEntity
+import com.example.data.db.PcPersonLinkEntity
 import com.example.data.db.PersonEntity
 import com.example.search.HybridRanker
+import com.example.sync.PcDeltaCommitter
 import com.example.sync.PcSyncClient
+import com.example.sync.PcSyncV3Protocol
 import com.example.sync.SyncProgressUpdate
 import com.example.sync.SyncRunOutcome
 import com.sun.net.httpserver.HttpExchange
@@ -860,5 +863,186 @@ class ProtocolV3ContractAndOptimizationTest {
         assertEquals(sha, EmbeddingGemmaEngine.extractLinkedSha256Header("\"$sha\""))
         assertEquals(sha, EmbeddingGemmaEngine.extractLinkedSha256Header("W/\"$sha\""))
         assertNull(EmbeddingGemmaEngine.extractLinkedSha256Header("\"not-a-sha256\""))
+    }
+
+    @Test
+    fun testReassignReferenceFaceSupersedesDecisionIdAndReconcilesCleanly() = runBlocking {
+        val now = "2025-05-01T12:00:00Z"
+        val hash = "f".repeat(64)
+        val mediaId = repository.dao.insertMediaItem(
+            MediaItemEntity(
+                fileHash = hash,
+                mediaType = "image",
+                capturedAtUtc = now,
+                captureDateOnly = "2025-05-01",
+                pcAnalysisState = "ready",
+                updatedAt = now
+            )
+        )
+        repository.dao.upsertMediaCopy(
+            MediaCopyEntity(
+                mobileUri = "content://media/external/$hash",
+                mediaId = mediaId,
+                displayName = "portrait.jpg",
+                album = "Camera",
+                volumeName = "external_primary",
+                bucketId = "bucket_cam",
+                accessible = true,
+                copyRemovalState = "active"
+            )
+        )
+        val aliceId = repository.dao.insertPerson(
+            PersonEntity(personUuid = "alice-uuid", editRevision = 1, displayName = "Alice", updatedAt = now)
+        )
+        val bobId = repository.dao.insertPerson(
+            PersonEntity(personUuid = "bob-uuid", editRevision = 1, displayName = "Bob", updatedAt = now)
+        )
+        val faceUuid = "face-ref-001"
+        val faceId = repository.dao.insertFace(
+            FaceEntity(
+                faceUuid = faceUuid,
+                mediaId = mediaId,
+                personId = aliceId,
+                pcId = "pc-1",
+                pcPersonId = "pcperson_1",
+                observationId = "obs_1",
+                bboxNormJson = "[0.1,0.1,0.4,0.5]",
+                reviewState = "confirmed",
+                decisionId = null,
+                decisionRevision = 1
+            )
+        )
+
+        // Reassigning a previously synced reference face must reuse "ref_<faceUuid>" at revision > 1
+        repository.reassignFace(faceId, bobId)
+        val updatedFace = repository.dao.getFaceById(faceId)!!
+        assertEquals("ref_$faceUuid", updatedFace.decisionId)
+        assertTrue(updatedFace.decisionRevision >= 2)
+        val corr = repository.dao.getFaceCorrectionByUuid("ref_$faceUuid")!!
+        assertEquals("reassign", corr.action)
+        assertEquals("bob-uuid", corr.personUuid)
+        assertEquals(updatedFace.decisionRevision, corr.editRevision)
+
+        // Build v3 identity-decisions payload -> must contain ONLY ONE decision for this face (no duplicate ref + random UUID)
+        val refs = repository.dao.getAuthorizedFacesForBootstrap().groupBy { it.personUuid }
+        val reqs = PcSyncV3Protocol.buildIdentityDecisionRequests(
+            peopleToSync = repository.dao.getAllPeople(),
+            corrections = listOf(corr),
+            referenceFacesByPersonUuid = refs,
+            mediaTypeByHash = mapOf(hash to "image"),
+            pcObservationsByHashAndBox = emptyMap()
+        )
+        val decisions = reqs.flatMap { r ->
+            val arr = r.optJSONArray("decisions") ?: JSONArray()
+            (0 until arr.length()).map { arr.getJSONObject(it) }
+        }
+        assertEquals(1, decisions.size)
+        assertEquals("ref_$faceUuid", decisions[0].getString("decision_id"))
+        assertEquals("bob-uuid", decisions[0].getString("person_uuid"))
+        assertTrue(decisions[0].getInt("edit_revision") >= 2)
+
+        // Reset face to unlocked/Alice and verify reconcileFaceCorrectionsInTx applies "reassign" -> Bob
+        repository.dao.updateFace(updatedFace.copy(personId = aliceId, manualLock = false, reviewState = "pc_auto"))
+        repository.reconcileFaceCorrectionsInTx(hash, now)
+        val reconciled = repository.dao.getFaceById(faceId)!!
+        assertEquals(bobId, reconciled.personId)
+        assertTrue(reconciled.manualLock)
+        assertEquals("confirmed", reconciled.reviewState)
+    }
+
+    @Test
+    fun testDeltaCommitterHonorsPhoneConfirmedPerFaceOverClusterLinkAndMergeRedirectsVideoMoments() = runBlocking {
+        val now = "2025-05-02T12:00:00Z"
+        val hash = "e".repeat(64)
+        val mediaId = repository.dao.insertMediaItem(
+            MediaItemEntity(
+                fileHash = hash,
+                mediaType = "video",
+                capturedAtUtc = now,
+                captureDateOnly = "2025-05-02",
+                pcAnalysisState = "pending_pc",
+                updatedAt = now
+            )
+        )
+        repository.dao.upsertMediaCopy(
+            MediaCopyEntity(
+                mobileUri = "content://media/external/$hash",
+                mediaId = mediaId,
+                displayName = "clip.mp4",
+                album = "Camera",
+                volumeName = "external_primary",
+                bucketId = "bucket_cam",
+                accessible = true,
+                copyRemovalState = "active"
+            )
+        )
+        val aliceId = repository.dao.insertPerson(
+            PersonEntity(personUuid = "alice-uuid", editRevision = 1, displayName = "Alice", updatedAt = now)
+        )
+        val bobId = repository.dao.insertPerson(
+            PersonEntity(personUuid = "bob-uuid", editRevision = 1, displayName = "Bob", updatedAt = now)
+        )
+        // Cluster pcperson_shared is locally linked to Alice
+        repository.dao.upsertPcPersonLink(
+            PcPersonLinkEntity(
+                pcId = "pc-1",
+                pcPersonId = "pcperson_shared",
+                personUuid = "alice-uuid",
+                linkState = "confirmed",
+                linkRevision = 1,
+                observationCount = 2,
+                updatedAt = now
+            )
+        )
+
+        val deltaJson = JSONObject().apply {
+            put("items", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("file_hash", hash)
+                    put("faces", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("observation_id", "obs_bob_override")
+                            put("pc_person_id", "pcperson_shared")
+                            put("person_uuid", "bob-uuid")
+                            put("identity_basis", "phone_confirmed")
+                            put("bbox_norm", JSONArray(listOf(0.2, 0.2, 0.5, 0.6)))
+                            put("timestamp_sec", 4.0)
+                            put("quality", 0.92)
+                        })
+                    })
+                    put("appearance_intervals", JSONArray().apply {
+                        put(JSONObject().apply {
+                            put("pc_person_id", "pcperson_shared")
+                            put("person_uuid", "alice-uuid")
+                            put("start_sec", 1.0)
+                            put("end_sec", 3.0)
+                        })
+                    })
+                })
+            })
+        }
+        val committer = PcDeltaCommitter(repository)
+        committer.commitDeltaAtomically(
+            batchId = "batch-override",
+            deviceId = "dev-1",
+            pcId = "pc-1",
+            deltaDigest = "digest-1",
+            deltaJson = deltaJson
+        )
+
+        // The phone_confirmed face must resolve to Bob, NOT be overwritten by cluster link Alice
+        val committedFaces = repository.dao.getFacesForMedia(mediaId)
+        assertEquals(1, committedFaces.size)
+        assertEquals(bobId, committedFaces[0].personId)
+
+        // Merging Alice into Bob must redirect Alice's video_moments to Bob, and Undo must restore them to Alice
+        val mergeRes = repository.mergePeople(targetPersonId = bobId, sourcePersonIds = listOf(aliceId))
+        val momentsAfterMerge = repository.dao.getMomentsForMedia(mediaId).filter { it.momentType == "person_appearance" }
+        assertTrue(momentsAfterMerge.isNotEmpty())
+        assertTrue(momentsAfterMerge.all { it.actorPersonUuid == "bob-uuid" })
+
+        assertTrue(repository.undoEdit(mergeRes.editUuid))
+        val momentsAfterUndo = repository.dao.getMomentsForMedia(mediaId).filter { it.momentType == "person_appearance" }
+        assertTrue(momentsAfterUndo.all { it.actorPersonUuid == "alice-uuid" })
     }
 }

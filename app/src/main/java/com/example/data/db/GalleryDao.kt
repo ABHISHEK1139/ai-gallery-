@@ -510,6 +510,15 @@ interface GalleryDao {
     )
     suspend fun deleteMachineMomentsByType(mediaId: Long, momentType: String)
 
+    @Query("SELECT id FROM video_moments WHERE actor_person_uuid = :actorPersonUuid")
+    suspend fun getVideoMomentIdsForActor(actorPersonUuid: String): List<Long>
+
+    @Query("UPDATE video_moments SET actor_person_uuid = :targetUuid WHERE actor_person_uuid = :sourceUuid")
+    suspend fun redirectVideoMomentActors(sourceUuid: String, targetUuid: String)
+
+    @Query("UPDATE video_moments SET actor_person_uuid = :actorPersonUuid WHERE id = :momentId")
+    suspend fun updateVideoMomentActor(momentId: Long, actorPersonUuid: String?)
+
     @Query(
         """
         SELECT vm.* FROM video_moments vm
@@ -779,13 +788,26 @@ interface GalleryDao {
     )
     fun observeMediaForPerson(personId: Long): Flow<List<TimelineMediaItem>>
 
-    @Query("UPDATE faces SET person_id = :targetPersonId WHERE person_id = :sourcePersonId")
+    @Query(
+        """
+        UPDATE faces
+        SET person_id = :targetPersonId,
+            decision_revision = CASE WHEN decision_revision > 0 THEN decision_revision + 1 ELSE 2 END
+        WHERE person_id = :sourcePersonId
+        """
+    )
     suspend fun reassignAllFacesFromPerson(sourcePersonId: Long, targetPersonId: Long)
 
     @Query(
         """
         UPDATE faces
-        SET person_id = :targetPersonId, review_state = 'confirmed'
+        SET person_id = :targetPersonId,
+            review_state = 'confirmed',
+            decision_revision = CASE
+                WHEN person_id IS NOT NULL AND person_id != :targetPersonId THEN CASE WHEN decision_revision > 0 THEN decision_revision + 1 ELSE 2 END
+                WHEN decision_revision > 0 THEN decision_revision + 1
+                ELSE 1
+            END
         WHERE pc_id = :pcId AND pc_person_id = :pcPersonId AND manual_lock = 0 AND review_state != 'rejected'
         """
     )

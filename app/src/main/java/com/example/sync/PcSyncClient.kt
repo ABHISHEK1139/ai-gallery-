@@ -1234,9 +1234,9 @@ class PcSyncClient(
                 val scope = buildAuthorizedScope(pc, caps.availableModels, caps.referencePhotosPerPerson)
                 val mediaTypeByHash = scope.authorizedItemsByHash.mapValues { it.value.first.mediaType }
 
-                val pcObservationsByHash = if (caps.supportsV3IdentityState &&
+                val inventoryFetched = caps.supportsV3IdentityState &&
                     (caps.identityVersion != pc.lastSyncedIdentityVersion || pc.lastSyncUtc == null)
-                ) {
+                val pcObservationsByHash = if (inventoryFetched) {
                     syncIdentityStateInventory(
                         client = client,
                         baseUrl = baseUrl,
@@ -1247,8 +1247,10 @@ class PcSyncClient(
                     emptyMap()
                 }
 
+                val isBootstrapSync = pc.lastSyncUtc == null || caps.needsPeopleBootstrap || pc.lastSyncedIdentityVersion == 0
+                val pairedPcCount = repository.dao.getAllPairedPcs().size
                 val allPeopleSnapshots = repository.dao.getAllPeople()
-                val peopleToPush = if (pc.lastSyncUtc == null || caps.needsPeopleBootstrap || pc.lastSyncedIdentityVersion == 0) {
+                val peopleToPush = if (isBootstrapSync || (pairedPcCount > 1 && (inventoryFetched || allPeopleSnapshots.any { it.syncPending }))) {
                     allPeopleSnapshots
                 } else {
                     allPeopleSnapshots.filter { it.syncPending }
@@ -1259,15 +1261,29 @@ class PcSyncClient(
                     scope.correctionEdits
                 }
 
+                val peopleToPushUuids = peopleToPush.mapTo(HashSet()) { it.personUuid }
+                val referenceFacesToPush = if (isBootstrapSync || inventoryFetched) {
+                    scope.referenceFacesByPersonUuid
+                } else {
+                    scope.referenceFacesByPersonUuid.mapValues { (personUuid, refs) ->
+                        if (personUuid in peopleToPushUuids) {
+                            refs
+                        } else {
+                            refs.filter { it.sourcePcId != pc.pcId || it.observationId.isNullOrBlank() }
+                        }
+                    }.filterValues { it.isNotEmpty() }
+                }
+
                 val decisionRequests = PcSyncV3Protocol.buildIdentityDecisionRequests(
                     peopleToSync = peopleToPush,
                     corrections = correctionsToPush,
-                    referenceFacesByPersonUuid = scope.referenceFacesByPersonUuid,
+                    referenceFacesByPersonUuid = referenceFacesToPush,
                     mediaTypeByHash = mediaTypeByHash,
                     pcObservationsByHashAndBox = pcObservationsByHash
                 )
 
                 var latestIdentityVersion = caps.identityVersion
+                var latestPeopleUpdatesFromDecisions: JSONArray? = null
                 if (caps.supportsV3IdentityState && decisionRequests.isNotEmpty()) {
                     for (reqPayload in decisionRequests) {
                         currentCoroutineContext().ensureActive()
@@ -1284,11 +1300,15 @@ class PcSyncClient(
                             val applied = body.optJSONObject("applied")
                             val newVer = applied?.optInt("identity_version", latestIdentityVersion) ?: latestIdentityVersion
                             if (newVer > latestIdentityVersion) latestIdentityVersion = newVer
+                            body.optJSONArray("people_updates")?.let { latestPeopleUpdatesFromDecisions = it }
                         }
                     }
-                    if (peopleToPush.isNotEmpty()) {
+                    if (peopleToPush.isNotEmpty() && pairedPcCount <= 1) {
                         repository.dao.clearPeopleSyncPending(peopleToPush.map { it.personUuid })
                     }
+                }
+                latestPeopleUpdatesFromDecisions?.let { updatesArr ->
+                    deltaCommitter.applyPeopleUpdates(pc.pcId, updatesArr)
                 }
                 if (latestIdentityVersion > 0) {
                     repository.dao.updatePairedPcIdentityVersion(pc.pcId, pc.sessionToken, latestIdentityVersion)
@@ -1304,7 +1324,12 @@ class PcSyncClient(
                 val refOnlyHashes = HashSet<String>()
                 for ((_, refs) in scope.referenceFacesByPersonUuid) {
                     for (ref in refs) {
-                        if (ref.fileHash !in observedHashesOnPc && ref.fileHash !in candidateItemsMap) {
+                        val missingOnPc = if (inventoryFetched) {
+                            ref.fileHash !in observedHashesOnPc
+                        } else {
+                            ref.sourcePcId != pc.pcId || ref.observationId.isNullOrBlank()
+                        }
+                        if (missingOnPc && ref.fileHash !in candidateItemsMap) {
                             val pair = scope.authorizedItemsByHash[ref.fileHash] ?: continue
                             candidateItemsMap[ref.fileHash] = pair
                             refOnlyHashes.add(ref.fileHash)
@@ -2067,25 +2092,42 @@ class PcSyncClient(
                     repository.database.withTransaction {
                         for ((fileHash, obsList) in collected) {
                             val media = repository.dao.getMediaItemByHash(fileHash) ?: continue
-                            val localFaces = repository.dao.getFacesForMedia(media.id)
+                            val localFaces = repository.dao.getFacesForMedia(media.id).toMutableList()
+                            val claimedIds = HashSet<Long>()
                             for (obs in obsList) {
                                 val obsBox = obs.bboxNorm ?: continue
-                                val matched = localFaces.firstOrNull { lf ->
+                                val matchedIdx = localFaces.indexOfFirst { lf ->
                                     lf.observationId == obs.observationId || (
-                                        lf.observationId.isNullOrBlank() &&
+                                        lf.id !in claimedIds &&
+                                            lf.observationId.isNullOrBlank() &&
+                                            (if (obs.timestampSec != null) {
+                                                kotlin.math.abs(lf.startSec - obs.timestampSec) <= 0.35
+                                            } else {
+                                                media.mediaType != "video"
+                                            }) &&
                                             GalleryRepository.parseBbox(lf.bboxNormJson)?.let {
                                                 GalleryRepository.computeBboxIou(it, obsBox) >= 0.65f
                                             } == true
                                         )
                                 }
-                                if (matched != null && matched.observationId != obs.observationId) {
-                                    repository.dao.updateFace(
-                                        matched.copy(
+                                if (matchedIdx >= 0) {
+                                    val matched = localFaces[matchedIdx]
+                                    claimedIds.add(matched.id)
+                                    if (matched.observationId != obs.observationId) {
+                                        val nextRev = if (matched.personId != null && matched.observationId.isNullOrBlank()) {
+                                            kotlin.math.max(matched.decisionRevision, 1) + 1
+                                        } else {
+                                            matched.decisionRevision
+                                        }
+                                        val updated = matched.copy(
                                             pcId = pcId,
                                             pcPersonId = obs.pcPersonId.ifBlank { matched.pcPersonId },
-                                            observationId = obs.observationId
+                                            observationId = obs.observationId,
+                                            decisionRevision = nextRev
                                         )
-                                    )
+                                        repository.dao.updateFace(updated)
+                                        localFaces[matchedIdx] = updated
+                                    }
                                 }
                             }
                         }

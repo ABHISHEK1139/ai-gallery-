@@ -10,6 +10,7 @@ import com.example.data.db.FtsIndexManager
 import com.example.data.db.GalleryDao
 import com.example.data.db.GalleryDatabase
 import com.example.data.db.LibrarySyncCounts
+import com.example.data.db.MediaItemEntity
 import com.example.data.db.MemoryNoteEntity
 import com.example.data.db.PairedPcEntity
 import com.example.data.db.PcPersonLinkEntity
@@ -147,13 +148,21 @@ class GalleryRepository(val database: GalleryDatabase) {
         if (faces.isEmpty()) return
 
         for (corr in corrections) {
-            val corrBox = parseBbox(corr.bboxNormJson) ?: continue
-            val matchedFace = faces.maxByOrNull { face ->
-                val fBox = parseBbox(face.bboxNormJson)
-                if (fBox != null) computeBboxIou(corrBox, fBox) else 0f
+            val matchedFace = corr.observationId?.takeIf { it.isNotBlank() }?.let { obsId ->
+                faces.firstOrNull { it.observationId == obsId }
+            } ?: run {
+                val corrBox = parseBbox(corr.bboxNormJson) ?: return@run null
+                val candidate = faces
+                    .filter { face ->
+                        item.mediaType != "video" || kotlin.math.abs(face.startSec - corr.segmentTimeSec) <= 1.5
+                    }
+                    .maxByOrNull { face ->
+                        val fBox = parseBbox(face.bboxNormJson)
+                        if (fBox != null) computeBboxIou(corrBox, fBox) else 0f
+                    } ?: return@run null
+                val bestIou = parseBbox(candidate.bboxNormJson)?.let { computeBboxIou(corrBox, it) } ?: 0f
+                if (bestIou >= 0.25f) candidate else null
             } ?: continue
-            val bestIou = parseBbox(matchedFace.bboxNormJson)?.let { computeBboxIou(corrBox, it) } ?: 0f
-            if (bestIou < 0.25f) continue
 
             when (corr.status) {
                 "reverted" -> {
@@ -168,7 +177,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                 }
                 "applied", "needs_review" -> {
                     when (corr.action) {
-                        "assign" -> {
+                        "assign", "reassign", "link" -> {
                             val person = corr.personUuid?.let { dao.getPersonByUuid(it) }
                             if (person != null) {
                                 dao.updateFace(
@@ -176,7 +185,9 @@ class GalleryRepository(val database: GalleryDatabase) {
                                         personId = person.id,
                                         manualLock = true,
                                         reviewState = "confirmed",
-                                        suggestedPersonUuid = null
+                                        suggestedPersonUuid = null,
+                                        decisionId = corr.correctionUuid,
+                                        decisionRevision = max(matchedFace.decisionRevision, corr.editRevision)
                                     )
                                 )
                                 if (corr.status == "needs_review") {
@@ -190,7 +201,9 @@ class GalleryRepository(val database: GalleryDatabase) {
                                     personId = null,
                                     manualLock = true,
                                     reviewState = "rejected",
-                                    suggestedPersonUuid = null
+                                    suggestedPersonUuid = null,
+                                    decisionId = corr.correctionUuid,
+                                    decisionRevision = max(matchedFace.decisionRevision, corr.editRevision)
                                 )
                             )
                             if (corr.status == "needs_review") {
@@ -199,6 +212,35 @@ class GalleryRepository(val database: GalleryDatabase) {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private suspend fun ensureVideoAppearanceMomentsInTx(faces: List<FaceEntity>, personUuid: String) {
+        val mediaCache = HashMap<Long, MediaItemEntity?>()
+        val momentsCache = HashMap<Long, MutableList<VideoMomentEntity>>()
+        for (f in faces) {
+            if (f.manualLock || f.reviewState == "rejected") continue
+            val media = mediaCache.getOrPut(f.mediaId) { dao.getMediaItemById(f.mediaId) } ?: continue
+            if (media.mediaType != "video") continue
+            val existing = momentsCache.getOrPut(media.id) { dao.getMomentsForMedia(media.id).toMutableList() }
+            val hasNearby = existing.any {
+                it.momentType == "person_appearance" &&
+                    it.actorPersonUuid == personUuid &&
+                    kotlin.math.abs(it.startSec - f.startSec) < 1.5
+            }
+            if (!hasNearby) {
+                val created = VideoMomentEntity(
+                    mediaId = media.id,
+                    momentType = "person_appearance",
+                    startSec = f.startSec,
+                    endSec = max(f.endSec, f.startSec + 1.0),
+                    actorPersonUuid = personUuid,
+                    actorConfidence = f.confidence,
+                    source = "pc_machine"
+                )
+                val insertedId = dao.insertVideoMoment(created)
+                existing.add(created.copy(id = insertedId))
             }
         }
     }
@@ -668,6 +710,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                 }
             }
             dao.assignUnlockedFacesForPcGroup(pcId, pcPersonId, createdPersonId)
+            ensureVideoAppearanceMomentsInTx(groupFaces, personUuid)
             touchedMediaIds.forEach { rebuildFtsForMediaInTx(it) }
 
             val payload = JSONObject().apply {
@@ -756,6 +799,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                 }
             }
             dao.assignUnlockedFacesForPcGroup(pcId, pcPersonId, target.id)
+            ensureVideoAppearanceMomentsInTx(groupFaces, target.personUuid)
             touchedMedia.forEach { rebuildFtsForMediaInTx(it) }
 
             val mergeEventUuid = UUID.randomUUID().toString()
@@ -775,6 +819,7 @@ class GalleryRepository(val database: GalleryDatabase) {
             val payload = JSONObject().apply {
                 put("pc_id", pcId)
                 put("pc_person_id", pcPersonId)
+                put("target_person_uuid", target.personUuid)
                 put("prev_link_state", prevLinkState)
                 put("prev_link_uuid", prevLinkUuid ?: JSONObject.NULL)
                 put("prev_link_rev", prevLinkRev)
@@ -818,7 +863,13 @@ class GalleryRepository(val database: GalleryDatabase) {
             val touchedMedia = mutableSetOf<Long>()
             val seqStart = nextEditSequenceInTx()
             var seqOffset = 0L
+            if (prevLinkUuid != null) {
+                dao.getPersonByUuid(prevLinkUuid)?.let { prevPerson ->
+                    dao.updatePerson(prevPerson.copy(syncPending = true, updatedAt = now))
+                }
+            }
             for (f in groupFaces) {
+                val prevFacePersonUuid = prevLinkUuid ?: f.personId?.let { dao.getPersonById(it)?.personUuid }
                 prevFaces.put(
                     JSONObject().apply {
                         put("face_id", f.id)
@@ -827,8 +878,10 @@ class GalleryRepository(val database: GalleryDatabase) {
                         put("manual_lock", f.manualLock)
                     }
                 )
-                val corrUuid = f.decisionId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-                val nextDecRev = (f.decisionRevision + 1).coerceAtLeast(1)
+                val corrUuid = f.decisionId?.takeIf { it.isNotBlank() } ?: "ref_${f.faceUuid}"
+                val existingCorr = dao.getFaceCorrectionByUuid(corrUuid)
+                val baseRev = maxOf(f.decisionRevision, existingCorr?.editRevision ?: 0, if (f.personId != null) 1 else 0)
+                val nextDecRev = baseRev + 1
                 dao.updateFace(
                     f.copy(
                         personId = null,
@@ -854,7 +907,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                             fileHash = media.fileHash,
                             segmentTimeSec = f.startSec,
                             bboxNormJson = f.bboxNormJson,
-                            personUuid = null,
+                            personUuid = prevFacePersonUuid,
                             pcPersonId = pcPersonId,
                             observationId = f.observationId,
                             action = "reject",
@@ -1053,6 +1106,21 @@ class GalleryRepository(val database: GalleryDatabase) {
                         }
                     )
                 }
+                val redirectedMomentsSnapshot = JSONArray()
+                for (momentId in dao.getVideoMomentIdsForActor(src.personUuid)) {
+                    redirectedMomentsSnapshot.put(
+                        JSONObject().apply {
+                            put("moment_id", momentId)
+                            put("prev_actor_uuid", src.personUuid)
+                        }
+                    )
+                }
+                if (redirectedMomentsSnapshot.length() > 0) {
+                    dao.redirectVideoMomentActors(src.personUuid, target.personUuid)
+                }
+                sourcesSnapshot.getJSONObject(sourcesSnapshot.length() - 1)
+                    .put("redirected_moments", redirectedMomentsSnapshot)
+
                 dao.redirectPcPersonLinks(src.personUuid, target.personUuid, now)
                 dao.updatePerson(
                     src.copy(
@@ -1181,8 +1249,10 @@ class GalleryRepository(val database: GalleryDatabase) {
             val media = dao.getMediaItemById(face.mediaId) ?: return@withTransaction
             val prevPerson = face.personId?.let { dao.getPersonById(it) }
             val targetPerson = targetPersonId?.let { dao.getPersonById(it) }
-            val corrUuid = face.decisionId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-            val nextDecRev = (face.decisionRevision + 1).coerceAtLeast(1)
+            val corrUuid = face.decisionId?.takeIf { it.isNotBlank() } ?: "ref_${face.faceUuid}"
+            val existingCorr = dao.getFaceCorrectionByUuid(corrUuid)
+            val baseRev = maxOf(face.decisionRevision, existingCorr?.editRevision ?: 0, if (face.personId != null) 1 else 0)
+            val nextDecRev = baseRev + 1
             val seq = nextEditSequenceInTx()
 
             val prevPayload = JSONObject().apply {
@@ -1299,8 +1369,10 @@ class GalleryRepository(val database: GalleryDatabase) {
             val media = dao.getMediaItemById(face.mediaId) ?: return@withTransaction
             val suggestedPerson = face.suggestedPersonUuid?.let { dao.getPersonByUuid(it) }
                 ?: face.personId?.let { dao.getPersonById(it) }
-            val corrUuid = face.decisionId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
-            val nextDecRev = (face.decisionRevision + 1).coerceAtLeast(1)
+            val corrUuid = face.decisionId?.takeIf { it.isNotBlank() } ?: "ref_${face.faceUuid}"
+            val existingCorr = dao.getFaceCorrectionByUuid(corrUuid)
+            val baseRev = maxOf(face.decisionRevision, existingCorr?.editRevision ?: 0, if (face.personId != null) 1 else 0)
+            val nextDecRev = baseRev + 1
             val seq = nextEditSequenceInTx()
 
             val prevPayload = JSONObject().apply {
@@ -1440,12 +1512,42 @@ class GalleryRepository(val database: GalleryDatabase) {
                 "link" -> {
                     val pcId = p.optString("pc_id")
                     val pcPersonId = p.optString("pc_person_id")
+                    val targetPersonUuid = p.optString("target_person_uuid", "").takeIf { it.isNotBlank() }
                     val facesArr = p.optJSONArray("faces") ?: JSONArray()
                     for (i in 0 until facesArr.length()) {
                         val fo = facesArr.getJSONObject(i)
                         val f = dao.getFaceById(fo.getLong("face_id")) ?: continue
                         val prevPid = if (fo.isNull("person_id")) null else fo.getLong("person_id")
-                        dao.updateFace(f.copy(personId = prevPid, reviewState = fo.optString("review_state", "pc_auto")))
+                        val corrUuid = f.decisionId?.takeIf { it.isNotBlank() } ?: "ref_${f.faceUuid}"
+                        val existingCorr = dao.getFaceCorrectionByUuid(corrUuid)
+                        val nextDecRev = maxOf(f.decisionRevision, existingCorr?.editRevision ?: 0, 1) + 1
+                        dao.updateFace(
+                            f.copy(
+                                personId = prevPid,
+                                reviewState = fo.optString("review_state", "pc_auto"),
+                                decisionRevision = nextDecRev
+                            )
+                        )
+                        if (prevPid == null) {
+                            dao.getMediaItemById(f.mediaId)?.let { media ->
+                                dao.upsertFaceCorrection(
+                                    FaceCorrectionEntity(
+                                        correctionUuid = corrUuid,
+                                        fileHash = media.fileHash,
+                                        segmentTimeSec = f.startSec,
+                                        bboxNormJson = f.bboxNormJson,
+                                        personUuid = targetPersonUuid,
+                                        pcPersonId = f.pcPersonId,
+                                        observationId = f.observationId,
+                                        action = "assign",
+                                        status = "reverted",
+                                        editRevision = nextDecRev,
+                                        updatedAt = now,
+                                        editSequence = nextEditSequenceInTx()
+                                    )
+                                )
+                            }
+                        }
                         touchedMedia.add(f.mediaId)
                     }
                     dao.getPcPersonLink(pcId, pcPersonId)?.let { link ->
@@ -1457,6 +1559,11 @@ class GalleryRepository(val database: GalleryDatabase) {
                                 updatedAt = now
                             )
                         )
+                    }
+                    if (targetPersonUuid != null) {
+                        dao.getPersonByUuid(targetPersonUuid)?.let { targetPerson ->
+                            dao.updatePerson(targetPerson.copy(syncPending = true, updatedAt = now))
+                        }
                     }
                     val mergeEventUuid = p.optString("merge_event_uuid", "")
                     if (mergeEventUuid.isNotBlank()) {
@@ -1529,6 +1636,16 @@ class GalleryRepository(val database: GalleryDatabase) {
                                 )
                             )
                         }
+                        val momentsArr = so.optJSONArray("redirected_moments")
+                        if (momentsArr != null) {
+                            for (mIdx in 0 until momentsArr.length()) {
+                                val mo = momentsArr.optJSONObject(mIdx) ?: continue
+                                dao.updateVideoMomentActor(
+                                    mo.getLong("moment_id"),
+                                    mo.optString("prev_actor_uuid", srcUuid)
+                                )
+                            }
+                        }
                         restoredIdMap[oldId] = insertedId
                     }
                     val facesArr = p.optJSONArray("faces") ?: JSONArray()
@@ -1536,7 +1653,12 @@ class GalleryRepository(val database: GalleryDatabase) {
                         val fo = facesArr.getJSONObject(i)
                         val f = dao.getFaceById(fo.getLong("face_id")) ?: continue
                         val prevPid = fo.getLong("prev_person_id")
-                        dao.updateFace(f.copy(personId = restoredIdMap[prevPid] ?: prevPid))
+                        dao.updateFace(
+                            f.copy(
+                                personId = restoredIdMap[prevPid] ?: prevPid,
+                                decisionRevision = max(f.decisionRevision, 1) + 1
+                            )
+                        )
                         touchedMedia.add(f.mediaId)
                     }
                     val linksArr = p.optJSONArray("links") ?: JSONArray()
