@@ -7,6 +7,7 @@ import com.example.data.db.CandidateMediaRow
 import com.example.data.db.EmbeddingCacheFingerprint
 import com.example.data.db.FaceEntity
 import com.example.data.db.FtsHit
+import com.example.data.db.FuzzyFtsHit
 import com.example.data.db.PersonEntity
 import com.example.data.db.TimelineMediaItem
 import com.example.data.db.VideoMomentEntity
@@ -286,12 +287,77 @@ class HybridRanker(
 
         coroutineContext.ensureActive()
 
-        // 3. Pure metadata fast path (skips embedding model, vector scans, and FTS entirely!)
+        // 3. Pure metadata fast path (skips embedding model, vector scans, and broad lexical scans!)
         if (parsed.isPureMetadataQuery) {
             val topExactIds = exactCandidateMap.keys.take(maxResults)
-            val topRelatedIds = if (topExactIds.size < maxResults && partialPersonMap.isNotEmpty()) {
-                partialPersonMap.keys.take((maxResults - topExactIds.size).coerceAtMost(24))
-            } else emptyList()
+            val topRelatedScored = mutableListOf<ScoredCandidate>()
+            val seenFastIds = HashSet<Long>(topExactIds)
+            if (topExactIds.size < maxResults && partialPersonMap.isNotEmpty()) {
+                partialPersonMap.keys.take((maxResults - topExactIds.size).coerceAtMost(24)).forEachIndexed { idx, id ->
+                    if (seenFastIds.add(id)) {
+                        topRelatedScored.add(
+                            ScoredCandidate(
+                                mediaId = id,
+                                score = 5.0 - idx * 0.001,
+                                isExact = false,
+                                vectorSim = 0f,
+                                ftsMatchedTerms = 0,
+                                totalPrimaryTerms = 0,
+                                bestMomentId = null,
+                                matchedTranscript = false,
+                                matchedOcr = false,
+                                matchedNote = false,
+                                matchedScene = false,
+                                matchedScreenshot = false
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Also surface non-face OCR / document / note mentions of the searched person(s)
+            // via SQLite FTS5 `media_fuzzy_fts` without leaving the fast metadata path.
+            if (parsed.personSlots.isNotEmpty() && sqlCandidateMap.isNotEmpty()) {
+                val slotNameTokens = parsed.personSlots
+                    .flatMap { slot -> slot.label.split(TOKEN_SPLIT_RE) }
+                    .map { it.trim().lowercase(Locale.US) }
+                    .filter { it.length >= 2 }
+                    .distinct()
+                if (slotNameTokens.isNotEmpty()) {
+                    val personDocHits = repository.ftsManager.searchFuzzyPersonNames(
+                        rawNameTerms = slotNameTokens,
+                        strictExact = parsed.isStrictExactMode,
+                        limit = 24,
+                        candidateIds = sqlCandidateMap.keys
+                    )
+                    for (hit in personDocHits) {
+                        if (hit.mediaId in excludedPersonMediaIds) continue
+                        if (!seenFastIds.add(hit.mediaId)) continue
+                        val tierBonus = when (hit.tier) {
+                            FtsFuzzyAlgorithms.MatchTier.EXACT -> 2.0
+                            FtsFuzzyAlgorithms.MatchTier.PHONETIC_OR_OCR_NEAR -> 1.2
+                            FtsFuzzyAlgorithms.MatchTier.FUZZY_EDIT -> 0.6
+                            FtsFuzzyAlgorithms.MatchTier.NONE -> 0.0
+                        }
+                        topRelatedScored.add(
+                            ScoredCandidate(
+                                mediaId = hit.mediaId,
+                                score = 4.0 + tierBonus + hit.similarity,
+                                isExact = false,
+                                vectorSim = 0f,
+                                ftsMatchedTerms = 1,
+                                totalPrimaryTerms = 1,
+                                bestMomentId = hit.momentId,
+                                matchedTranscript = false,
+                                matchedOcr = true,
+                                matchedNote = false,
+                                matchedScene = false,
+                                matchedScreenshot = false
+                            )
+                        )
+                    }
+                }
+            }
 
             val elapsed = SystemClock.elapsedRealtime() - startMs
             val response = hydrateAndAssemble(
@@ -313,22 +379,7 @@ class HybridRanker(
                         matchedScreenshot = parsed.explicitlyRequestsScreenshots && (exactCandidateMap[id]?.isScreenshot == true)
                     )
                 },
-                relatedScored = topRelatedIds.mapIndexed { idx, id ->
-                    ScoredCandidate(
-                        mediaId = id,
-                        score = 5.0 - idx * 0.001,
-                        isExact = false,
-                        vectorSim = 0f,
-                        ftsMatchedTerms = 0,
-                        totalPrimaryTerms = 0,
-                        bestMomentId = null,
-                        matchedTranscript = false,
-                        matchedOcr = false,
-                        matchedNote = false,
-                        matchedScene = false,
-                        matchedScreenshot = false
-                    )
-                },
+                relatedScored = topRelatedScored.sortedByDescending { it.score },
                 pendingPcCount = pendingPcCount,
                 elapsedMs = elapsed,
                 usedFastMetadataPath = true,
@@ -441,6 +492,46 @@ class HybridRanker(
             }
         }
 
+        // 4b. Dedicated SQLite FTS5/FTS4 fuzzy inverted-index lookup for ID numbers & person names
+        val fuzzyIdHitsByMedia = LinkedHashMap<Long, FuzzyFtsHit>()
+        if (idAnalysis.identifierTokens.isNotEmpty() && searchCandidateMap.isNotEmpty()) {
+            val idHits = repository.ftsManager.searchFuzzyIdentifiers(
+                rawCodes = idAnalysis.identifierTokens,
+                strictExact = parsed.isStrictExactMode,
+                limit = 250,
+                candidateIds = scopeCandidateIds
+            )
+            for (hit in idHits) {
+                if (hit.mediaId !in searchCandidateMap) continue
+                val prev = fuzzyIdHitsByMedia[hit.mediaId]
+                if (prev == null || hit.tier.ordinal < prev.tier.ordinal || (hit.tier == prev.tier && hit.similarity > prev.similarity)) {
+                    fuzzyIdHitsByMedia[hit.mediaId] = hit
+                }
+            }
+        }
+
+        val fuzzyPersonHitsByMedia = LinkedHashMap<Long, FuzzyFtsHit>()
+        if (idAnalysis.identifierTokens.isEmpty() && searchCandidateMap.isNotEmpty()) {
+            val fuzzyNameTerms = primaryTerms
+                .filter { it.length >= 3 && it.any { ch -> ch.isLetter() } }
+                .take(8)
+            if (fuzzyNameTerms.isNotEmpty()) {
+                val personHits = repository.ftsManager.searchFuzzyPersonNames(
+                    rawNameTerms = fuzzyNameTerms,
+                    strictExact = parsed.isStrictExactMode,
+                    limit = 200,
+                    candidateIds = scopeCandidateIds
+                )
+                for (hit in personHits) {
+                    if (hit.mediaId !in searchCandidateMap) continue
+                    val prev = fuzzyPersonHitsByMedia[hit.mediaId]
+                    if (prev == null || hit.tier.ordinal < prev.tier.ordinal || (hit.tier == prev.tier && hit.similarity > prev.similarity)) {
+                        fuzzyPersonHitsByMedia[hit.mediaId] = hit
+                    }
+                }
+            }
+        }
+
         coroutineContext.ensureActive()
 
         // 5. Semantic vector scoring across EmbeddingGemma 2 image + video_frame + text vectors
@@ -484,6 +575,8 @@ class HybridRanker(
         val shortlistIds = LinkedHashSet<Long>()
         shortlistIds.addAll(exactCandidateMap.keys.take(120))
         shortlistIds.addAll(ftsHitsByMedia.keys)
+        shortlistIds.addAll(fuzzyIdHitsByMedia.keys)
+        shortlistIds.addAll(fuzzyPersonHitsByMedia.keys)
         if (idAnalysis.identifierTokens.isNotEmpty()) {
             for (row in searchCandidateMap.values) {
                 val rawHay = "${row.ocrText} ${row.sceneDescription} ${row.visualLabels} ${row.placeName.orEmpty()} ${row.fileHash}"
@@ -548,6 +641,8 @@ class HybridRanker(
             if (mediaId in excludedPersonMediaIds) continue
             val row = searchCandidateMap[mediaId] ?: continue
             val fts = ftsHitsByMedia[mediaId]
+            val fuzzyIdHit = fuzzyIdHitsByMedia[mediaId]
+            val fuzzyPersonHit = fuzzyPersonHitsByMedia[mediaId]
             val vec = vectorMatches[mediaId]
             val moments = momentsByMedia[mediaId].orEmpty()
             val noteBody = notesByHash[row.fileHash]?.body.orEmpty()
@@ -582,11 +677,13 @@ class HybridRanker(
             } else {
                 val rawWithHash = "$fullSearchableText ${row.fileHash}"
                 val fullNorm = IdentifierQueryClassifier.normalizeCode(rawWithHash)
-                val allExactIds = idAnalysis.identifierTokens.all { fullNorm.contains(it) }
-                val allNearIds = !allExactIds && !parsed.isStrictExactMode &&
+                val allExactIds = idAnalysis.identifierTokens.all { fullNorm.contains(it) } ||
+                    (idAnalysis.identifierTokens.size == 1 && fuzzyIdHit?.tier == FtsFuzzyAlgorithms.MatchTier.EXACT)
+                val allNearIds = !allExactIds && !parsed.isStrictExactMode && (
                     idAnalysis.identifierTokens.all { code ->
                         fullNorm.contains(code) || IdentifierQueryClassifier.matchesOcrFuzzyCode(rawWithHash, code)
-                    }
+                    } || (idAnalysis.identifierTokens.size == 1 && fuzzyIdHit != null && fuzzyIdHit.tier != FtsFuzzyAlgorithms.MatchTier.NONE)
+                )
                 if (!allExactIds && !allNearIds) continue
                 matchedExactId = allExactIds
                 matchedNearId = allNearIds
@@ -605,7 +702,7 @@ class HybridRanker(
                     fullSearchableText.contains(hint.lowercase(Locale.US))
                 }
             }
-            val fuzzyMatchedTerms = if (
+            val baseFuzzyMatchedTerms = if (
                 !parsed.isStrictExactMode &&
                 matchedPrimaryCount < primaryTerms.size &&
                 idAnalysis.identifierTokens.isEmpty() &&
@@ -619,6 +716,14 @@ class HybridRanker(
                         candidateWords.any { w -> isSafeTypoMatch(term, w) }
                 }
             } else 0
+            val ftsFuzzyPersonBonusCount = if (
+                !parsed.isStrictExactMode &&
+                idAnalysis.identifierTokens.isEmpty() &&
+                fuzzyPersonHit != null &&
+                fuzzyPersonHit.tier != FtsFuzzyAlgorithms.MatchTier.NONE &&
+                matchedPrimaryCount < primaryTerms.size
+            ) 1 else 0
+            val fuzzyMatchedTerms = maxOf(baseFuzzyMatchedTerms, ftsFuzzyPersonBonusCount)
 
             val vecSim = if (allowVisualVectorFallback) {
                 val rawSim = vec?.similarity ?: 0f
@@ -632,10 +737,12 @@ class HybridRanker(
             val ocrNorm = if (idAnalysis.identifierTokens.isNotEmpty()) IdentifierQueryClassifier.normalizeCode(ocrLower) else ""
             val noteNorm = if (idAnalysis.identifierTokens.isNotEmpty()) IdentifierQueryClassifier.normalizeCode(noteLower) else ""
             val sceneNorm = if (idAnalysis.identifierTokens.isNotEmpty()) IdentifierQueryClassifier.normalizeCode("$sceneLower $labelsLower") else ""
-            val matchedOcr = (fts?.matchedOcr == true) || primaryTerms.any { term ->
-                val stem = primaryStems[term] ?: term
-                matchesLexicalTerm(ocrLower, term, stem) || (ocrNorm.isNotEmpty() && ocrNorm.contains(IdentifierQueryClassifier.normalizeCode(term)))
-            }
+            val matchedOcr = (fts?.matchedOcr == true) ||
+                ((fuzzyIdHit != null || fuzzyPersonHit != null) && ocrLower.isNotBlank()) ||
+                primaryTerms.any { term ->
+                    val stem = primaryStems[term] ?: term
+                    matchesLexicalTerm(ocrLower, term, stem) || (ocrNorm.isNotEmpty() && ocrNorm.contains(IdentifierQueryClassifier.normalizeCode(term)))
+                }
             val matchedNote = (fts?.matchedNote == true) || primaryTerms.any { term ->
                 val stem = primaryStems[term] ?: term
                 matchesLexicalTerm(noteLower, term, stem) || (noteNorm.isNotEmpty() && noteNorm.contains(IdentifierQueryClassifier.normalizeCode(term)))
@@ -753,11 +860,32 @@ class HybridRanker(
                 (if (matchedOcr) 1.2 else 0.0) +
                 (if (matchedSynonymCount > 0) 0.6 else 0.0) +
                 (fuzzyMatchedTerms * 0.9)
-            val lexicalSignal = if (matchedPrimaryCount > 0 || fts != null || fuzzyMatchedTerms > 0 || matchedSynonymCount > 0 || matchedExactId || matchedNearId) {
+            val fuzzyFtsSignalBonus = run {
+                var bonus = 0.0
+                if (fuzzyIdHit != null) {
+                    bonus += when (fuzzyIdHit.tier) {
+                        FtsFuzzyAlgorithms.MatchTier.EXACT -> 6.0 * fuzzyIdHit.similarity
+                        FtsFuzzyAlgorithms.MatchTier.PHONETIC_OR_OCR_NEAR -> 14.0 * fuzzyIdHit.similarity
+                        FtsFuzzyAlgorithms.MatchTier.FUZZY_EDIT -> 8.0 * fuzzyIdHit.similarity
+                        FtsFuzzyAlgorithms.MatchTier.NONE -> 0.0
+                    }
+                }
+                if (fuzzyPersonHit != null) {
+                    bonus += when (fuzzyPersonHit.tier) {
+                        FtsFuzzyAlgorithms.MatchTier.EXACT -> 18.0 * fuzzyPersonHit.similarity
+                        FtsFuzzyAlgorithms.MatchTier.PHONETIC_OR_OCR_NEAR -> 14.0 * fuzzyPersonHit.similarity
+                        FtsFuzzyAlgorithms.MatchTier.FUZZY_EDIT -> 9.0 * fuzzyPersonHit.similarity
+                        FtsFuzzyAlgorithms.MatchTier.NONE -> 0.0
+                    }
+                }
+                bonus
+            }
+            val lexicalSignal = if (matchedPrimaryCount > 0 || fts != null || fuzzyIdHit != null || fuzzyPersonHit != null || fuzzyMatchedTerms > 0 || matchedSynonymCount > 0 || matchedExactId || matchedNearId) {
                 (coverageRatio * 100.0) +
                     (if (primaryTerms.isNotEmpty() && matchedPrimaryCount == primaryTerms.size) 50.0 else 0.0) +
                     (if (matchedExactId) 80.0 else if (matchedNearId) 25.0 else 0.0) +
                     fieldWeight +
+                    fuzzyFtsSignalBonus +
                     (if (fts != null) 1.5 / (1.0 + ftsBm25Abs * 0.1) else 0.0)
             } else 0.0
 
@@ -1512,9 +1640,10 @@ object IdentifierQueryClassifier {
     // Embedded multi-token formatted numeric IDs inside natural queries (Aadhaar 4-4-4, phones, bank/order IDs)
     private val EMBEDDED_GROUPED_NUMERIC_ID = Regex("""(?<!\d)(?:\+?\d{1,4}[\s\-])?\d{3,5}(?:[\s\-]\d{3,5}){1,3}(?!\d)""")
 
-    // Embedded Indian vehicle registration plates (e.g. "MH 12 DE 1433", "DL-01-AB-1234", "KA05MJ9981")
+    // Embedded Indian vehicle registration plates (e.g. "MH 12 DE 1433", "DL-01-AB-1234", "KA05MJ9981",
+    // including OCR lookalike digits like "MH 12 DE I433" or "DL 01 AB O432" guarded by minDigits >= 4)
     private val EMBEDDED_VEHICLE_PLATE = Regex(
-        """\b(?:AN|AP|AR|AS|BR|CG|CH|DD|DL|DN|GA|GJ|HP|HR|JH|JK|KA|KL|LA|LD|MH|ML|MN|MP|MZ|NL|OD|OR|PB|PY|RJ|SK|TN|TR|TS|UK|UP|UT|WB|BH)[\s\-]?\d{1,2}[\s\-]?[A-Za-z]{1,3}[\s\-]?\d{3,4}\b""",
+        """\b(?:AN|AP|AR|AS|BR|CG|CH|DD|DL|DN|GA|GJ|HP|HR|JH|JK|KA|KL|LA|LD|MH|ML|MN|MP|MZ|NL|OD|OR|PB|PY|RJ|SK|TN|TR|TS|UK|UP|UT|WB|BH)[\s\-]?[0-9OoIiLl]{1,2}[\s\-]?[A-Za-z]{1,3}[\s\-]?[0-9OoIiLl]{3,4}\b""",
         RegexOption.IGNORE_CASE
     )
     private val ADJACENT_YEARS_RE = Regex("""^(?:19|20)\d{2}\s+(?:19|20)\d{2}$""")
@@ -1625,7 +1754,8 @@ object IdentifierQueryClassifier {
     /**
      * Checks whether [rawHaystack] contains a near-exact OCR match for [normalizedCode]:
      * 1. Exact substring match after OCR look-alike canonicalization (e.g. MH12DEI433 <-> MH12DE1433)
-     * 2. Single-character Damerau-Levenshtein tolerance on code-like substrings of length >= 6.
+     * 2. OCR-weighted Damerau-Levenshtein tolerance via [FtsFuzzyAlgorithms.scoreIdentifierMatch]
+     *    (supports adjacent digit transpositions like 123456789021 <-> 123456789012 and up to 2 edits on 10+ char IDs).
      */
     fun matchesOcrFuzzyCode(rawHaystack: String, normalizedCode: String): Boolean {
         if (normalizedCode.length < 5 || rawHaystack.isBlank()) return false
@@ -1641,23 +1771,15 @@ object IdentifierQueryClassifier {
         val targetDigits = normalizedCode.count { it.isDigit() }
         for (match in HAYSTACK_CODE_CHUNK_RE.findAll(rawHaystack)) {
             val chunkNorm = normalizeCode(match.value)
-            if (chunkNorm.length < targetLen - 1) continue
-            // Slide a window of targetLen across the normalized chunk if it's slightly longer
-            val maxStart = (chunkNorm.length - targetLen).coerceAtLeast(0)
-            if (chunkNorm.length in (targetLen - 1)..(targetLen + 1)) {
-                if (chunkNorm.count { it.isDigit() } >= (targetDigits - 1).coerceAtLeast(2) &&
-                    QueryParser.levenshtein(chunkNorm, normalizedCode) <= 1
-                ) {
+            if (chunkNorm.length < targetLen - 2) continue
+            if (chunkNorm.count { it.isDigit() } >= (targetDigits - 2).coerceAtLeast(2)) {
+                val idScore = FtsFuzzyAlgorithms.scoreIdentifierMatch(
+                    queryNormalizedRaw = normalizedCode,
+                    candidateNormalizedRaw = chunkNorm,
+                    strictExact = false
+                )
+                if (idScore.tier != FtsFuzzyAlgorithms.MatchTier.NONE) {
                     return true
-                }
-            } else if (maxStart in 1..20) {
-                for (start in 0..maxStart) {
-                    val sub = chunkNorm.substring(start, start + targetLen)
-                    if (sub.count { it.isDigit() } >= (targetDigits - 1).coerceAtLeast(2) &&
-                        QueryParser.levenshtein(sub, normalizedCode) <= 1
-                    ) {
-                        return true
-                    }
                 }
             }
         }

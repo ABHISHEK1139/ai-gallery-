@@ -84,16 +84,18 @@ import com.example.ui.theme.LocalGallerySemanticColors
 fun PeopleScreen(
     viewModel: GalleryViewModel,
     onOpenPerson: (Long) -> Unit,
-    onOpenPcSync: () -> Unit
+    onOpenPcSync: () -> Unit,
+    onOpenFaceReview: () -> Unit = {}
 ) {
     val confirmedPeople by viewModel.confirmedPeople.collectAsStateWithLifecycle()
     val hiddenPeople by viewModel.hiddenPeople.collectAsStateWithLifecycle()
     val unnamedGroups by viewModel.unnamedPcGroups.collectAsStateWithLifecycle()
     val uncertainFaces by viewModel.uncertainFaces.collectAsStateWithLifecycle()
+    val peoplePendingSync by viewModel.peoplePendingSync.collectAsStateWithLifecycle()
+    val pairedPcs by viewModel.pairedPcs.collectAsStateWithLifecycle()
 
     var namingGroup by remember { mutableStateOf<PcPersonLinkEntity?>(null) }
     var linkingGroup by remember { mutableStateOf<PcPersonLinkEntity?>(null) }
-    var showReviewDialog by remember { mutableStateOf(false) }
     var showHiddenSection by remember { mutableStateOf(false) }
 
     if (confirmedPeople.isEmpty() && unnamedGroups.isEmpty() && uncertainFaces.isEmpty() && hiddenPeople.isEmpty()) {
@@ -153,16 +155,19 @@ fun PeopleScreen(
             .fillMaxSize()
             .testTag("people_list")
     ) {
-        // Review uncertain matches banner
-        if (uncertainFaces.isNotEmpty()) {
+        // Face Review Queue & PC-phone name sync entry banner
+        if (uncertainFaces.isNotEmpty() || peoplePendingSync.isNotEmpty() || pairedPcs.isNotEmpty()) {
             item {
                 val semantic = LocalGallerySemanticColors.current
+                val hasAttention = uncertainFaces.isNotEmpty() || peoplePendingSync.isNotEmpty()
                 Card(
                     shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = semantic.warningContainer),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (hasAttention) semantic.warningContainer else MaterialTheme.colorScheme.surfaceContainerLow
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { showReviewDialog = true }
+                        .clickable { onOpenFaceReview() }
                         .testTag("people_review_uncertain_banner")
                 ) {
                     Row(
@@ -178,25 +183,42 @@ fun PeopleScreen(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                Icons.Filled.QuestionMark,
+                                imageVector = if (uncertainFaces.isNotEmpty()) Icons.Filled.QuestionMark else Icons.Filled.Check,
                                 contentDescription = null,
-                                tint = semantic.warning
+                                tint = if (hasAttention) semantic.warning else semantic.ready
                             )
                             Column {
                                 Text(
-                                    text = "Review ${uncertainFaces.size} uncertain ${if (uncertainFaces.size == 1) "match" else "matches"}",
+                                    text = when {
+                                        uncertainFaces.isNotEmpty() ->
+                                            "Review ${uncertainFaces.size} uncertain ${if (uncertainFaces.size == 1) "match" else "matches"}"
+                                        peoplePendingSync.isNotEmpty() ->
+                                            "${peoplePendingSync.size} name ${if (peoplePendingSync.size == 1) "change" else "changes"} waiting to sync"
+                                        else -> "Face Review & PC name sync"
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Confirm, reassign, or reject to improve future PC recognition",
+                                    text = when {
+                                        uncertainFaces.isNotEmpty() && peoplePendingSync.isNotEmpty() ->
+                                            "${peoplePendingSync.size} pending PC name sync · Confirm, reassign, or reject"
+                                        uncertainFaces.isNotEmpty() ->
+                                            "Open Review Queue to confirm, reassign, or reject matches"
+                                        peoplePendingSync.isNotEmpty() ->
+                                            "Open Face Review to push updated names to your PC"
+                                        else -> "All uncertain faces reviewed & synced with your PC"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
-                        TextButton(onClick = { showReviewDialog = true }) {
-                            Text("Review")
+                        TextButton(
+                            onClick = onOpenFaceReview,
+                            modifier = Modifier.heightIn(min = 48.dp)
+                        ) {
+                            Text(if (uncertainFaces.isNotEmpty()) "Review" else "Open")
                         }
                     }
                 }
@@ -326,17 +348,6 @@ fun PeopleScreen(
                 viewModel.linkPcGroupToExistingPerson(group.pcId, group.pcPersonId, targetId)
                 linkingGroup = null
             }
-        )
-    }
-
-    if (showReviewDialog) {
-        ReviewUncertainFacesDialog(
-            items = uncertainFaces,
-            confirmedPeople = confirmedPeople,
-            onApprove = { faceId -> viewModel.reviewUncertainFace(faceId, approve = true) },
-            onReassign = { faceId, targetPersonId -> viewModel.reassignFace(faceId, targetPersonId) },
-            onReject = { faceId -> viewModel.reviewUncertainFace(faceId, approve = false) },
-            onDismiss = { showReviewDialog = false }
         )
     }
 }
@@ -552,7 +563,8 @@ fun PersonDetailScreen(
     personId: Long,
     viewModel: GalleryViewModel,
     onBack: () -> Unit,
-    onOpenViewer: (List<TimelineMediaItem>, Int, Double?) -> Unit
+    onOpenViewer: (List<TimelineMediaItem>, Int, Double?) -> Unit,
+    onOpenFaceReview: (Long) -> Unit = {}
 ) {
     val allPeople by viewModel.confirmedPeople.collectAsStateWithLifecycle()
     val personWithCount = allPeople.firstOrNull { it.person.id == personId }
@@ -628,6 +640,20 @@ fun PersonDetailScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (personWithCount.uncertainCount > 0) {
+                        item {
+                            Button(
+                                onClick = { onOpenFaceReview(person.id) },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("person_action_review_uncertain")
+                            ) {
+                                Icon(Icons.Filled.QuestionMark, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Review ${personWithCount.uncertainCount}", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
                     item {
                         OutlinedButton(
                             onClick = { showEditDialog = true },
@@ -878,123 +904,6 @@ private fun LinkToExistingPersonDialog(
         confirmButton = {},
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
-@Composable
-private fun ReviewUncertainFacesDialog(
-    items: List<UncertainFaceReviewItem>,
-    confirmedPeople: List<PersonWithCount>,
-    onApprove: (Long) -> Unit,
-    onReassign: (Long, Long) -> Unit,
-    onReject: (Long) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val current = items.firstOrNull()
-    var showReassignPicker by remember(current?.face?.id) { mutableStateOf(false) }
-    val suggestedPerson = current?.let { item ->
-        confirmedPeople.map { it.person }.firstOrNull {
-            it.personUuid == item.face.suggestedPersonUuid || it.id == item.face.personId
-        }
-    }
-
-    if (showReassignPicker && current != null) {
-        LinkToExistingPersonDialog(
-            people = confirmedPeople,
-            onDismiss = { showReassignPicker = false },
-            onSelect = { targetId ->
-                showReassignPicker = false
-                onReassign(current.face.id, targetId)
-            },
-            title = "Assign face to person"
-        )
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                if (current != null) "Is this ${suggestedPerson?.displayName ?: "this person"}?"
-                else "All caught up"
-            )
-        },
-        text = {
-            if (current == null) {
-                Text("No uncertain matches left to review.")
-            } else {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(Uri.parse(current.mobileUri))
-                            .crossfade(true)
-                            .size(480)
-                            .build(),
-                        contentDescription = "Uncertain face preview",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(1.2f)
-                            .clip(RoundedCornerShape(14.dp))
-                    )
-                    Text(
-                        text = "${items.size} remaining · Your answer locks this match and syncs to PC",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (confirmedPeople.isNotEmpty()) {
-                        OutlinedButton(
-                            onClick = { showReassignPicker = true },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .testTag("review_reassign_button")
-                        ) {
-                            Icon(Icons.Filled.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Someone else")
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            if (current != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = { onReject(current.face.id) },
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("review_reject_button")
-                    ) {
-                        Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("No")
-                    }
-                    Button(
-                        onClick = { onApprove(current.face.id) },
-                        modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("review_approve_button")
-                    ) {
-                        Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Yes")
-                    }
-                }
-            } else {
-                Button(onClick = onDismiss) { Text("Done") }
-            }
-        },
-        dismissButton = {
-            if (current != null) {
-                TextButton(onClick = onDismiss) { Text("Later") }
-            }
         }
     )
 }

@@ -88,6 +88,7 @@ import com.example.data.db.TimelineMediaItem
 import com.example.sync.PcConnectionUiState
 import com.example.ui.screens.AlbumDetailScreen
 import com.example.ui.screens.AlbumsScreen
+import com.example.ui.screens.FaceReviewQueueScreen
 import com.example.ui.screens.MediaViewerScreen
 import com.example.ui.screens.PcSyncControlCenterScreen
 import com.example.ui.screens.PeopleScreen
@@ -118,6 +119,7 @@ sealed interface AppDestination {
     data object RootTabs : AppDestination
     data class AlbumDetail(val volumeName: String, val bucketId: String, val albumName: String) : AppDestination
     data class PersonDetail(val personId: Long) : AppDestination
+    data class FaceReviewQueue(val initialPersonId: Long? = null) : AppDestination
     data class MediaViewer(
         val items: List<TimelineMediaItem>,
         val initialIndex: Int,
@@ -409,7 +411,8 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                     PrimaryTab.PEOPLE -> PeopleScreen(
                                         viewModel = viewModel,
                                         onOpenPerson = { pid -> navigateTo(AppDestination.PersonDetail(pid)) },
-                                        onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) }
+                                        onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
+                                        onOpenFaceReview = { navigateTo(AppDestination.FaceReviewQueue()) }
                                     )
 
                                     PrimaryTab.ALBUMS -> AlbumsScreen(
@@ -471,7 +474,20 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                 onBack = ::navigateBack,
                                 onOpenViewer = { list, idx, ts ->
                                     navigateTo(AppDestination.MediaViewer(list, idx, ts))
+                                },
+                                onOpenFaceReview = { pid ->
+                                    navigateTo(AppDestination.FaceReviewQueue(initialPersonId = pid))
                                 }
+                            )
+                        }
+
+                        is AppDestination.FaceReviewQueue -> {
+                            FaceReviewQueueScreen(
+                                viewModel = viewModel,
+                                initialPersonId = dest.initialPersonId,
+                                onBack = ::navigateBack,
+                                onOpenPerson = { pid -> navigateTo(AppDestination.PersonDetail(pid)) },
+                                onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) }
                             )
                         }
 

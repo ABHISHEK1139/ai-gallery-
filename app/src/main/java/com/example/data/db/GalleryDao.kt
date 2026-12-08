@@ -580,6 +580,9 @@ interface GalleryDao {
     @Query("SELECT * FROM people WHERE sync_pending = 1")
     suspend fun getPeoplePendingSync(): List<PersonEntity>
 
+    @Query("SELECT * FROM people WHERE sync_pending = 1 ORDER BY updated_at DESC")
+    fun observePeoplePendingSync(): Flow<List<PersonEntity>>
+
     @Query("UPDATE people SET sync_pending = 0 WHERE person_uuid IN (:uuids)")
     suspend fun clearPeopleSyncPending(uuids: List<String>)
 

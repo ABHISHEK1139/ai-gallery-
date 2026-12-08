@@ -120,6 +120,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     val uncertainFaces: StateFlow<List<UncertainFaceReviewItem>> = repository.observeUncertainFaces()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val peoplePendingSync: StateFlow<List<PersonEntity>> = repository.observePeoplePendingSync()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _isIdentitySyncing = MutableStateFlow(false)
+    val isIdentitySyncing: StateFlow<Boolean> = _isIdentitySyncing.asStateFlow()
+
     val removedItems: StateFlow<List<TimelineMediaItem>> = repository.observeRemovedItems()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -665,17 +671,76 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 .filter { !it.certMismatchBlocked && !it.sessionToken.startsWith("pin_") }
             if (pcs.isEmpty()) return@launch
             val deviceId = runCatching { preferencesRepository.ensureDeviceId() }.getOrNull() ?: return@launch
-            for (pc in pcs) {
-                val matchedHost = _discoveredPcs.value.firstOrNull {
-                    it.pcId == pc.pcId || it.tlsSha256.equals(pc.tlsSha256, ignoreCase = true)
-                }?.host
-                runCatching {
-                    pcSyncClient.syncIdentityEditsOnly(
-                        deviceId = deviceId,
-                        pc = pc,
-                        resolvedHostOverride = matchedHost
-                    )
+            _isIdentitySyncing.value = true
+            try {
+                for (pc in pcs) {
+                    val matchedHost = _discoveredPcs.value.firstOrNull {
+                        it.pcId == pc.pcId || it.tlsSha256.equals(pc.tlsSha256, ignoreCase = true)
+                    }?.host
+                    runCatching {
+                        pcSyncClient.syncIdentityEditsOnly(
+                            deviceId = deviceId,
+                            pc = pc,
+                            resolvedHostOverride = matchedHost
+                        )
+                    }
                 }
+            } finally {
+                _isIdentitySyncing.value = false
+            }
+        }
+    }
+
+    /**
+     * Immediately synchronizes pending phone-side face reviews and person renames with paired PCs
+     * without waiting for a full media transfer batch.
+     */
+    fun syncIdentityNamesNow(pcId: String? = null) {
+        if (_isIdentitySyncing.value || _isSyncing.value) return
+        identitySyncJob?.cancel()
+        identitySyncJob = viewModelScope.launch {
+            val allPcs = runCatching { repository.dao.getAllPairedPcs() }.getOrDefault(emptyList())
+            val eligiblePcs = allPcs.filter {
+                (pcId == null || it.pcId == pcId) &&
+                    !it.certMismatchBlocked &&
+                    !it.sessionToken.startsWith("pin_")
+            }
+            if (eligiblePcs.isEmpty()) {
+                val msg = if (allPcs.any { it.certMismatchBlocked }) {
+                    "Re-pair your PC first — security fingerprint changed."
+                } else {
+                    "Pair your Home PC first to sync face names and review decisions."
+                }
+                showMessage(msg)
+                return@launch
+            }
+            val deviceId = runCatching { preferencesRepository.ensureDeviceId() }.getOrNull() ?: return@launch
+            _isIdentitySyncing.value = true
+            try {
+                var syncedCount = 0
+                for (pc in eligiblePcs) {
+                    val matchedHost = _discoveredPcs.value.firstOrNull {
+                        it.pcId == pc.pcId || it.tlsSha256.equals(pc.tlsSha256, ignoreCase = true)
+                    }?.host
+                    val ok = runCatching {
+                        pcSyncClient.syncIdentityEditsOnly(
+                            deviceId = deviceId,
+                            pc = pc,
+                            resolvedHostOverride = matchedHost
+                        )
+                    }.getOrDefault(false)
+                    if (ok) syncedCount++
+                }
+                if (syncedCount == eligiblePcs.size) {
+                    val targetLabel = if (eligiblePcs.size == 1) eligiblePcs.first().pcName else "$syncedCount PCs"
+                    showMessage("Face names and review decisions synced with $targetLabel")
+                } else if (syncedCount > 0) {
+                    showMessage("Synced with $syncedCount of ${eligiblePcs.size} PCs — remaining changes stay queued")
+                } else {
+                    showMessage("Home PC unreachable right now — edits stay queued and will auto-sync")
+                }
+            } finally {
+                _isIdentitySyncing.value = false
             }
         }
     }
@@ -770,6 +835,24 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 .onFailure {
                     if (it is CancellationException) throw it
                     showMessage(it.localizedMessage ?: "Could not reassign face")
+                }
+        }
+    }
+
+    fun assignFaceToNewPerson(
+        faceId: Long,
+        displayName: String,
+        relationship: String? = null,
+        isSelf: Boolean = false,
+        customAliases: List<String> = emptyList()
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.assignFaceToNewPerson(faceId, displayName, relationship, isSelf, customAliases)
+            }.onSuccess { handleEditResult(it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not assign face to new person")
                 }
         }
     }

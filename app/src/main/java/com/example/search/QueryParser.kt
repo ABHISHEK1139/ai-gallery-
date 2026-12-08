@@ -1004,6 +1004,12 @@ class QueryParser {
         internal fun isFuzzyPersonTokenMatch(queryTok: String, candidateTok: String): Boolean {
             if (queryTok == candidateTok) return true
             if (queryTok.length < 3 || candidateTok.length < 3) return false
+            val ftsScore = FtsFuzzyAlgorithms.scorePersonTokenMatch(
+                queryRaw = queryTok,
+                candidateRaw = candidateTok,
+                strictExact = false
+            )
+            if (ftsScore.tier != FtsFuzzyAlgorithms.MatchTier.NONE) return true
             val lenDiff = kotlin.math.abs(queryTok.length - candidateTok.length)
             if (lenDiff <= 1 && levenshtein(queryTok, candidateTok) <= 1) return true
             if (queryTok.length >= 4 && candidateTok.length >= 4 && lenDiff <= 2) {

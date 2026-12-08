@@ -114,6 +114,7 @@ class GalleryRepository(val database: GalleryDatabase) {
     fun observeHiddenPeople(): Flow<List<PersonEntity>> = dao.observeHiddenPeople()
     fun observeUnnamedPcGroups(): Flow<List<PcPersonLinkEntity>> = dao.observeUnnamedPcPersonGroups()
     fun observeUncertainFaces(): Flow<List<UncertainFaceReviewItem>> = dao.observeUncertainFaces()
+    fun observePeoplePendingSync(): Flow<List<PersonEntity>> = dao.observePeoplePendingSync()
     fun observeMediaForPerson(personId: Long): Flow<List<TimelineMediaItem>> = dao.observeMediaForPerson(personId)
     fun observePairedPcs(): Flow<List<PairedPcEntity>> = dao.observePairedPcs()
     fun observeLibrarySyncCounts(): Flow<LibrarySyncCounts> = dao.observeLibrarySyncCounts()
@@ -1269,6 +1270,40 @@ class GalleryRepository(val database: GalleryDatabase) {
         bumpLibraryRevision()
         val msg = if (ignored) "Hidden $label" else "Restored $label"
         return EditActionResult(editUuid, msg, personId)
+    }
+
+    suspend fun assignFaceToNewPerson(
+        faceId: Long,
+        displayName: String,
+        relationship: String? = null,
+        isSelf: Boolean = false,
+        customAliases: List<String> = emptyList()
+    ): EditActionResult {
+        val cleanName = displayName.trim()
+        require(cleanName.isNotEmpty()) { "Name cannot be blank" }
+        val now = nowUtcIso()
+        val aliases = buildMergedAliases(cleanName, relationship, customAliases)
+        val newPersonId = database.withTransaction {
+            if (isSelf) {
+                dao.getAllPeople().filter { it.isSelf }.forEach { existingSelf ->
+                    dao.updatePerson(existingSelf.copy(isSelf = false, syncPending = true, updatedAt = now))
+                }
+            }
+            val personUuid = UUID.randomUUID().toString()
+            dao.insertPerson(
+                PersonEntity(
+                    personUuid = personUuid,
+                    displayName = cleanName,
+                    relationship = relationship?.trim()?.ifBlank { null },
+                    isSelf = isSelf,
+                    aliasesJson = encodeAliases(aliases),
+                    coverFaceId = faceId,
+                    syncPending = true,
+                    updatedAt = now
+                )
+            )
+        }
+        return reassignFace(faceId, newPersonId)
     }
 
     suspend fun reassignFace(faceId: Long, targetPersonId: Long?): EditActionResult {

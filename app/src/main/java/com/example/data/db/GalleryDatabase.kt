@@ -37,6 +37,9 @@ abstract class GalleryDatabase : RoomDatabase() {
     @Volatile
     var isFts5Supported: Boolean = false
 
+    @Volatile
+    var isFuzzyFts5Supported: Boolean = false
+
     companion object {
         private const val DB_NAME = "ai_gallery_pc_only.db"
 
@@ -129,8 +132,31 @@ abstract class GalleryDatabase : RoomDatabase() {
             )
         }
 
+        private fun createFuzzyFts4Table(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS media_fuzzy_fts USING fts4(
+                    media_id,
+                    moment_id,
+                    person_exact_tokens,
+                    person_phonetic_tokens,
+                    person_ngram_tokens,
+                    id_exact_tokens,
+                    id_confusable_tokens,
+                    id_ngram_tokens,
+                    notindexed=media_id,
+                    notindexed=moment_id,
+                    tokenize=unicode61
+                )
+                """.trimIndent()
+            )
+        }
+
         internal fun ensureFtsTable(db: SupportSQLiteDatabase, instance: GalleryDatabase?) {
             synchronized(ftsInitLock) {
+                val fts5Available = isFts5CompiledIn(db)
+
+                // 1. Primary lexical index: media_fts
                 var exists = false
                 var usesFts5 = false
                 try {
@@ -146,10 +172,7 @@ abstract class GalleryDatabase : RoomDatabase() {
 
                 if (exists) {
                     instance?.isFts5Supported = usesFts5
-                    return
-                }
-
-                if (isFts5CompiledIn(db)) {
+                } else if (fts5Available) {
                     try {
                         db.execSQL(
                             """
@@ -169,14 +192,57 @@ abstract class GalleryDatabase : RoomDatabase() {
                             """.trimIndent()
                         )
                         instance?.isFts5Supported = true
-                        return
                     } catch (_: Exception) {
-                        // Fall through cleanly to FTS4 if FTS5 module initialization fails unexpectedly
+                        createFts4Table(db)
+                        instance?.isFts5Supported = false
                     }
+                } else {
+                    createFts4Table(db)
+                    instance?.isFts5Supported = false
                 }
 
-                createFts4Table(db)
-                instance?.isFts5Supported = false
+                // 2. Companion fuzzy inverted index: media_fuzzy_fts (phonetics, trigrams, OCR-canonical IDs)
+                var fuzzyExists = false
+                var fuzzyUsesFts5 = false
+                try {
+                    db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='media_fuzzy_fts'").use { c ->
+                        if (c.moveToFirst()) {
+                            fuzzyExists = true
+                            val ddl = c.getString(0).orEmpty().lowercase()
+                            fuzzyUsesFts5 = ddl.contains("fts5")
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+
+                if (fuzzyExists) {
+                    instance?.isFuzzyFts5Supported = fuzzyUsesFts5
+                } else if (fts5Available) {
+                    try {
+                        db.execSQL(
+                            """
+                            CREATE VIRTUAL TABLE IF NOT EXISTS media_fuzzy_fts USING fts5(
+                                media_id UNINDEXED,
+                                moment_id UNINDEXED,
+                                person_exact_tokens,
+                                person_phonetic_tokens,
+                                person_ngram_tokens,
+                                id_exact_tokens,
+                                id_confusable_tokens,
+                                id_ngram_tokens,
+                                tokenize = 'unicode61'
+                            )
+                            """.trimIndent()
+                        )
+                        instance?.isFuzzyFts5Supported = true
+                    } catch (_: Exception) {
+                        createFuzzyFts4Table(db)
+                        instance?.isFuzzyFts5Supported = false
+                    }
+                } else {
+                    createFuzzyFts4Table(db)
+                    instance?.isFuzzyFts5Supported = false
+                }
             }
         }
     }
