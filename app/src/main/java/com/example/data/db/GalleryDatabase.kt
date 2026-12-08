@@ -35,7 +35,7 @@ abstract class GalleryDatabase : RoomDatabase() {
     abstract fun galleryDao(): GalleryDao
 
     @Volatile
-    var isFts5Supported: Boolean = true
+    var isFts5Supported: Boolean = false
 
     companion object {
         private const val DB_NAME = "ai_gallery_pc_only.db"
@@ -89,10 +89,50 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        internal fun isFts5CompiledIn(db: SupportSQLiteDatabase): Boolean {
+            return try {
+                db.query("PRAGMA compile_options").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val opt = cursor.getString(0).orEmpty().trim()
+                        if (opt.equals("ENABLE_FTS5", ignoreCase = true) ||
+                            opt.equals("SQLITE_ENABLE_FTS5", ignoreCase = true)
+                        ) {
+                            return true
+                        }
+                    }
+                }
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        private fun createFts4Table(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts4(
+                    media_id,
+                    moment_id,
+                    place_text,
+                    scene_text,
+                    visual_labels_text,
+                    ocr_text,
+                    transcript_text,
+                    people_text,
+                    memory_note_text,
+                    album_text,
+                    notindexed=media_id,
+                    notindexed=moment_id,
+                    tokenize=unicode61
+                )
+                """.trimIndent()
+            )
+        }
+
         internal fun ensureFtsTable(db: SupportSQLiteDatabase, instance: GalleryDatabase?) {
             synchronized(ftsInitLock) {
                 var exists = false
-                var usesFts5 = true
+                var usesFts5 = false
                 try {
                     db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='media_fts'").use { c ->
                         if (c.moveToFirst()) {
@@ -109,47 +149,34 @@ abstract class GalleryDatabase : RoomDatabase() {
                     return
                 }
 
-                try {
-                    db.execSQL(
-                        """
-                        CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
-                            media_id UNINDEXED,
-                            moment_id UNINDEXED,
-                            place_text,
-                            scene_text,
-                            visual_labels_text,
-                            ocr_text,
-                            transcript_text,
-                            people_text,
-                            memory_note_text,
-                            album_text,
-                            tokenize = 'unicode61'
+                if (isFts5CompiledIn(db)) {
+                    try {
+                        db.execSQL(
+                            """
+                            CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
+                                media_id UNINDEXED,
+                                moment_id UNINDEXED,
+                                place_text,
+                                scene_text,
+                                visual_labels_text,
+                                ocr_text,
+                                transcript_text,
+                                people_text,
+                                memory_note_text,
+                                album_text,
+                                tokenize = 'unicode61'
+                            )
+                            """.trimIndent()
                         )
-                        """.trimIndent()
-                    )
-                    instance?.isFts5Supported = true
-                } catch (_: Exception) {
-                    db.execSQL(
-                        """
-                        CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts4(
-                            media_id,
-                            moment_id,
-                            place_text,
-                            scene_text,
-                            visual_labels_text,
-                            ocr_text,
-                            transcript_text,
-                            people_text,
-                            memory_note_text,
-                            album_text,
-                            notindexed=media_id,
-                            notindexed=moment_id,
-                            tokenize=unicode61
-                        )
-                        """.trimIndent()
-                    )
-                    instance?.isFts5Supported = false
+                        instance?.isFts5Supported = true
+                        return
+                    } catch (_: Exception) {
+                        // Fall through cleanly to FTS4 if FTS5 module initialization fails unexpectedly
+                    }
                 }
+
+                createFts4Table(db)
+                instance?.isFts5Supported = false
             }
         }
     }
