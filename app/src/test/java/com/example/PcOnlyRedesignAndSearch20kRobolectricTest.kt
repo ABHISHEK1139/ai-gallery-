@@ -593,4 +593,68 @@ class PcOnlyRedesignAndSearch20kRobolectricTest {
         assertEquals(1, repository.dao.getCopiesForMedia(dupId).size)
         assertEquals(1, ranker.search("mountain cabin").exactResults.size)
     }
+
+    @Test
+    fun numericAndCodeIdSearch_disablesVectorVisualMatchFallback_andMatchesActualOcrOnly() = runBlocking {
+        val now = repository.nowUtcIso()
+        val idPhotoId = insertMedia(
+            hash = "id_card_match",
+            ocr = "University ID 2300030504 Abhishek Kumar",
+            scene = "Digital student identity card",
+            isScreenshot = true
+        )
+        val unrelatedDocId = insertMedia(
+            hash = "unrelated_infosys_doc",
+            ocr = "Infosys Limited Recruitment Application",
+            scene = "Screenshot of a job application form",
+            isScreenshot = true
+        )
+        val highVec = FloatArray(EmbeddingGemmaEngine.DEFAULT_MRL_DIMS) { if (it == 0) 1f else 0f }
+        for (mid in listOf(idPhotoId, unrelatedDocId)) {
+            repository.dao.upsertEmbedding(
+                MediaEmbeddingEntity(
+                    mediaId = mid,
+                    modality = "image",
+                    dims = highVec.size,
+                    vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(highVec),
+                    updatedAt = now
+                )
+            )
+        }
+        var vectorProviderCalls = 0
+        val ranker = HybridRanker(
+            repository = repository,
+            embeddingEngine = null,
+            queryVectorProvider = {
+                vectorProviderCalls++
+                highVec
+            }
+        )
+
+        // Matching numeric ID must return ONLY the exact OCR photo without calling vector fallback
+        val matched = ranker.search("2300030504", includeScreenshots = true)
+        assertEquals(0, vectorProviderCalls)
+        assertEquals(1, matched.exactResults.size)
+        assertEquals("id_card_match", matched.exactResults.first().timelineItem.item?.fileHash)
+        assertTrue(matched.relatedResults.isEmpty())
+
+        // Missing numeric ID or alphanumeric code must return NO bogus "Visual match" screenshots
+        val missingNum = ranker.search("9999988888", includeScreenshots = true)
+        assertEquals(0, vectorProviderCalls)
+        assertTrue(missingNum.allResults.isEmpty())
+
+        val missingCode = ranker.search("CS23B0099", includeScreenshots = true)
+        assertEquals(0, vectorProviderCalls)
+        assertTrue(missingCode.allResults.isEmpty())
+
+        // Separator-normalized ID ("23000 30504" or "2300-030-504") still matches OCR "2300030504"
+        val formattedMatch = ranker.search("2300-030-504", includeScreenshots = true)
+        assertEquals(0, vectorProviderCalls)
+        assertEquals(1, formattedMatch.exactResults.size)
+        assertEquals("id_card_match", formattedMatch.exactResults.first().timelineItem.item?.fileHash)
+
+        // Rule B: Mixed query ("receipt 9999988888") must NOT match unrelated receipt missing the ID
+        val mixedMissing = ranker.search("application 9999988888", includeScreenshots = true)
+        assertTrue(mixedMissing.allResults.isEmpty())
+    }
 }

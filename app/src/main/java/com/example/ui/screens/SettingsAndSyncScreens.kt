@@ -9,17 +9,23 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -72,9 +78,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -90,12 +98,14 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PcSyncControlCenterScreen(
     viewModel: GalleryViewModel,
     onBack: () -> Unit,
     onChooseAlbums: () -> Unit
 ) {
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val pcSyncUi by viewModel.pcSyncUi.collectAsStateWithLifecycle()
     val pairedPcs by viewModel.pairedPcs.collectAsStateWithLifecycle()
     val syncCounts by viewModel.syncCounts.collectAsStateWithLifecycle()
@@ -104,6 +114,8 @@ fun PcSyncControlCenterScreen(
     val semantic = LocalGallerySemanticColors.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
+    val reducedMotion = prefs.reducedMotionEnabled
 
     var showQrScanner by remember { mutableStateOf(false) }
     var showPinDialog by remember { mutableStateOf(false) }
@@ -140,7 +152,13 @@ fun PcSyncControlCenterScreen(
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
-                Text("PC & Sync", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "PC & Sync",
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     ) { innerPadding ->
@@ -241,25 +259,27 @@ fun PcSyncControlCenterScreen(
                                         if (hasCam) showQrScanner = true
                                         else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                     },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(48.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("pc_sync_scan_qr_button")
                                 ) {
                                     Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Scan QR")
+                                    Text("Scan QR", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                                 OutlinedButton(
                                     onClick = { showPinDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(48.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("pc_sync_enter_pin_button")
                                 ) {
                                     Icon(Icons.Filled.Pin, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Use PIN")
+                                    Text("Use PIN", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         } else {
@@ -270,38 +290,47 @@ fun PcSyncControlCenterScreen(
                                 if (pcSyncUi.isSyncing) {
                                     OutlinedButton(
                                         onClick = { viewModel.pauseSync() },
+                                        contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(48.dp)
+                                            .heightIn(min = 48.dp)
                                             .testTag("pc_sync_pause_button")
                                     ) {
                                         Icon(Icons.Filled.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Pause transfer")
+                                        Text("Pause transfer", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                     }
                                 } else {
                                     Button(
                                         onClick = { viewModel.syncNow(primaryPc.pcId) },
+                                        contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(48.dp)
+                                            .heightIn(min = 48.dp)
                                             .testTag("pc_sync_now_button")
                                     ) {
                                         Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Sync now")
+                                        Text("Sync now", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                                 if (syncCounts.failedCount > 0) {
                                     OutlinedButton(
                                         onClick = { viewModel.retryFailedItems() },
+                                        contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
                                         modifier = Modifier
-                                            .height(48.dp)
+                                            .heightIn(min = 48.dp)
                                             .testTag("pc_sync_retry_failed_button")
                                     ) {
                                         Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Retry (${syncCounts.failedCount})")
+                                        Text(
+                                            "Retry (${syncCounts.failedCount})",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
                             }
@@ -322,14 +351,20 @@ fun PcSyncControlCenterScreen(
                 }
             }
 
-            // 3. Separate Transfer Progress vs 4-Stage PC Analysis Progress
+            // 3. Separate Transfer Progress vs 5-Stage PC Analysis Progress
             if (pcSyncUi.isSyncing || pcSyncUi.uiState in setOf(
                     PcConnectionUiState.TRANSFERRING,
                     PcConnectionUiState.ANALYZING_ON_PC,
-                    PcConnectionUiState.RECEIVING_RESULTS
+                    PcConnectionUiState.RECEIVING_RESULTS,
+                    PcConnectionUiState.CLEANUP_PENDING
                 )
             ) {
-                item {
+                item(key = "pc_sync_progress_card") {
+                    val smoothTransfer by animateFloatAsState(
+                        targetValue = pcSyncUi.transferFraction.coerceIn(0f, 1f),
+                        animationSpec = if (reducedMotion) snap() else tween(260),
+                        label = "pc_transfer_fraction"
+                    )
                     Card(
                         shape = RoundedCornerShape(18.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -339,9 +374,9 @@ fun PcSyncControlCenterScreen(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text("Transfer progress", style = MaterialTheme.typography.titleSmall)
+                            Text("Transfer progress", style = MaterialTheme.typography.titleSmall, maxLines = 1)
                             LinearProgressIndicator(
-                                progress = { pcSyncUi.transferFraction.coerceIn(0f, 1f) },
+                                progress = { smoothTransfer },
                                 modifier = Modifier.fillMaxWidth()
                             )
 
@@ -351,7 +386,13 @@ fun PcSyncControlCenterScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("PC analysis stages", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "PC analysis stages",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
                                 val stageLabel = buildList {
                                     pcSyncUi.currentStage?.takeIf { it.isNotBlank() }?.let { add(it.replace('_', ' ')) }
                                     if (pcSyncUi.activeBatches > 0) {
@@ -359,18 +400,22 @@ fun PcSyncControlCenterScreen(
                                     }
                                 }.joinToString(" · ")
                                 if (stageLabel.isNotBlank()) {
+                                    Spacer(Modifier.width(8.dp))
                                     Text(
                                         text = stageLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
-                            StageProgressRow("People", pcSyncUi.stageProgress.peopleFraction)
-                            StageProgressRow("Scenes", pcSyncUi.stageProgress.scenesFraction)
-                            StageProgressRow("Text", pcSyncUi.stageProgress.textFraction)
-                            StageProgressRow("Subtitles", pcSyncUi.stageProgress.subtitlesFraction)
-                            StageProgressRow("Search index (768D)", pcSyncUi.stageProgress.embeddingsFraction)
+                            StageProgressRow("People", pcSyncUi.stageProgress.peopleFraction, reducedMotion)
+                            StageProgressRow("Scenes", pcSyncUi.stageProgress.scenesFraction, reducedMotion)
+                            StageProgressRow("Text", pcSyncUi.stageProgress.textFraction, reducedMotion)
+                            StageProgressRow("Subtitles", pcSyncUi.stageProgress.subtitlesFraction, reducedMotion)
+                            StageProgressRow("Search index (768D)", pcSyncUi.stageProgress.embeddingsFraction, reducedMotion)
                         }
                     }
                 }
@@ -395,23 +440,32 @@ fun PcSyncControlCenterScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Column {
-                                        Text(host.serviceName, style = MaterialTheme.typography.bodyLarge)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            host.serviceName,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                         Text(
                                             "${host.host}:${host.port}",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                    Spacer(Modifier.width(8.dp))
                                     OutlinedButton(
                                         onClick = {
                                             pinHost = host.host
                                             pinPort = host.port.toString()
                                             pinName = host.serviceName
                                             showPinDialog = true
-                                        }
+                                        },
+                                        modifier = Modifier.heightIn(min = 44.dp)
                                     ) {
-                                        Text("Pair")
+                                        Text("Pair", maxLines = 1, softWrap = false)
                                     }
                                 }
                             }
@@ -461,16 +515,19 @@ fun PcSyncControlCenterScreen(
 
                             HorizontalDivider()
                             Text("Video transfer size", style = MaterialTheme.typography.bodyLarge)
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
                                 FilterChip(
                                     selected = primaryPc.videoUploadMode != "original",
                                     onClick = { viewModel.setVideoUploadMode(primaryPc.pcId, "proxy_720p") },
-                                    label = { Text("Faster 720p copy") }
+                                    label = { Text("Faster 720p copy", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                                 )
                                 FilterChip(
                                     selected = primaryPc.videoUploadMode == "original",
                                     onClick = { viewModel.setVideoUploadMode(primaryPc.pcId, "original") },
-                                    label = { Text("Original video") }
+                                    label = { Text("Original video", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis) }
                                 )
                             }
 
@@ -481,24 +538,26 @@ fun PcSyncControlCenterScreen(
                             ) {
                                 OutlinedButton(
                                     onClick = onChooseAlbums,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .weight(1f)
-                                        .height(48.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("pc_sync_choose_albums_button")
                                 ) {
                                     Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Choose albums")
+                                    Text("Choose albums", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                                 OutlinedButton(
                                     onClick = { viewModel.forgetPc(primaryPc.pcId) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     modifier = Modifier
-                                        .height(48.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("pc_sync_forget_button")
                                 ) {
                                     Icon(Icons.Filled.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))
-                                    Text("Forget")
+                                    Text("Forget", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
@@ -510,14 +569,15 @@ fun PcSyncControlCenterScreen(
             item {
                 OutlinedButton(
                     onClick = { showCompanionSetupDialog = true },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("pc_sync_setup_guide_button")
                 ) {
                     Icon(Icons.Filled.Computer, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("How to set up Home PC Companion")
+                    Text("How to set up Home PC Companion", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -682,50 +742,74 @@ fun PcSyncControlCenterScreen(
 
 @Composable
 private fun SyncCountCard(label: String, count: Int, modifier: Modifier = Modifier) {
+    val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = "$count",
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onSurface
+                style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                style = if (isCompactWidth) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
 }
 
 @Composable
-private fun StageProgressRow(label: String, fraction: Float) {
+private fun StageProgressRow(label: String, fraction: Float, reducedMotion: Boolean = false) {
+    val clamped = fraction.coerceIn(0f, 1f)
+    val smoothFraction by animateFloatAsState(
+        targetValue = clamped,
+        animationSpec = if (reducedMotion) snap() else tween(260),
+        label = "stage_progress_$label"
+    )
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(label, style = MaterialTheme.typography.bodySmall)
             Text(
-                "${(fraction.coerceIn(0f, 1f) * 100).toInt()}%",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "${(clamped * 100).toInt()}%",
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false
             )
         }
         LinearProgressIndicator(
-            progress = { fraction.coerceIn(0f, 1f) },
+            progress = { smoothFraction },
             modifier = Modifier.fillMaxWidth()
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     viewModel: GalleryViewModel,
@@ -762,7 +846,13 @@ fun SettingsScreen(
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
-                Text("Settings", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Settings",
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     ) { innerPadding ->
@@ -851,13 +941,19 @@ fun SettingsScreen(
                                     Text(
                                         "Ready offline (${modelStatus.installedSizeMb} MB)",
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.primary
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
                                     )
+                                    Spacer(Modifier.width(8.dp))
                                     OutlinedButton(
                                         onClick = { viewModel.removeEmbeddingModel() },
-                                        modifier = Modifier.testTag("settings_remove_model_button")
+                                        modifier = Modifier
+                                            .heightIn(min = 44.dp)
+                                            .testTag("settings_remove_model_button")
                                     ) {
-                                        Text("Remove pack")
+                                        Text("Remove pack", maxLines = 1, softWrap = false)
                                     }
                                 }
                             }
@@ -890,16 +986,20 @@ fun SettingsScreen(
                                 }
                                 OutlinedButton(
                                     onClick = { viewModel.downloadEmbeddingModel() },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(48.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("settings_download_model_button")
                                 ) {
                                     Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(8.dp))
                                     Text(
                                         if (modelStatus.lastError != null) "Retry download"
-                                        else "Download semantic query pack"
+                                        else "Download semantic query pack",
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -949,7 +1049,10 @@ fun SettingsScreen(
             item {
                 SettingsSectionCard(title = "Appearance & accessibility") {
                     Text("Theme", style = MaterialTheme.typography.titleSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         AppThemeMode.entries.forEach { mode ->
                             FilterChip(
                                 selected = prefs.themeMode == mode,
@@ -960,7 +1063,9 @@ fun SettingsScreen(
                                             AppThemeMode.SYSTEM -> "System"
                                             AppThemeMode.LIGHT -> "Light"
                                             AppThemeMode.DARK -> "Dark"
-                                        }
+                                        },
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             )
@@ -1112,6 +1217,7 @@ private fun SettingsToggleRow(
     }
 }
 
+@androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
 @Composable
 private fun QrCameraScannerPreview(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,

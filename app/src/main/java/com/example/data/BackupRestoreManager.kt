@@ -52,14 +52,18 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         internal fun parseUtcIsoToEpochMillis(iso: String?): Long? {
             if (iso.isNullOrBlank()) return null
             val trimmed = iso.trim()
-            try {
-                return java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
-            } catch (_: Exception) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                try {
+                    return java.time.OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+                } catch (_: Exception) {
+                }
+                try {
+                    return java.time.Instant.parse(trimmed).toEpochMilli()
+                } catch (_: Exception) {
+                }
             }
-            try {
-                return java.time.Instant.parse(trimmed).toEpochMilli()
-            } catch (_: Exception) {
-            }
+            // Trim sub-millisecond fractional digits (e.g. .123456Z -> .123Z) for SimpleDateFormat on API 24-25
+            val normalizedFrac = trimmed.replace(Regex("""(\.\d{3})\d+"""), "$1")
             val patterns = listOf(
                 "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
                 "yyyy-MM-dd'T'HH:mm:ssXXX",
@@ -74,7 +78,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         timeZone = TimeZone.getTimeZone("UTC")
                         isLenient = false
                     }
-                    val parsed = sdf.parse(trimmed)
+                    val parsed = sdf.parse(normalizedFrac)
                     if (parsed != null) return parsed.time
                 } catch (_: Exception) {
                 }
@@ -336,7 +340,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                 ValidatedCorrection(
                     correctionUuid = corrUuid,
                     fileHash = hash,
-                    segmentTimeSec = obj.optDouble("segment_time_sec", 0.0),
+                    segmentTimeSec = obj.optDouble("segment_time_sec", 0.0).takeIf { it.isFinite() && it >= 0.0 } ?: 0.0,
                     bboxNormJson = bbox,
                     personUuid = optNullableStringStrict(obj, "person_uuid")?.takeIf { it.isNotBlank() },
                     pcPersonId = optNullableStringStrict(obj, "pc_person_id")?.takeIf { it.isNotBlank() },

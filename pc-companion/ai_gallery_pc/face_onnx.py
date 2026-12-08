@@ -28,6 +28,42 @@ def nms(boxes, scores, threshold=0.4):
     return keep
 
 
+def is_plausible_face_geometry(bbox, kps, det_score: float, min_score: float = 0.68) -> bool:
+    if float(det_score) < float(min_score):
+        return False
+    x1, y1, x2, y2 = [float(v) for v in bbox]
+    w, h = x2 - x1, y2 - y1
+    if w < 36 or h < 36 or h <= 1e-6 or not (0.55 <= (w / h) <= 1.65):
+        return False
+    pts = np.asarray(kps, dtype=np.float32)
+    if pts.shape != (5, 2) or not np.all(np.isfinite(pts)):
+        return False
+    le, re_, nose, lm, rm = pts
+    if le[0] >= re_[0] or lm[0] >= rm[0]:
+        return False
+    eye_y = 0.5 * (le[1] + re_[1])
+    mouth_y = 0.5 * (lm[1] + rm[1])
+    if not (eye_y < nose[1] < mouth_y):
+        return False
+    eye_span = float(np.linalg.norm(re_ - le))
+    mouth_span = float(np.linalg.norm(rm - lm))
+    return eye_span >= 0.18 * w and mouth_span >= 0.14 * w
+
+
+def looks_like_flat_graphic_or_cartoon(aligned_bgr_112: np.ndarray) -> bool:
+    if aligned_bgr_112 is None or aligned_bgr_112.size == 0:
+        return True
+    gray = cv2.cvtColor(aligned_bgr_112, cv2.COLOR_BGR2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = cv2.magnitude(gx, gy)
+    flat_ratio = float(np.mean(grad_mag < 3.0))
+    quant = (aligned_bgr_112 // 16).reshape(-1, 3)
+    _, counts = np.unique(quant, axis=0, return_counts=True)
+    top6_share = float(np.sort(counts)[-6:].sum() / max(1, len(quant)))
+    return flat_ratio > 0.62 and top6_share > 0.72
+
+
 class AntelopeFaces:
     def __init__(self, directory, intra_op_threads=None, providers=None):
         import onnxruntime as ort
@@ -63,7 +99,7 @@ class AntelopeFaces:
             for blob in aligned_blobs
         ]
 
-    def get(self, image, should_embed=None):
+    def get(self, image, should_embed=None, min_score=0.68, reject_flat_cartoons=False):
         height, width = image.shape[:2]
         scale = min(640 / width, 640 / height)
         resized = cv2.resize(image, (max(1, int(width * scale)), max(1, int(height * scale))))
@@ -80,7 +116,7 @@ class AntelopeFaces:
             points = np.asarray(outputs[index + 6]).reshape(-1, 10) * stride
             grid = np.stack(np.mgrid[:640 // stride, :640 // stride][::-1], axis=-1).astype(np.float32) * stride
             centers = np.repeat(grid.reshape(-1, 2), 2, axis=0)
-            selected = np.where(score >= 0.65)[0]
+            selected = np.where(score >= min_score)[0]
             for candidate in selected:
                 cx, cy = centers[candidate]
                 left, top, right, bottom = distances[candidate]
@@ -98,22 +134,27 @@ class AntelopeFaces:
         for candidate in keep:
             bbox = boxes[candidate]
             det_score = scores[candidate]
+            kps = landmarks[candidate]
+            if not is_plausible_face_geometry(bbox, kps, det_score, min_score=min_score):
+                continue
             if should_embed is not None:
                 reused_vec = should_embed(bbox, det_score)
                 if reused_vec is not None:
-                    reused_faces.append(SimpleNamespace(bbox=bbox, det_score=det_score, normed_embedding=np.asarray(reused_vec, dtype=np.float32)))
+                    reused_faces.append(SimpleNamespace(bbox=bbox, det_score=det_score, raw_norm=None, normed_embedding=np.asarray(reused_vec, dtype=np.float32)))
                     continue
-            matrix, _ = cv2.estimateAffinePartial2D(np.asarray(landmarks[candidate], dtype=np.float32), destination, method=cv2.LMEDS)
+            matrix, _ = cv2.estimateAffinePartial2D(np.asarray(kps, dtype=np.float32), destination, method=cv2.LMEDS)
             if matrix is None:
                 continue
             aligned = cv2.warpAffine(image, matrix, (112, 112), borderValue=0)
+            if reject_flat_cartoons and looks_like_flat_graphic_or_cartoon(aligned):
+                continue
             tensor = cv2.dnn.blobFromImage(aligned, 1 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True)[0]
             pending_embed.append((bbox, det_score))
             embed_blobs.append(tensor)
         faces = list(reused_faces)
         for (bbox, det_score), vector in zip(pending_embed, self._recognize_batch(embed_blobs)):
-            norm = np.linalg.norm(vector)
-            if vector.size != 512 or not np.isfinite(norm) or norm < 1e-8:
+            raw_norm = float(np.linalg.norm(vector))
+            if vector.size != 512 or not np.isfinite(raw_norm) or raw_norm < 1e-8:
                 raise RuntimeError("ArcFace returned an invalid signature")
-            faces.append(SimpleNamespace(bbox=bbox, det_score=det_score, normed_embedding=vector / norm))
+            faces.append(SimpleNamespace(bbox=bbox, det_score=det_score, raw_norm=raw_norm, normed_embedding=vector / raw_norm))
         return faces

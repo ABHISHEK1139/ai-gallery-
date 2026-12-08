@@ -176,6 +176,14 @@ class PcStore:
             where, args = (" WHERE library=?", (library,)) if library else ("", ())
             return [dict(r) for r in db.execute("SELECT status,stage,count(*) AS count FROM tasks" + where + " GROUP BY status,stage", args)]
 
+    def recover_interrupted_tasks(self):
+        with self.connection() as db:
+            cur = db.execute(
+                "UPDATE tasks SET status='failed', error=COALESCE(error, 'Interrupted by PC restart'), updated=? WHERE status='running'",
+                (time.time(),),
+            )
+            return cur.rowcount
+
     def completed_keys(self, library):
         with self.connection() as db:
             return {(r[0], r[1], r[2]) for r in db.execute("""SELECT t.hash,t.stage,t.signature FROM tasks t
@@ -338,10 +346,19 @@ class PcStore:
                         for pc, ref_vec, _, _ in refs:
                             scores.setdefault(pc, []).append(similarity(vector, ref_vec))
                     # Two views, where available, must support a match; one lucky outlier cannot merge relatives.
+                    is_illustrated = bool(obs.pop("illustrated_scene", False))
+                    raw_norm = obs.get("raw_norm")
+                    quality = float(obs.get("quality", 1.0) or 0.0)
+                    min_cluster_sim = 0.55 if is_illustrated else 0.62
                     ranked = sorted(((sum(sorted(v, reverse=True)[:2]) / min(2, len(v)), pc) for pc, v in scores.items()), reverse=True)
-                    certain = ranked and ranked[0][0] >= 0.62 and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 0.08)
+                    certain = ranked and ranked[0][0] >= min_cluster_sim and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 0.08)
                     if certain and ranked[0][1] in occupied.get(obs.get("timestamp_sec"), set()):
                         certain = False
+                    if not certain:
+                        if is_illustrated:
+                            continue
+                        if raw_norm is not None and (float(raw_norm) < 16.0 or (quality < 0.75 and float(raw_norm) < 18.0)):
+                            continue
                     pc_id = ranked[0][1] if certain else "pcperson_" + uuid.uuid4().hex
                     db.execute("INSERT OR IGNORE INTO people VALUES(?,?,?)", (library, pc_id, model))
                 obs.update(observation_id=obs_id, pc_person_id=pc_id, file_hash=file_hash, face_model_revision=model)
@@ -386,9 +403,15 @@ class PcStore:
 
     def index_text(self, library, file_hash, result, generation):
         text = []
-        for payload in result.get("stage_results", {}).values():
+        for payload in (result.get("stage_results") or {}).values():
+            if not isinstance(payload, dict):
+                continue
             for key in ("captions", "ocr", "utterances"):
-                text.extend(str(v.get("text", v.get("transcript", ""))) for v in payload.get(key, []))
+                text.extend(
+                    str(v.get("text", v.get("transcript", "")))
+                    for v in (payload.get(key) or [])
+                    if isinstance(v, dict)
+                )
         with self.connection() as db:
             current = db.execute("SELECT generation FROM media WHERE library=? AND hash=? AND authorized=1", (library, file_hash)).fetchone()
             if not current or current[0] != generation:

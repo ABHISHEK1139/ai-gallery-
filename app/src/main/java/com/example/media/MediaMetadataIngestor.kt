@@ -270,7 +270,7 @@ class MediaMetadataIngestor(
             val excluded = repository.isBucketExcludedInTx(volumeName, bucketId, albumName)
             val existing = repository.dao.getMediaItemByHash(fileHash)
             val mediaId = if (existing == null) {
-                repository.dao.insertMediaItem(
+                val insertedId = repository.dao.insertMediaItem(
                     MediaItemEntity(
                         fileHash = fileHash,
                         captureTimeRaw = captureTimeRaw,
@@ -292,6 +292,9 @@ class MediaMetadataIngestor(
                         updatedAt = now
                     )
                 )
+                if (insertedId > 0L) insertedId
+                else repository.dao.getMediaItemByHash(fileHash)?.id
+                    ?: throw IllegalStateException("Failed to insert or reload media_item for hash $fileHash")
             } else {
                 val mergedState = when {
                     existing.pcAnalysisState == "excluded" && !excluded -> "pending_pc"

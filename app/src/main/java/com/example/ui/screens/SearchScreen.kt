@@ -145,7 +145,9 @@ fun SearchScreen(
             placeholder = {
                 Text(
                     "Search your memories",
-                    style = MaterialTheme.typography.bodyLarge
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             },
             leadingIcon = {
@@ -376,7 +378,14 @@ fun SearchScreen(
                                             val replaced = query.replace(s.originalToken, s.suggestedText, ignoreCase = true)
                                             viewModel.submitSearchQuery(replaced)
                                         },
-                                        label = { Text("Did you mean \"${s.suggestedText}\"?") }
+                                        label = {
+                                            Text(
+                                                text = "Did you mean \"${s.suggestedText}\"?",
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     )
                                 }
                             }
@@ -405,13 +414,20 @@ fun SearchScreen(
                                     text = "Exact results (${resp.exactResults.size})",
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onBackground,
-                                    modifier = Modifier.testTag("search_exact_header")
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("search_exact_header")
                                 )
                                 if (prefs.showTechnicalSearchDetails) {
+                                    Spacer(Modifier.width(8.dp))
                                     Text(
                                         text = "${resp.elapsedMs}ms · pool ${resp.candidatePoolSize}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
@@ -494,18 +510,33 @@ private fun ParsedFilterChipsRow(
 ) {
     val chips = mutableListOf<Pair<String, String>>()
     parsed.personSlots.forEach { slot ->
-        chips.add("person:${slot.label.lowercase(Locale.US)}" to slot.label)
+        val dropKey = slot.filterKey.ifBlank { "person:${slot.label.lowercase(Locale.US)}" }
+        chips.add(dropKey to "Person: ${slot.label}")
     }
-    parsed.placeFilter?.let { chips.add("place" to "Place: $it") }
+    parsed.excludedPersonSlots.forEach { slot ->
+        val dropKey = slot.filterKey.ifBlank { "exclude_person:${slot.label.lowercase(Locale.US)}" }
+        chips.add(dropKey to "Without: ${slot.label}")
+    }
+    parsed.placeFilter?.let {
+        val dropKey = parsed.placeFilterKey ?: "place:${it.lowercase(Locale.US)}"
+        chips.add(dropKey to "Place: $it")
+    }
     parsed.yearFilter?.let { chips.add("year" to "Year: $it") }
     parsed.monthFilter?.let { chips.add("month" to "Month: $it") }
-    parsed.solarLabel?.let { chips.add("solar" to it) }
+    parsed.dayDateLabel?.let { chips.add("day_date" to "Date: $it") }
+    parsed.seasonHint?.let { chips.add("season" to "Season: $it") }
+    parsed.solarLabel?.let { chips.add("solar" to "Time: $it") }
     parsed.mediaTypeHint?.let {
         chips.add("media_type" to if (it == "video") "Videos" else "Photos")
     }
     if (parsed.explicitlyRequestsScreenshots) {
         chips.add("screenshots" to "Screenshots")
     }
+    val visualSummary = (
+        parsed.semanticEmbeddingQuery
+            ?: parsed.rewrittenVisualQuery
+            ?: parsed.semanticTerms.joinToString(" ")
+        ).trim()
 
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -515,7 +546,14 @@ private fun ParsedFilterChipsRow(
             InputChip(
                 selected = true,
                 onClick = { onDropFilter(key) },
-                label = { Text(label) },
+                label = {
+                    Text(
+                        text = label,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 trailingIcon = {
                     Icon(
                         Icons.Filled.Close,
@@ -526,12 +564,36 @@ private fun ParsedFilterChipsRow(
                 modifier = Modifier.testTag("search_filter_chip_$key")
             )
         }
+        if (visualSummary.isNotEmpty()) {
+            item {
+                FilterChip(
+                    selected = false,
+                    onClick = {},
+                    label = {
+                        Text(
+                            text = "Visual: $visualSummary",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    modifier = Modifier.testTag("search_visual_summary_chip")
+                )
+            }
+        }
         if (!parsed.explicitlyRequestsScreenshots) {
             item {
                 FilterChip(
                     selected = includeScreenshots,
                     onClick = onToggleScreenshots,
-                    label = { Text("Include screenshots") },
+                    label = {
+                        Text(
+                            text = "Include screenshots",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     modifier = Modifier.testTag("search_include_screenshots_chip")
                 )
             }
@@ -600,9 +662,11 @@ private fun SearchResultRowCard(
                                 )
                                 Text(
                                     text = card.matchedTimestampSec?.let { formatTimestampSec(it) }
-                                        ?: formatDurationMs(((media?.durationSec ?: 0.0) * 1000.0).toLong()),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.surface
+                                        ?: formatDurationMs((media.durationSec * 1000.0).toLong()),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -709,7 +773,8 @@ private fun PendingSearchNoticeCard(
             Text(
                 text = "$pendingCount recent items are waiting for PC analysis. Tap to sync.",
                 style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
             )
         }
     }

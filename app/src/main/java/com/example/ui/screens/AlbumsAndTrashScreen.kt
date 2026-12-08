@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -94,32 +95,44 @@ fun AlbumsScreen(
             if (mediaAccessLevel != MediaAccessLevel.FULL) {
                 Button(
                     onClick = onRequestMediaAccess,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("albums_manage_access_button")
                 ) {
                     Icon(Icons.Filled.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (mediaAccessLevel == MediaAccessLevel.LIMITED) "Manage photo access" else "Allow photo access")
+                    Text(
+                        text = if (mediaAccessLevel == MediaAccessLevel.LIMITED) "Manage photo access" else "Allow photo access",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             } else {
                 OutlinedButton(
                     onClick = { viewModel.syncDeviceMediaLibrary(silent = false) },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("albums_refresh_library_button")
                 ) {
                     Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Refresh device albums")
+                    Text(
+                        "Refresh device albums",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
             OutlinedButton(
                 onClick = onConnectFolder,
                 modifier = Modifier
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("albums_connect_folder_button")
             ) {
                 Icon(Icons.Filled.CreateNewFolder, contentDescription = "Connect extra folder", modifier = Modifier.size(18.dp))
@@ -203,7 +216,8 @@ fun AlbumsScreen(
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.weight(1f)
                             ) {
                                 Icon(
                                     Icons.Filled.DeleteOutline,
@@ -213,17 +227,21 @@ fun AlbumsScreen(
                                 Column {
                                     Text(
                                         text = "Recently removed",
-                                        style = MaterialTheme.typography.titleMedium
+                                        style = MaterialTheme.typography.titleMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         text = "${removedItems.size} items hidden from AI Gallery",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
                             TextButton(onClick = onOpenRecentlyRemoved) {
-                                Text("Open")
+                                Text("Open", maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -370,7 +388,9 @@ fun AlbumDetailScreen(
                     Text(
                         text = "${items.size} items · Local browsing always available",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -514,12 +534,19 @@ fun RecentlyRemovedScreen(
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                 }
-                Column {
-                    Text("Recently removed", style = MaterialTheme.typography.titleLarge)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Recently removed",
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Text(
                         "Originals on your phone are never deleted",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -585,19 +612,23 @@ fun RecentlyRemovedScreen(
                                     Text(
                                         text = item.copy.album,
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
+                            Spacer(Modifier.width(8.dp))
                             OutlinedButton(
                                 onClick = { viewModel.restoreRemovedItem(item.copy.mobileUri) },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 modifier = Modifier
-                                    .height(48.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("restore_removed_item_button")
                             ) {
                                 Icon(Icons.Filled.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Restore")
+                                Text("Restore", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                             }
                         }
                     }

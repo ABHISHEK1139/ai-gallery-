@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import java.util.UUID
@@ -57,6 +58,7 @@ class PreferencesRepository(private val context: Context) {
         val DISMISSED_PENDING_BANNER_COUNT = intPreferencesKey("dismissed_pending_banner_count")
         val CONNECTED_FOLDER_URIS = stringSetPreferencesKey("connected_folder_uris")
         val RECENT_SEARCHES_JSON = stringPreferencesKey("recent_searches_json")
+        val PENDING_DELETED_HASHES = stringSetPreferencesKey("pending_deleted_file_hashes")
     }
 
     val preferences: Flow<UserPreferences> = context.galleryDataStore.data.map { prefs ->
@@ -176,6 +178,30 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun clearRecentSearches() {
         context.galleryDataStore.edit { it.remove(Keys.RECENT_SEARCHES_JSON) }
+    }
+
+    suspend fun addPendingDeletedHashes(hashes: Collection<String>) {
+        val clean = hashes.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        if (clean.isEmpty()) return
+        context.galleryDataStore.edit { prefs ->
+            val current = prefs[Keys.PENDING_DELETED_HASHES] ?: emptySet()
+            prefs[Keys.PENDING_DELETED_HASHES] = current + clean
+        }
+    }
+
+    suspend fun removePendingDeletedHashes(hashes: Collection<String>) {
+        val clean = hashes.map { it.trim().lowercase() }.filter { it.isNotBlank() }.toSet()
+        if (clean.isEmpty()) return
+        context.galleryDataStore.edit { prefs ->
+            val current = prefs[Keys.PENDING_DELETED_HASHES] ?: emptySet()
+            val remaining = current - clean
+            if (remaining.isEmpty()) prefs.remove(Keys.PENDING_DELETED_HASHES)
+            else prefs[Keys.PENDING_DELETED_HASHES] = remaining
+        }
+    }
+
+    suspend fun getPendingDeletedHashes(): Set<String> {
+        return context.galleryDataStore.data.first()[Keys.PENDING_DELETED_HASHES] ?: emptySet()
     }
 
     private fun parseRecentSearches(raw: String?): List<String> {

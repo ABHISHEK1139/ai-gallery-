@@ -10,6 +10,7 @@ import com.example.data.db.FtsHit
 import com.example.data.db.PersonEntity
 import com.example.data.db.TimelineMediaItem
 import com.example.data.db.VideoMomentEntity
+import com.example.domain.RelationshipRules
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
@@ -17,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.min
 import kotlin.math.sqrt
 
@@ -39,7 +41,9 @@ data class SearchResponse(
     val elapsedMs: Long,
     val usedFastMetadataPath: Boolean = false,
     val usedVectorRanking: Boolean = false,
-    val candidatePoolSize: Int = 0
+    val candidatePoolSize: Int = 0,
+    val usedSmartRewrite: Boolean = false,
+    val usedRrfFusion: Boolean = true
 ) {
     val allResults: List<SearchMatchCard>
         get() = exactResults + relatedResults
@@ -49,28 +53,29 @@ data class SearchResponse(
  * High-speed 5,000–20,000-item offline hybrid search engine designed for the PC-only AI Gallery.
  *
  * Key architectural guarantees:
- * 1. Structured SQL + Person-slot pre-filtering ALWAYS runs BEFORE FTS and vector Top-K ranking so
- *    matching items inside a filtered slice (e.g. "Mom in 2024") are never truncated by global Top-K.
- * 2. Pure metadata queries ("2024", "screenshots", "videos", "Mom in 2024") take an instant SQL
- *    fast path that skips query embedding inference, vector scans, and FTS entirely.
- * 3. Multi-word queries strictly split full-query matches into [SearchResponse.exactResults] and
- *    partial single-word overlaps into [SearchResponse.relatedResults].
- * 4. Shortlist-only hydration loads full Room entities (copies, faces, moments, notes) ONLY for the
- *    top shortlisted items rather than allocating 20,000 objects in memory.
- * 5. LRU query-vector and result caches invalidate automatically via [GalleryRepository.libraryRevision].
+ * 1. Two-speed execution: instant FTS + EmbeddingGemma 2 / SQL fast path while typing, plus optional
+ *    on-device [QueryRewriter] JSON expansion on submitted natural-language queries (4+ words).
+ * 2. Hard gates apply strictly to access/screenshots, pure metadata queries, and explicit IDs.
+ * 3. Descriptive queries fuse 4 lanes (People, EXIF/Geo/Season Metadata, Lexical FTS/Typos, and
+ *    EmbeddingGemma 2 Semantic max(img, caption)) using Reciprocal Rank Fusion (RRF), keeping
+ *    exact metadata hits in [SearchResponse.exactResults] while soft off-filter matches degrade
+ *    gracefully into [SearchResponse.relatedResults] instead of returning 0 results.
+ * 4. Shortlist-only hydration loads full Room entities ONLY for the top shortlisted candidates.
  */
 class HybridRanker(
     private val repository: GalleryRepository,
     private val embeddingEngine: EmbeddingGemmaEngine? = null,
     private val queryParser: QueryParser = QueryParser(),
-    private val queryVectorProvider: (suspend (String) -> FloatArray?)? = null
+    private val queryVectorProvider: (suspend (String) -> FloatArray?)? = null,
+    private val queryRewriter: QueryRewriter? = null
 ) {
 
     private data class SearchCacheKey(
         val normalizedQuery: String,
         val includeScreenshots: Boolean,
         val droppedFilters: Set<String>,
-        val libraryRevision: Long
+        val libraryRevision: Long,
+        val allowSmartRewrite: Boolean
     )
 
     private val queryVectorCache = object : LinkedHashMap<String, FloatArray>(32, 0.75f, true) {
@@ -98,7 +103,8 @@ class HybridRanker(
         rawQuery: String,
         includeScreenshots: Boolean = false,
         droppedFilterKeys: Set<String> = emptySet(),
-        maxResults: Int = DEFAULT_MAX_RESULTS
+        maxResults: Int = DEFAULT_MAX_RESULTS,
+        allowSmartRewrite: Boolean = false
     ): SearchResponse = withContext(Dispatchers.IO) {
         val startMs = SystemClock.elapsedRealtime()
         val trimmed = rawQuery.trim()
@@ -107,7 +113,8 @@ class HybridRanker(
             normalizedQuery = trimmed.lowercase(Locale.US),
             includeScreenshots = includeScreenshots,
             droppedFilters = droppedFilterKeys,
-            libraryRevision = revision
+            libraryRevision = revision,
+            allowSmartRewrite = allowSmartRewrite
         )
 
         if (trimmed.isNotEmpty()) {
@@ -121,7 +128,7 @@ class HybridRanker(
         val people = repository.dao.getAllPeople()
         val places = repository.dao.getDistinctPlaces()
         val pendingPcCount = repository.dao.countPendingPcItems()
-        val parsed = queryParser.parse(trimmed, people, places, droppedFilterKeys)
+        var parsed = queryParser.parse(trimmed, people, places, droppedFilterKeys)
 
         if (trimmed.isEmpty()) {
             val emptyResp = SearchResponse(
@@ -136,12 +143,42 @@ class HybridRanker(
 
         coroutineContext.ensureActive()
 
-        // 1. Structured SQL candidate pre-filter (runs BEFORE FTS & vector Top-K)
-        val onlyScreenshotsInt = if (parsed.explicitlyRequestsScreenshots) 1 else 0
-        val includeScreenshotsInt = if (includeScreenshots || parsed.explicitlyRequestsScreenshots) 1 else 0
+        val initialTokens = QueryParser.tokenize(trimmed)
+        var usedSmartRewrite = false
+        var rewriteExactCodes: List<String> = emptyList()
+        if (allowSmartRewrite &&
+            queryRewriter != null &&
+            initialTokens.size >= 4 &&
+            !parsed.isPureMetadataQuery &&
+            !IdentifierQueryClassifier.analyze(trimmed).isPureIdentifierQuery
+        ) {
+            val rewritten = withTimeoutOrNull(SMART_REWRITE_TIMEOUT_MS) {
+                try {
+                    queryRewriter.rewrite(trimmed)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (rewritten != null) {
+                parsed = queryParser.applyRewrite(parsed, rewritten, people, places, droppedFilterKeys)
+                val normalizedRaw = IdentifierQueryClassifier.normalizeCode(trimmed)
+                rewriteExactCodes = rewritten.exactCodes
+                    .map { IdentifierQueryClassifier.normalizeCode(it) }
+                    .filter { code ->
+                        code.length >= 5 &&
+                            normalizedRaw.contains(code) &&
+                            IdentifierQueryClassifier.analyze(code).identifierTokens.isNotEmpty()
+                    }
+                usedSmartRewrite = true
+            }
+        }
+
+        // 1. Structured SQL candidate retrieval
+        val onlyScreenshotsInt = if (parsed.explicitlyRequestsScreenshots && !parsed.explicitlyExcludesScreenshots) 1 else 0
+        val includeScreenshotsInt = if (!parsed.explicitlyExcludesScreenshots && (includeScreenshots || parsed.explicitlyRequestsScreenshots)) 1 else 0
         val monthPattern = parsed.monthFilter?.let { "%02d".format(Locale.US, it) }
 
-        var sqlCandidates = repository.dao.queryStructuredCandidates(
+        val sqlCandidates = repository.dao.queryStructuredCandidates(
             mediaType = parsed.mediaTypeHint,
             onlyScreenshots = onlyScreenshotsInt,
             includeScreenshots = includeScreenshotsInt,
@@ -150,35 +187,65 @@ class HybridRanker(
             placeLower = parsed.placeFilter?.lowercase(Locale.US)
         )
 
-        if (parsed.solarPhases.isNotEmpty()) {
-            sqlCandidates = sqlCandidates.filter { it.solarPhase in parsed.solarPhases }
+        val solarTextHints = parsed.solarKeywords.map { it.lowercase(Locale.US) }
+        fun matchesSolarRow(row: CandidateMediaRow): Boolean {
+            if (parsed.solarPhases.isEmpty()) return true
+            if (row.solarPhase in parsed.solarPhases) return true
+            if (solarTextHints.isEmpty()) return false
+            val txt = "${row.sceneDescription} ${row.visualLabels} ${row.moodTags} ${row.ocrText}".lowercase(Locale.US)
+            return solarTextHints.any { kw -> txt.contains(kw) }
         }
 
-        val sqlCandidateMap = LinkedHashMap<Long, CandidateMediaRow>(sqlCandidates.size)
-        for (row in sqlCandidates) {
+        val strictSqlCandidates = if (parsed.solarPhases.isNotEmpty()) {
+            sqlCandidates.filter { matchesSolarRow(it) }
+        } else sqlCandidates
+
+        val strictSqlIds = strictSqlCandidates.mapTo(HashSet(strictSqlCandidates.size)) { it.id }
+        val sqlCandidateMap = LinkedHashMap<Long, CandidateMediaRow>(strictSqlCandidates.size)
+        for (row in strictSqlCandidates) {
             sqlCandidateMap[row.id] = row
         }
 
-        // 2. Person-slot pre-filter intersection (and partial union fallback for Related results)
+        // 2. Person-slot membership lookup (supports strict intersection + soft/partial fallback)
+        val mediaIdToMatchedSlotCount = mutableMapOf<Long, Int>()
+        val mediaIdToMatchedExactSlotCount = mutableMapOf<Long, Int>()
         var exactCandidateMap: Map<Long, CandidateMediaRow> = sqlCandidateMap
         var partialPersonMap: Map<Long, CandidateMediaRow> = emptyMap()
-        if (parsed.personSlots.isNotEmpty() && sqlCandidateMap.isNotEmpty()) {
+        var strictPersonIds: Set<Long>? = null
+        if (parsed.personSlots.isNotEmpty()) {
             var intersectedIds: Set<Long>? = null
             val unionIds = mutableSetOf<Long>()
             for (slot in parsed.personSlots) {
                 val idsForSlot = repository.dao.getMediaIdsForAnyPerson(slot.matchedPersonIds.toList()).toSet()
                 unionIds.addAll(idsForSlot)
+                for (id in idsForSlot) {
+                    mediaIdToMatchedSlotCount[id] = (mediaIdToMatchedSlotCount[id] ?: 0) + 1
+                    if (!slot.isFuzzyMatch) {
+                        mediaIdToMatchedExactSlotCount[id] = (mediaIdToMatchedExactSlotCount[id] ?: 0) + 1
+                    }
+                }
                 intersectedIds = if (intersectedIds == null) idsForSlot else (intersectedIds intersect idsForSlot)
             }
             val strictIds = intersectedIds.orEmpty()
+            strictPersonIds = strictIds
             exactCandidateMap = sqlCandidateMap.filterKeys { it in strictIds }
-            if (parsed.personSlots.size > 1) {
-                val partialIds = unionIds - strictIds
-                if (partialIds.isNotEmpty()) {
-                    partialPersonMap = sqlCandidateMap.filterKeys { it in partialIds }
-                }
+            val partialIds = unionIds - strictIds
+            if (partialIds.isNotEmpty() && sqlCandidateMap.isNotEmpty()) {
+                partialPersonMap = sqlCandidateMap.filterKeys { it in partialIds }
             }
         }
+
+        val excludedPersonMediaIds: Set<Long> = if (parsed.excludedPersonSlots.isNotEmpty()) {
+            val excluded = HashSet<Long>()
+            for (slot in parsed.excludedPersonSlots) {
+                excluded.addAll(repository.dao.getMediaIdsForAnyPerson(slot.matchedPersonIds.toList()))
+            }
+            exactCandidateMap = exactCandidateMap.filterKeys { it !in excluded }
+            if (partialPersonMap.isNotEmpty()) {
+                partialPersonMap = partialPersonMap.filterKeys { it !in excluded }
+            }
+            excluded
+        } else emptySet()
 
         coroutineContext.ensureActive()
 
@@ -229,50 +296,135 @@ class HybridRanker(
                 elapsedMs = elapsed,
                 usedFastMetadataPath = true,
                 usedVectorRanking = false,
-                candidatePoolSize = exactCandidateMap.size
+                candidatePoolSize = exactCandidateMap.size,
+                usedSmartRewrite = usedSmartRewrite,
+                usedRrfFusion = false
             )
             synchronized(resultCache) { resultCache[cacheKey] = response }
             return@withContext response
         }
 
-        // 4. Candidate-scoped FTS5/FTS4 lexical search
+        // 4. Lexical FTS5/FTS4 + Identifier classification + Soft visible pool for RRF
         val primaryTerms = parsed.semanticTerms
             .map { it.trim().lowercase(Locale.US) }
             .filter { it.length >= 2 }
             .distinct()
-        val ftsTerms = (parsed.semanticTerms + parsed.expandedActionHints).distinct()
-        val scopeCandidateIds = if (parsed.hasStructuredFilters) exactCandidateMap.keys else null
+        val idAnalysis = IdentifierQueryClassifier.analyze(trimmed).let { baseId ->
+            if (rewriteExactCodes.isEmpty()) baseId
+            else {
+                val mergedCodes = (baseId.identifierTokens + rewriteExactCodes.map { IdentifierQueryClassifier.normalizeCode(it) })
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                baseId.copy(identifierTokens = mergedCodes)
+            }
+        }
+        val allowVisualVectorFallback = !idAnalysis.isPureIdentifierQuery
+        val primaryStems = primaryTerms.associateWith { stemSearchTerm(it) }
+        val ftsTerms = (parsed.semanticTerms + primaryStems.values + parsed.expandedActionHints)
+            .filter { it.length >= 2 }
+            .distinct()
+
+        // Hard gates apply ONLY to explicit IDs & access/screenshot visibility; structured metadata
+        // acts as an Exact/Soft tier inside descriptive search so off-season/off-place/off-solar
+        // queries degrade gracefully instead of returning 0 results.
+        val useSoftGlobalDescriptivePool = parsed.hasStructuredFilters &&
+            primaryTerms.isNotEmpty() &&
+            idAnalysis.identifierTokens.isEmpty()
+
+        val searchCandidateMap: Map<Long, CandidateMediaRow> = if (useSoftGlobalDescriptivePool) {
+            val allVisible = repository.dao.queryStructuredCandidates(
+                mediaType = null,
+                onlyScreenshots = onlyScreenshotsInt,
+                includeScreenshots = includeScreenshotsInt,
+                yearPrefix = null,
+                monthPattern = null,
+                placeLower = null
+            )
+            LinkedHashMap<Long, CandidateMediaRow>(allVisible.size).apply {
+                for (row in allVisible) put(row.id, row)
+            }
+        } else {
+            exactCandidateMap
+        }
+
+        val scopeCandidateIds = if (parsed.hasStructuredFilters && !useSoftGlobalDescriptivePool) {
+            exactCandidateMap.keys
+        } else null
 
         val ftsHitsByMedia = LinkedHashMap<Long, FtsHit>()
-        if (ftsTerms.isNotEmpty() && exactCandidateMap.isNotEmpty()) {
+        if (ftsTerms.isNotEmpty() && searchCandidateMap.isNotEmpty()) {
             val rawHits = repository.ftsManager.search(
                 rawTerms = ftsTerms,
                 limit = 400,
                 candidateIds = scopeCandidateIds
             )
             for (hit in rawHits) {
-                if (hit.mediaId !in exactCandidateMap) continue
+                if (hit.mediaId !in searchCandidateMap) continue
                 val existing = ftsHitsByMedia[hit.mediaId]
                 if (existing == null || hit.bm25Score < existing.bm25Score) {
                     ftsHitsByMedia[hit.mediaId] = hit
+                }
+            }
+
+            // Zero-LLM O(log N) prefix typo recovery for 5k-20k libraries: when exact/stem FTS returns
+            // very few hits on >=4-char terms (e.g. "caek", "chikcen", "birtday"), pull prefix buckets
+            // via FTS B-tree and let Kotlin Damerau-Levenshtein verify cleanly.
+            if (ftsHitsByMedia.size < 5 && idAnalysis.identifierTokens.isEmpty() && primaryTerms.any { it.length >= 4 }) {
+                val typoPrefixProbes = primaryTerms
+                    .filter { it.length >= 4 }
+                    .flatMap { term ->
+                        if (term.length >= 5) {
+                            listOf(
+                                term.take(3),
+                                term.first().toString() + term.drop(2).take(2),
+                                "${term[1]}${term[0]}${term[2]}"
+                            )
+                        } else {
+                            listOf(
+                                term.take(2),
+                                "${term[1]}${term[0]}"
+                            )
+                        }
+                    }
+                    .map { it.trim() }
+                    .filter { it.length >= 2 }
+                    .distinct()
+                if (typoPrefixProbes.isNotEmpty()) {
+                    val typoBucketHits = repository.ftsManager.search(
+                        rawTerms = typoPrefixProbes,
+                        limit = 160,
+                        candidateIds = scopeCandidateIds
+                    )
+                    for (hit in typoBucketHits) {
+                        if (hit.mediaId !in searchCandidateMap) continue
+                        val existing = ftsHitsByMedia[hit.mediaId]
+                        if (existing == null || hit.bm25Score < existing.bm25Score) {
+                            ftsHitsByMedia[hit.mediaId] = hit
+                        }
+                    }
                 }
             }
         }
 
         coroutineContext.ensureActive()
 
-        // 5. Candidate-scoped semantic vector scoring (runs ONLY inside exactCandidateMap)
+        // 5. Semantic vector scoring across EmbeddingGemma 2 image + video_frame + text vectors
         val vectorMatches = mutableMapOf<Long, VectorHit>()
         var usedVectorRanking = false
-        if (primaryTerms.isNotEmpty() && exactCandidateMap.isNotEmpty()) {
-            val semanticQueryText = primaryTerms.joinToString(" ")
+        if ((primaryTerms.isNotEmpty() || !parsed.semanticEmbeddingQuery.isNullOrBlank()) &&
+            searchCandidateMap.isNotEmpty() &&
+            allowVisualVectorFallback
+        ) {
+            val semanticQueryText = parsed.semanticEmbeddingQuery
+                ?: parsed.rewrittenVisualQuery
+                ?: primaryTerms.joinToString(" ")
             val queryVec = resolveQueryVector(semanticQueryText)
             if (queryVec != null && queryVec.isNotEmpty()) {
                 usedVectorRanking = true
                 scoreVectorsWithinCandidates(
                     queryVec = queryVec,
-                    candidateIds = exactCandidateMap.keys,
-                    hasStructuredFilters = parsed.hasStructuredFilters,
+                    candidateIds = searchCandidateMap.keys,
+                    hasStructuredFilters = parsed.hasStructuredFilters && !useSoftGlobalDescriptivePool,
                     outMap = vectorMatches
                 )
             }
@@ -280,18 +432,40 @@ class HybridRanker(
 
         coroutineContext.ensureActive()
 
+        // Adaptive noise floor for dense real-world EmbeddingGemma 2 isotropic spaces (where unrelated
+        // photos sit around ~0.58-0.63 cosine while true semantic hits score >= ~0.69-0.76).
+        val adaptiveVectorFloor: Float = run {
+            if (vectorMatches.size < 20) {
+                MIN_RELATED_VECTOR_SIM
+            } else {
+                val sortedSims = vectorMatches.values.map { it.similarity }.sorted()
+                val medianSim = sortedSims[sortedSims.size / 2]
+                if (medianSim >= 0.45f) maxOf(MIN_RELATED_VECTOR_SIM, medianSim + 0.07f)
+                else MIN_RELATED_VECTOR_SIM
+            }
+        }
+
         // 6. Build bounded evaluation shortlist (never hydrating all 20,000 items!)
         val shortlistIds = LinkedHashSet<Long>()
+        shortlistIds.addAll(exactCandidateMap.keys.take(120))
         shortlistIds.addAll(ftsHitsByMedia.keys)
+        if (idAnalysis.identifierTokens.isNotEmpty()) {
+            for (row in searchCandidateMap.values) {
+                val hay = IdentifierQueryClassifier.normalizeCode(
+                    "${row.ocrText} ${row.sceneDescription} ${row.visualLabels} ${row.placeName.orEmpty()} ${row.fileHash}"
+                )
+                if (idAnalysis.identifierTokens.all { hay.contains(it) }) {
+                    shortlistIds.add(row.id)
+                }
+            }
+        }
         vectorMatches.entries
             .sortedByDescending { it.value.similarity }
             .take(VECTOR_SHORTLIST_LIMIT)
             .forEach { shortlistIds.add(it.key) }
 
-        // If structured filters narrowed pool tightly (<= 200 items), also inspect remaining candidates
-        // for substring/label/note coverage (handles hyphenated or short words FTS might miss)
-        if (exactCandidateMap.size <= 200) {
-            shortlistIds.addAll(exactCandidateMap.keys)
+        if (searchCandidateMap.size <= 200) {
+            shortlistIds.addAll(searchCandidateMap.keys)
         }
 
         val shortlistList = shortlistIds.take(EVALUATION_SHORTLIST_CAP)
@@ -301,17 +475,37 @@ class HybridRanker(
             shortlistList.chunked(500).flatMap { repository.dao.getMomentsForMediaIds(it) }.groupBy { it.mediaId }
         } else emptyMap()
 
-        val shortlistHashes = shortlistList.mapNotNull { exactCandidateMap[it]?.fileHash }.distinct()
+        val shortlistHashes = shortlistList.mapNotNull { searchCandidateMap[it]?.fileHash }.distinct()
         val notesByHash = if (shortlistHashes.isNotEmpty()) {
             shortlistHashes.chunked(500).flatMap { repository.dao.getMemoryNotesForHashes(it) }.associateBy { it.fileHash }
         } else emptyMap()
 
-        // 7. Score every shortlisted candidate and enforce strict Exact vs Related separation
-        val exactScored = mutableListOf<ScoredCandidate>()
-        val relatedScored = mutableListOf<ScoredCandidate>()
+        // 7. Evaluate 4 signals per shortlisted candidate and prepare for 4-lane RRF
+        data class CandidateEval(
+            val mediaId: Long,
+            val isExact: Boolean,
+            val vecSim: Float,
+            val matchedPrimaryCount: Int,
+            val matchedSynonymCount: Int,
+            val fuzzyMatchedTerms: Int,
+            val bestMomentId: Long?,
+            val matchedTranscript: Boolean,
+            val matchedOcr: Boolean,
+            val matchedNote: Boolean,
+            val matchedScene: Boolean,
+            val matchedScreenshot: Boolean,
+            val peopleSignal: Double,
+            val metadataSignal: Double,
+            val lexicalSignal: Double,
+            val ftsBm25Abs: Double
+        )
+
+        val evals = ArrayList<CandidateEval>(shortlistList.size)
+        val expectedMonthSuffix = parsed.monthFilter?.let { "-%02d".format(Locale.US, it) }
 
         for (mediaId in shortlistList) {
-            val row = exactCandidateMap[mediaId] ?: continue
+            if (mediaId in excludedPersonMediaIds) continue
+            val row = searchCandidateMap[mediaId] ?: continue
             val fts = ftsHitsByMedia[mediaId]
             val vec = vectorMatches[mediaId]
             val moments = momentsByMedia[mediaId].orEmpty()
@@ -333,42 +527,112 @@ class HybridRanker(
             }
             val fullSearchableText = "$sceneLower $labelsLower $ocrLower $moodLower $placeLower $noteLower $allMomentsText"
 
-            val matchedPrimaryCount = primaryTerms.count { term -> fullSearchableText.contains(term) }
+            val matchedPrimaryCount = if (idAnalysis.identifierTokens.isEmpty()) {
+                primaryTerms.count { term ->
+                    val stem = primaryStems[term] ?: term
+                    matchesLexicalTermOrSynonym(fullSearchableText, term, stem)
+                }
+            } else {
+                val fullNorm = IdentifierQueryClassifier.normalizeCode("$fullSearchableText ${row.fileHash}")
+                if (!idAnalysis.identifierTokens.all { fullNorm.contains(it) }) continue
+                primaryTerms.count { term ->
+                    val stem = primaryStems[term] ?: term
+                    matchesLexicalTermOrSynonym(fullSearchableText, term, stem) ||
+                        fullNorm.contains(IdentifierQueryClassifier.normalizeCode(term))
+                }
+            }
             val matchedSynonymCount = parsed.expandedActionHints.count { hint ->
                 fullSearchableText.contains(hint.lowercase(Locale.US))
             }
+            val fuzzyMatchedTerms = if (
+                matchedPrimaryCount < primaryTerms.size &&
+                idAnalysis.identifierTokens.isEmpty() &&
+                primaryTerms.any { it.length >= 4 }
+            ) {
+                val candidateWords = TOKEN_SPLIT_RE.split(fullSearchableText).filter { it.length >= 4 }.distinct()
+                primaryTerms.count { term ->
+                    val stem = primaryStems[term] ?: term
+                    term.length >= 4 &&
+                        !matchesLexicalTermOrSynonym(fullSearchableText, term, stem) &&
+                        candidateWords.any { w -> isSafeTypoMatch(term, w) }
+                }
+            } else 0
 
-            val vecSim = vec?.similarity ?: 0f
+            val vecSim = if (allowVisualVectorFallback) {
+                val rawSim = vec?.similarity ?: 0f
+                if (rawSim >= adaptiveVectorFloor) rawSim else 0f
+            } else 0f
             val matchedTranscript = (fts?.matchedTranscript == true) ||
                 moments.any { m ->
                     val t = m.transcript.orEmpty().lowercase(Locale.US)
-                    t.isNotBlank() && primaryTerms.any { t.contains(it) }
+                    t.isNotBlank() && primaryTerms.any { matchesLexicalTerm(t, it, primaryStems[it] ?: it) }
                 }
-            val matchedOcr = (fts?.matchedOcr == true) || primaryTerms.any { ocrLower.contains(it) }
-            val matchedNote = (fts?.matchedNote == true) || primaryTerms.any { noteLower.contains(it) }
+            val ocrNorm = if (idAnalysis.identifierTokens.isNotEmpty()) IdentifierQueryClassifier.normalizeCode(ocrLower) else ""
+            val noteNorm = if (idAnalysis.identifierTokens.isNotEmpty()) IdentifierQueryClassifier.normalizeCode(noteLower) else ""
+            val sceneNorm = if (idAnalysis.identifierTokens.isNotEmpty()) IdentifierQueryClassifier.normalizeCode("$sceneLower $labelsLower") else ""
+            val matchedOcr = (fts?.matchedOcr == true) || primaryTerms.any { term ->
+                val stem = primaryStems[term] ?: term
+                matchesLexicalTerm(ocrLower, term, stem) || (ocrNorm.isNotEmpty() && ocrNorm.contains(IdentifierQueryClassifier.normalizeCode(term)))
+            }
+            val matchedNote = (fts?.matchedNote == true) || primaryTerms.any { term ->
+                val stem = primaryStems[term] ?: term
+                matchesLexicalTerm(noteLower, term, stem) || (noteNorm.isNotEmpty() && noteNorm.contains(IdentifierQueryClassifier.normalizeCode(term)))
+            }
             val matchedScene = (fts?.matchedSceneOrLabels == true) ||
-                primaryTerms.any { sceneLower.contains(it) || labelsLower.contains(it) }
+                primaryTerms.any { term ->
+                    val stem = primaryStems[term] ?: term
+                    matchesLexicalTerm(sceneLower, term, stem) || matchesLexicalTerm(labelsLower, term, stem) ||
+                        (sceneNorm.isNotEmpty() && sceneNorm.contains(IdentifierQueryClassifier.normalizeCode(term)))
+                }
             val matchedScreenshot = parsed.explicitlyRequestsScreenshots && row.isScreenshot
 
+            val personMatchedSlots = mediaIdToMatchedSlotCount[mediaId] ?: 0
+            val exactPersonSlots = mediaIdToMatchedExactSlotCount[mediaId] ?: 0
+            val matchesAllPeople = parsed.personSlots.isEmpty() || (strictPersonIds != null && mediaId in strictPersonIds)
+
+            val bestDate = (row.capturedAtUtc ?: row.captureDateOnly).orEmpty()
+            val matchesYear = parsed.yearFilter == null || bestDate.startsWith(parsed.yearFilter.toString())
+            val isRealCaptureDate = row.captureTimeSource !in setOf("album_year", "album_year_approx")
+            val itemMonth = if (isRealCaptureDate && bestDate.length >= 7) {
+                bestDate.substring(5, 7).toIntOrNull()
+            } else null
+            val matchesMonth = parsed.monthFilter == null || (isRealCaptureDate && expectedMonthSuffix != null && bestDate.length >= 7 && bestDate.substring(4, 7) == expectedMonthSuffix)
+            val matchesDayDate = parsed.dayDateFilter != null && isRealCaptureDate && bestDate.startsWith(parsed.dayDateFilter)
+            val matchesSeasonExif = parsed.seasonMonths.isNotEmpty() && itemMonth != null && itemMonth in parsed.seasonMonths
+            val parsedPlaceLower = parsed.placeFilter?.lowercase(Locale.US)
+            val matchesPlace = parsedPlaceLower == null ||
+                (mediaId in strictSqlIds) ||
+                placeLower.contains(parsedPlaceLower)
+            val matchesMediaType = parsed.mediaTypeHint == null || row.mediaType == parsed.mediaTypeHint
+            val matchesSolar = matchesSolarRow(row)
+
             // Skip completely unrelated candidates
-            val hasAnySignal = matchedPrimaryCount > 0 ||
+            val hasDescriptiveSignal = matchedPrimaryCount > 0 ||
                 matchedSynonymCount > 0 ||
-                vecSim >= MIN_RELATED_VECTOR_SIM ||
+                fuzzyMatchedTerms > 0 ||
+                vecSim > 0f
+            val hasAnySignal = hasDescriptiveSignal ||
                 matchedScreenshot ||
                 (primaryTerms.isEmpty() && parsed.hasStructuredFilters)
             if (!hasAnySignal) continue
 
-            // Strict Exact vs Related rule (fixes Bug 2: partial single-word match never pollutes Exact results)
-            val isExact = when {
+            // Off-filter descriptive hits remain in Related when explicit Year/Month/Place/Person/Solar
+            // doesn't match (so zero-result bugs are eliminated while exactResults stays high-precision).
+            val matchesStrictFilters = matchesAllPeople && matchesYear && matchesMonth && matchesPlace && matchesMediaType && matchesSolar
+            val lexicalIsExact = when {
                 primaryTerms.isEmpty() -> true
                 primaryTerms.size == 1 ->
                     matchedPrimaryCount == 1 || vecSim >= SINGLE_TERM_VECTOR_EXACT_SIM
+                primaryTerms.size >= 4 ->
+                    matchedPrimaryCount == primaryTerms.size ||
+                        (matchedPrimaryCount >= 3 && matchedPrimaryCount.toDouble() / primaryTerms.size.toDouble() >= 0.65) ||
+                        (vecSim >= MULTI_TERM_VECTOR_EXACT_SIM && (matchedPrimaryCount >= 1 || fullSearchableText.isBlank()))
                 else ->
                     matchedPrimaryCount == primaryTerms.size ||
                         (vecSim >= MULTI_TERM_VECTOR_EXACT_SIM && (matchedPrimaryCount >= 1 || fullSearchableText.isBlank()))
             }
+            val isExact = matchesStrictFilters && lexicalIsExact
 
-            // Pick best video moment ID if any moment specifically matched
             val bestMomentId: Long? = run {
                 val lexicalBest = moments
                     .mapNotNull { m ->
@@ -382,50 +646,115 @@ class HybridRanker(
                 lexicalBest ?: fts?.momentId ?: vec?.momentId
             }
 
-            // Composite ranking score: prioritize lexical term coverage over pure vector-only noise
-            val coverageRatio = if (primaryTerms.isEmpty()) 1.0 else matchedPrimaryCount.toDouble() / primaryTerms.size.toDouble()
-            val ftsBonus = if (fts != null) 2.5 / (1.0 + kotlin.math.abs(fts.bm25Score).coerceAtMost(20.0) * 0.1) else 0.0
-            val vectorWeight = if (primaryTerms.isNotEmpty() && matchedPrimaryCount == 0 && fullSearchableText.isNotBlank()) {
-                5.5
-            } else {
-                7.0
-            }
-            val vectorBonus = if (vecSim > 0f) vecSim * vectorWeight else 0.0
-            val fieldBonus = (if (matchedTranscript) 2.2 else 0.0) +
+            val peopleSignal = if (personMatchedSlots > 0) {
+                (exactPersonSlots * 2.0) + (personMatchedSlots * 1.0) + if (matchesAllPeople) 3.0 else 0.0
+            } else 0.0
+
+            var metadataSignal = 0.0
+            if (parsed.yearFilter != null && matchesYear) metadataSignal += 2.0
+            if (parsed.softYearBoost != null && bestDate.startsWith(parsed.softYearBoost.toString())) metadataSignal += 2.0
+            if (parsed.monthFilter != null && matchesMonth) metadataSignal += 2.2
+            if (matchesDayDate) metadataSignal += 2.6
+            if (parsed.placeFilter != null && matchesPlace) metadataSignal += 2.5
+            if (parsed.mediaTypeHint != null && matchesMediaType) metadataSignal += 1.5
+            if (parsed.solarPhases.isNotEmpty() && matchesSolar) metadataSignal += 1.2
+            if (matchesSeasonExif) metadataSignal += 1.8
+            if (matchedScreenshot) metadataSignal += 1.5
+
+            val coverageRatio = if (primaryTerms.isEmpty()) 0.0 else matchedPrimaryCount.toDouble() / primaryTerms.size.toDouble()
+            val ftsBm25Abs = if (fts != null) kotlin.math.abs(fts.bm25Score).coerceAtMost(30.0) else 0.0
+            val fieldWeight = (if (matchedTranscript) 2.2 else 0.0) +
                 (if (matchedNote) 1.8 else 0.0) +
                 (if (matchedScene) 1.5 else 0.0) +
                 (if (matchedOcr) 1.2 else 0.0) +
-                (if (matchedScreenshot) 1.5 else 0.0) +
-                (if (matchedSynonymCount > 0) 0.8 else 0.0)
-            val structuredBonus = (parsed.personSlots.size * 1.5) +
-                (if (parsed.placeFilter != null) 1.0 else 0.0) +
-                (if (parsed.yearFilter != null) 0.5 else 0.0)
-            val totalScore = (coverageRatio * 10.0) + ftsBonus + vectorBonus + fieldBonus + structuredBonus
+                (if (matchedSynonymCount > 0) 0.6 else 0.0) +
+                (fuzzyMatchedTerms * 0.9)
+            val lexicalSignal = if (matchedPrimaryCount > 0 || fts != null || fuzzyMatchedTerms > 0 || matchedSynonymCount > 0) {
+                (coverageRatio * 100.0) +
+                    (if (primaryTerms.isNotEmpty() && matchedPrimaryCount == primaryTerms.size) 50.0 else 0.0) +
+                    fieldWeight +
+                    (if (fts != null) 1.5 / (1.0 + ftsBm25Abs * 0.1) else 0.0)
+            } else 0.0
 
-            val scored = ScoredCandidate(
-                mediaId = mediaId,
-                score = totalScore,
-                isExact = isExact,
-                vectorSim = vecSim,
-                ftsMatchedTerms = matchedPrimaryCount,
-                totalPrimaryTerms = primaryTerms.size,
-                bestMomentId = bestMomentId,
-                matchedTranscript = matchedTranscript,
-                matchedOcr = matchedOcr,
-                matchedNote = matchedNote,
-                matchedScene = matchedScene,
-                matchedScreenshot = matchedScreenshot
+            evals.add(
+                CandidateEval(
+                    mediaId = mediaId,
+                    isExact = isExact,
+                    vecSim = vecSim,
+                    matchedPrimaryCount = matchedPrimaryCount,
+                    matchedSynonymCount = matchedSynonymCount,
+                    fuzzyMatchedTerms = fuzzyMatchedTerms,
+                    bestMomentId = bestMomentId,
+                    matchedTranscript = matchedTranscript,
+                    matchedOcr = matchedOcr,
+                    matchedNote = matchedNote,
+                    matchedScene = matchedScene,
+                    matchedScreenshot = matchedScreenshot,
+                    peopleSignal = peopleSignal,
+                    metadataSignal = metadataSignal,
+                    lexicalSignal = lexicalSignal,
+                    ftsBm25Abs = ftsBm25Abs
+                )
             )
-            if (isExact) exactScored.add(scored) else relatedScored.add(scored)
         }
 
-        // If multi-person query had 0 exact intersection, add partial-person items as Related
+        // Compute 4-lane Reciprocal Rank Fusion (RRF, k = 60)
+        fun assignRrfRanks(items: List<CandidateEval>, scoreFn: (CandidateEval) -> Double): Map<Long, Int> {
+            val filtered = items.filter { scoreFn(it) > 0.0 }.sortedByDescending(scoreFn)
+            val map = HashMap<Long, Int>(filtered.size)
+            filtered.forEachIndexed { idx, c -> map[c.mediaId] = idx + 1 }
+            return map
+        }
+
+        val peopleRanks = assignRrfRanks(evals) { it.peopleSignal }
+        val metadataRanks = assignRrfRanks(evals) { it.metadataSignal }
+        val lexicalRanks = assignRrfRanks(evals) { it.lexicalSignal }
+        val semanticRanks = assignRrfRanks(evals) {
+            if (it.vecSim >= adaptiveVectorFloor) it.vecSim.toDouble() else 0.0
+        }
+
+        val exactScored = mutableListOf<ScoredCandidate>()
+        val relatedScored = mutableListOf<ScoredCandidate>()
+        for (ev in evals) {
+            fun rrf(rankMap: Map<Long, Int>, weight: Double): Double {
+                val r = rankMap[ev.mediaId] ?: return 0.0
+                return weight * (RRF_SCORE_SCALE / (RRF_K + r))
+            }
+            // Monotonic term-coverage tie-break guarantees all-term lexical hits always outrank partial hits
+            val coverageFloorBonus = if (primaryTerms.isNotEmpty() && ev.matchedPrimaryCount > 0) {
+                (ev.matchedPrimaryCount.toDouble() / primaryTerms.size.toDouble()) * 2.0
+            } else 0.0
+            val rrfTotal = rrf(peopleRanks, RRF_WEIGHT_PEOPLE) +
+                rrf(metadataRanks, RRF_WEIGHT_METADATA) +
+                rrf(lexicalRanks, RRF_WEIGHT_LEXICAL) +
+                rrf(semanticRanks, RRF_WEIGHT_SEMANTIC) +
+                coverageFloorBonus
+
+            val scored = ScoredCandidate(
+                mediaId = ev.mediaId,
+                score = rrfTotal,
+                isExact = ev.isExact,
+                vectorSim = ev.vecSim,
+                ftsMatchedTerms = ev.matchedPrimaryCount,
+                totalPrimaryTerms = primaryTerms.size,
+                bestMomentId = ev.bestMomentId,
+                matchedTranscript = ev.matchedTranscript,
+                matchedOcr = ev.matchedOcr,
+                matchedNote = ev.matchedNote,
+                matchedScene = ev.matchedScene,
+                matchedScreenshot = ev.matchedScreenshot
+            )
+            if (ev.isExact) exactScored.add(scored) else relatedScored.add(scored)
+        }
+
+        // If multi-person query had 0 exact intersection and wasn't already represented, add partial-person items as Related
+        val alreadyScoredIds = evals.mapTo(HashSet(evals.size)) { it.mediaId }
         if (exactScored.isEmpty() && partialPersonMap.isNotEmpty()) {
-            partialPersonMap.keys.take(16).forEachIndexed { idx, id ->
+            partialPersonMap.keys.filter { it !in alreadyScoredIds }.take(16).forEachIndexed { idx, id ->
                 relatedScored.add(
                     ScoredCandidate(
                         mediaId = id,
-                        score = 3.0 - idx * 0.01,
+                        score = RRF_WEIGHT_PEOPLE * (RRF_SCORE_SCALE / (RRF_K + idx + 1)),
                         isExact = false,
                         vectorSim = 0f,
                         ftsMatchedTerms = 0,
@@ -454,7 +783,9 @@ class HybridRanker(
             elapsedMs = elapsed,
             usedFastMetadataPath = false,
             usedVectorRanking = usedVectorRanking,
-            candidatePoolSize = exactCandidateMap.size
+            candidatePoolSize = searchCandidateMap.size,
+            usedSmartRewrite = usedSmartRewrite,
+            usedRrfFusion = true
         )
 
         synchronized(resultCache) { resultCache[cacheKey] = response }
@@ -537,11 +868,19 @@ class HybridRanker(
                         EmbeddingGemmaEngine.unpackLittleEndianInto(emb.vectorBlob, packed, base, dim)
                         // Pre-normalize full 768D rows in place so 768D queries reduce to pure dot products
                         var normSq = 0f
+                        var hasNonFinite = false
                         var i = 0
                         while (i < dim) {
                             val v = packed[base + i]
+                            if (!v.isFinite()) {
+                                hasNonFinite = true
+                                break
+                            }
                             normSq += v * v
                             i++
+                        }
+                        if (hasNonFinite || !normSq.isFinite()) {
+                            continue
                         }
                         if (normSq > 1e-12f) {
                             val invNorm = 1f / sqrt(normSq)
@@ -557,7 +896,7 @@ class HybridRanker(
                         packedCount++
                     } else {
                         val rawVec = EmbeddingGemmaEngine.bytesToFloatArray(emb.vectorBlob)
-                        if (rawVec.isNotEmpty()) {
+                        if (rawVec.isNotEmpty() && rawVec.all { it.isFinite() }) {
                             val row = NonStandardVectorRow(
                                 mediaId = emb.mediaId,
                                 momentId = emb.momentId,
@@ -663,6 +1002,7 @@ class HybridRanker(
         hasStructuredFilters: Boolean,
         outMap: MutableMap<Long, VectorHit>
     ) {
+        if (queryVec.isEmpty() || queryVec.any { !it.isFinite() }) return
         val dim = cache.dim
         val isFullDimQuery = queryVec.size == dim
         val normalizedQuery: FloatArray = if (isFullDimQuery) {
@@ -726,7 +1066,7 @@ class HybridRanker(
                     var updated = false
                     for (rowIdx in rows) {
                         val sim = scorePackedRow(rowIdx)
-                        if (sim >= MIN_RELATED_VECTOR_SIM && sim > bestSim) {
+                        if (sim.isFinite() && sim >= MIN_RELATED_VECTOR_SIM && sim > bestSim) {
                             bestSim = sim
                             val mId = momentIds[rowIdx]
                             bestMomentId = if (mId >= 0L) mId else null
@@ -756,7 +1096,7 @@ class HybridRanker(
                 val mid = mediaIds[rowIdx]
                 if (mid !in candidateIds) continue
                 val sim = scorePackedRow(rowIdx)
-                if (sim < MIN_RELATED_VECTOR_SIM) continue
+                if (!sim.isFinite() || sim < MIN_RELATED_VECTOR_SIM) continue
                 val prev = outMap[mid]
                 if (prev == null || sim > prev.similarity) {
                     val mId = momentIds[rowIdx]
@@ -784,7 +1124,9 @@ class HybridRanker(
         elapsedMs: Long,
         usedFastMetadataPath: Boolean,
         usedVectorRanking: Boolean,
-        candidatePoolSize: Int
+        candidatePoolSize: Int,
+        usedSmartRewrite: Boolean = false,
+        usedRrfFusion: Boolean = true
     ): SearchResponse {
         val allIds = (exactScored.map { it.mediaId } + relatedScored.map { it.mediaId }).distinct()
         if (allIds.isEmpty()) {
@@ -796,7 +1138,9 @@ class HybridRanker(
                 elapsedMs = elapsedMs,
                 usedFastMetadataPath = usedFastMetadataPath,
                 usedVectorRanking = usedVectorRanking,
-                candidatePoolSize = candidatePoolSize
+                candidatePoolSize = candidatePoolSize,
+                usedSmartRewrite = usedSmartRewrite,
+                usedRrfFusion = usedRrfFusion
             )
         }
 
@@ -886,8 +1230,8 @@ class HybridRanker(
                 if (sc.matchedScene) reasons.add("Scene match")
                 else if (sc.vectorSim >= MIN_RELATED_VECTOR_SIM) reasons.add("Visual match")
             }
-            if (parsed.placeFilter != null && !item?.placeName.isNullOrBlank()) {
-                reasons.add(item!!.placeName!!)
+            if (parsed.placeFilter != null) {
+                item?.placeName?.takeIf { it.isNotBlank() }?.let { reasons.add(it) }
             }
             if (parsed.yearFilter != null) {
                 reasons.add(parsed.yearFilter.toString())
@@ -910,6 +1254,8 @@ class HybridRanker(
                     append(" · vector ").append("%.2f".format(Locale.US, sc.vectorSim))
                 }
                 if (usedFastMetadataPath) append(" · SQL fast path")
+                else if (usedRrfFusion) append(" · RRF")
+                if (usedSmartRewrite) append(" · Smart rewrite")
                 append(" · ").append(elapsedMs).append(" ms")
             }
 
@@ -933,7 +1279,9 @@ class HybridRanker(
             elapsedMs = elapsedMs,
             usedFastMetadataPath = usedFastMetadataPath,
             usedVectorRanking = usedVectorRanking,
-            candidatePoolSize = candidatePoolSize
+            candidatePoolSize = candidatePoolSize,
+            usedSmartRewrite = usedSmartRewrite,
+            usedRrfFusion = usedRrfFusion
         )
     }
 
@@ -977,6 +1325,13 @@ class HybridRanker(
 
     companion object {
         const val DEFAULT_MAX_RESULTS = 60
+        private const val SMART_REWRITE_TIMEOUT_MS = 1800L
+        private const val RRF_K = 60.0
+        private const val RRF_SCORE_SCALE = 100.0
+        private const val RRF_WEIGHT_PEOPLE = 1.35
+        private const val RRF_WEIGHT_METADATA = 1.10
+        private const val RRF_WEIGHT_LEXICAL = 1.50
+        private const val RRF_WEIGHT_SEMANTIC = 1.25
         private const val MAX_PACKED_VECTORS = 25_000
         private const val CANDIDATE_DIRECT_VECTOR_LIMIT = 4000
         private const val VECTOR_SHORTLIST_LIMIT = 120
@@ -984,6 +1339,65 @@ class HybridRanker(
         private const val MIN_RELATED_VECTOR_SIM = 0.22f
         private const val SINGLE_TERM_VECTOR_EXACT_SIM = 0.30f
         private const val MULTI_TERM_VECTOR_EXACT_SIM = 0.36f
+        private val TOKEN_SPLIT_RE = Regex("""[^\p{L}\p{M}\p{Nd}]+""")
+
+        internal fun stemSearchTerm(rawTerm: String): String {
+            val t = rawTerm.lowercase(Locale.US)
+            if (t.length < 4 || t.any { it.isDigit() }) return t
+            return when {
+                t.endsWith("ies") && t.length > 4 -> t.dropLast(3) + "y"
+                t.endsWith("ied") && t.length > 4 -> t.dropLast(3) + "y"
+                t.endsWith("ing") && t.length > 5 -> {
+                    val base = t.dropLast(3)
+                    if (base.length >= 4 && base[base.length - 1] == base[base.length - 2]) base.dropLast(1) else base
+                }
+                t.endsWith("ches") || t.endsWith("shes") || t.endsWith("xes") || t.endsWith("zes") || t.endsWith("ses") ->
+                    if (t.length > 4) t.dropLast(2) else t
+                t.endsWith("ed") && t.length > 4 -> {
+                    val base = t.dropLast(2)
+                    if (base.length >= 4 && base[base.length - 1] == base[base.length - 2]) base.dropLast(1) else base
+                }
+                t.endsWith("s") && !t.endsWith("ss") -> t.dropLast(1)
+                else -> t
+            }
+        }
+
+        private fun matchesLexicalTerm(textLower: String, termLower: String, stemLower: String): Boolean {
+            if (textLower.isEmpty()) return false
+            if (termLower.length >= 4 && textLower.contains(termLower)) return true
+            if (Regex("""\b${Regex.escape(termLower)}""").containsMatchIn(textLower)) return true
+            if (stemLower != termLower && stemLower.length >= 3 &&
+                Regex("""\b${Regex.escape(stemLower)}""").containsMatchIn(textLower)
+            ) {
+                return true
+            }
+            return false
+        }
+
+        private fun matchesLexicalTermOrSynonym(textLower: String, termLower: String, stemLower: String): Boolean {
+            if (matchesLexicalTerm(textLower, termLower, stemLower)) return true
+            val syns = RelationshipRules.ACTION_SYNONYMS[termLower] ?: return false
+            return syns.any { syn ->
+                val sl = syn.lowercase(Locale.US)
+                Regex("""\b${Regex.escape(sl)}""").containsMatchIn(textLower)
+            }
+        }
+
+        private fun isSafeTypoMatch(termLower: String, candidateLower: String): Boolean {
+            if (termLower == candidateLower) return false
+            return when {
+                termLower.length >= 5 ->
+                    kotlin.math.abs(candidateLower.length - termLower.length) <= 1 &&
+                        QueryParser.levenshtein(termLower, candidateLower) <= 1
+                termLower.length == 4 && candidateLower.length == 4 -> {
+                    if (QueryParser.levenshtein(termLower, candidateLower) != 1) return false
+                    val a = termLower.toCharArray().apply { sort() }
+                    val b = candidateLower.toCharArray().apply { sort() }
+                    a.contentEquals(b)
+                }
+                else -> false
+            }
+        }
 
         fun formatTimestamp(seconds: Double): String {
             val totalSec = seconds.toInt().coerceAtLeast(0)
@@ -992,4 +1406,51 @@ class HybridRanker(
             return "%02d:%02d".format(Locale.US, mins, secs)
         }
     }
+}
+
+object IdentifierQueryClassifier {
+
+    // Pure numeric IDs with >= 5 digits (leaves 4-digit years like "2025" untouched)
+    private val PURE_NUMERIC_ID = Regex("""^\d{5,}$""")
+
+    // Formatted numeric IDs/phones/accounts (e.g. "2300-030-504", "98765 43210")
+    private val FORMATTED_NUMERIC_ID = Regex("""^[\d\s\-/._#]{6,}$""")
+
+    // Alphanumeric codes >= 5 chars containing BOTH a letter and a digit (e.g. "KL230003", "INV-9042")
+    private val ALPHANUMERIC_CODE = Regex("""^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9\-_/#]{5,}$""")
+
+    // Natural-language exceptions that contain letters + digits (avoid false positives)
+    private val NATURAL_ALPHANUM_EXCEPTIONS = Regex(
+        """^(\d+(st|nd|rd|th|px|mp|gb|mb|tb|kb|kg|km|cm|mm|hr|hrs|min|sec|am|pm|fps|hz|p|k|d|x|s))$""",
+        RegexOption.IGNORE_CASE
+    )
+
+    data class QueryAnalysis(
+        val isPureIdentifierQuery: Boolean,
+        val identifierTokens: List<String>,
+    )
+
+    fun analyze(rawQuery: String): QueryAnalysis {
+        val trimmed = rawQuery.trim()
+        if (trimmed.isEmpty()) return QueryAnalysis(false, emptyList())
+
+        if (PURE_NUMERIC_ID.matches(trimmed) ||
+            (FORMATTED_NUMERIC_ID.matches(trimmed) && trimmed.count { it.isDigit() } >= 5)
+        ) {
+            return QueryAnalysis(true, listOf(normalizeCode(trimmed)))
+        }
+
+        val tokens = trimmed.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        val idTokens = tokens.filter { token ->
+            !NATURAL_ALPHANUM_EXCEPTIONS.matches(token) &&
+                (PURE_NUMERIC_ID.matches(token) || ALPHANUMERIC_CODE.matches(token))
+        }.map { normalizeCode(it) }.distinct()
+
+        val isPureId = idTokens.isNotEmpty() && idTokens.size == tokens.size
+        return QueryAnalysis(isPureId, idTokens)
+    }
+
+    /** Strips separators so OCR "23000 30504" or "2300-030-504" matches query "2300030504". */
+    fun normalizeCode(value: String): String =
+        value.lowercase(Locale.US).replace(Regex("""[\s\-_/.:#]"""), "")
 }

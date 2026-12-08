@@ -218,8 +218,8 @@ internal class PcDeltaCommitter(
                     for (mIdx in 0 until momentsArr.length()) {
                         val mObj = momentsArr.optJSONObject(mIdx) ?: continue
                         val mType = mObj.optString("moment_type", "visual_scene")
-                        val st = mObj.optDouble("start_sec", 0.0).coerceAtLeast(0.0)
-                        val en = mObj.optDouble("end_sec", st + 1.0).coerceAtLeast(st)
+                        val st = mObj.optDouble("start_sec", 0.0).takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+                        val en = mObj.optDouble("end_sec", st + 1.0).takeIf { it.isFinite() }?.coerceAtLeast(st) ?: (st + 1.0)
                         val insertedId = repository.dao.insertVideoMoment(
                             VideoMomentEntity(
                                 mediaId = existing.id,
@@ -250,8 +250,8 @@ internal class PcDeltaCommitter(
                             val uObj = utterancesArr.optJSONObject(uIdx) ?: continue
                             val text = uObj.optString("transcript", uObj.optString("text", "")).trim()
                             if (text.isNotBlank()) {
-                                val st = uObj.optDouble("start_sec", 0.0).coerceAtLeast(0.0)
-                                val en = uObj.optDouble("end_sec", st + 1.0).coerceAtLeast(st)
+                                val st = uObj.optDouble("start_sec", 0.0).takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+                                val en = uObj.optDouble("end_sec", st + 1.0).takeIf { it.isFinite() }?.coerceAtLeast(st) ?: (st + 1.0)
                                 val insertedId = repository.dao.insertVideoMoment(
                                     VideoMomentEntity(
                                         mediaId = existing.id,
@@ -406,11 +406,11 @@ internal class PcDeltaCommitter(
                         val bboxJson = if (bboxArr != null && bboxArr.length() == 4) bboxArr.toString() else "[0.2,0.2,0.8,0.8]"
                         val bboxParsed = GalleryRepository.parseBbox(bboxJson)
                         val startSec = if (fObj.isNull("timestamp_sec")) {
-                            fObj.optDouble("start_sec", 0.0).coerceAtLeast(0.0)
+                            fObj.optDouble("start_sec", 0.0).takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
                         } else {
-                            fObj.optDouble("timestamp_sec", 0.0).coerceAtLeast(0.0)
+                            fObj.optDouble("timestamp_sec", 0.0).takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
                         }
-                        val endSec = fObj.optDouble("end_sec", startSec).coerceAtLeast(startSec)
+                        val endSec = fObj.optDouble("end_sec", startSec).takeIf { it.isFinite() }?.coerceAtLeast(startSec) ?: startSec
                         val confidence = fObj.optDouble("confidence", fObj.optDouble("quality", 0.85)).toFloat().coerceIn(0f, 1f)
                         val quality = fObj.optDouble("quality", fObj.optDouble("quality_score", confidence.toDouble())).toFloat().coerceIn(0f, 1f)
                         val identityBasis = fObj.optString("identity_basis", "unresolved").ifBlank { "unresolved" }
@@ -509,8 +509,8 @@ internal class PcDeltaCommitter(
                         val pcPersonId = aObj.optString("pc_person_id", "").trim()
                         val hintedUuid = aObj.optString("person_uuid", "").trim().takeIf { it.isNotBlank() }
                         val resolvedPerson = resolvePersonForCluster(pcPersonId, hintedUuid) ?: continue
-                        val st = aObj.optDouble("start_sec", 0.0).coerceAtLeast(0.0)
-                        val en = max(aObj.optDouble("end_sec", st + 1.0), st + 1.0)
+                        val st = aObj.optDouble("start_sec", 0.0).takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+                        val en = max(aObj.optDouble("end_sec", st + 1.0).takeIf { it.isFinite() } ?: (st + 1.0), st + 1.0)
                         repository.dao.insertVideoMoment(
                             VideoMomentEntity(
                                 mediaId = existing.id,
@@ -599,11 +599,11 @@ internal class PcDeltaCommitter(
                     val bboxJson = if (bboxArr != null && bboxArr.length() == 4) bboxArr.toString() else "[0.2,0.2,0.8,0.8]"
                     val bboxParsed = GalleryRepository.parseBbox(bboxJson)
                     val startSec = if (oObj.isNull("timestamp_sec")) {
-                        oObj.optDouble("start_sec", 0.0).coerceAtLeast(0.0)
+                        oObj.optDouble("start_sec", 0.0).takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
                     } else {
-                        oObj.optDouble("timestamp_sec", 0.0).coerceAtLeast(0.0)
+                        oObj.optDouble("timestamp_sec", 0.0).takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
                     }
-                    val endSec = oObj.optDouble("end_sec", startSec).coerceAtLeast(startSec)
+                    val endSec = oObj.optDouble("end_sec", startSec).takeIf { it.isFinite() }?.coerceAtLeast(startSec) ?: startSec
                     val confidence = oObj.optDouble("confidence", oObj.optDouble("quality", 0.85)).toFloat().coerceIn(0f, 1f)
                     val quality = oObj.optDouble("quality", oObj.optDouble("quality_score", confidence.toDouble())).toFloat().coerceIn(0f, 1f)
                     val identityBasis = oObj.optString("identity_basis", "unresolved").ifBlank { "unresolved" }

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,11 +31,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
@@ -65,11 +66,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -112,6 +115,7 @@ fun PhotosScreen(
     var showMoveAlbumDialog by remember { mutableStateOf(false) }
     var customAlbumName by remember { mutableStateOf("") }
 
+    val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
     val effectiveColumns = if (prefs.largeThumbnailsEnabled) 2 else prefs.gridColumns.coerceIn(2, 4)
     val inSelectionMode = selectedUris.isNotEmpty()
     val pendingCount = syncCounts.waitingCount + syncCounts.failedCount
@@ -129,7 +133,7 @@ fun PhotosScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        if (isIngesting) {
+        AnimatedVisibility(visible = isIngesting) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -138,7 +142,9 @@ fun PhotosScreen(
                 Text(
                     text = ingestionLabel.ifBlank { "Adding items..." },
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(4.dp))
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
@@ -161,7 +167,10 @@ fun PhotosScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         IconButton(
                             onClick = { viewModel.clearSelection() },
                             modifier = Modifier
@@ -177,7 +186,10 @@ fun PhotosScreen(
                         Text(
                             text = "${selectedUris.size} selected",
                             style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -200,7 +212,7 @@ fun PhotosScreen(
                                 .testTag("photos_move_album_button")
                         ) {
                             Icon(
-                                Icons.Filled.DriveFileMove,
+                                Icons.AutoMirrored.Filled.DriveFileMove,
                                 contentDescription = "Add to album",
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer
                             )
@@ -234,20 +246,22 @@ fun PhotosScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                    .padding(horizontal = if (isCompactWidth) 12.dp else 16.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp)
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
                 ) {
                     if (mediaAccessLevel == MediaAccessLevel.LIMITED) {
                         OutlinedButton(
                             onClick = onRequestMediaAccess,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
                             modifier = Modifier
-                                .height(48.dp)
+                                .weight(1f, fill = false)
+                                .heightIn(min = 44.dp)
                                 .testTag("photos_manage_limited_access_button")
                         ) {
                             Icon(
@@ -255,15 +269,22 @@ fun PhotosScreen(
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Manage access", style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.width(if (isCompactWidth) 4.dp else 6.dp))
+                            Text(
+                                text = "Manage access",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     } else if (mediaAccessLevel == MediaAccessLevel.DENIED) {
                         OutlinedButton(
                             onClick = onRequestMediaAccess,
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                            contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
                             modifier = Modifier
-                                .height(48.dp)
+                                .weight(1f, fill = false)
+                                .heightIn(min = 44.dp)
                                 .testTag("photos_allow_access_button")
                         ) {
                             Icon(
@@ -271,14 +292,20 @@ fun PhotosScreen(
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Allow access", style = MaterialTheme.typography.labelLarge)
+                            Spacer(Modifier.width(if (isCompactWidth) 4.dp else 6.dp))
+                            Text(
+                                text = "Allow access",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                     IconButton(
                         onClick = { viewModel.syncDeviceMediaLibrary(silent = false) },
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(44.dp)
                             .testTag("photos_refresh_library_button")
                     ) {
                         Icon(
@@ -290,13 +317,20 @@ fun PhotosScreen(
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 2.dp else 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     FilterChip(
                         selected = prefs.largeThumbnailsEnabled,
                         onClick = { viewModel.setLargeThumbnails(!prefs.largeThumbnailsEnabled) },
-                        label = { Text("Large") },
+                        label = {
+                            Text(
+                                text = "Large",
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
                         modifier = Modifier.testTag("photos_large_thumbs_toggle")
                     )
                     IconButton(
@@ -310,7 +344,7 @@ fun PhotosScreen(
                             viewModel.setGridColumns(nextCols)
                         },
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(44.dp)
                             .testTag("photos_grid_density_button")
                     ) {
                         Icon(
@@ -396,12 +430,18 @@ fun PhotosScreen(
                                 Text(
                                     text = entry.label,
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onBackground
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
+                                Spacer(Modifier.width(8.dp))
                                 Text(
                                     text = "${entry.count}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -531,12 +571,16 @@ private fun PendingPcSummaryBanner(
                     Text(
                         text = "$pendingCount new ${if (pendingCount == 1) "item" else "items"} waiting for your PC",
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "Tap to open PC & Sync",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -627,9 +671,11 @@ fun PhotoGridTile(
                     )
                     Spacer(Modifier.width(2.dp))
                     Text(
-                        text = formatDurationMs(((mediaItem?.durationSec ?: 0.0) * 1000.0).toLong()),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.surface
+                        text = formatDurationMs((mediaItem.durationSec * 1000.0).toLong()),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.surface,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
@@ -644,7 +690,7 @@ fun PhotoGridTile(
                     .size(8.dp)
                     .clip(CircleShape)
                     .background(
-                        if (mediaItem?.pcAnalysisState == "failed") MaterialTheme.colorScheme.error
+                        if (mediaItem.pcAnalysisState == "failed") MaterialTheme.colorScheme.error
                         else semantic.pendingDot
                     )
             )
@@ -733,36 +779,42 @@ private fun EmptyPhotosState(
                 onClick = onRequestMediaAccess,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .heightIn(min = 52.dp)
                     .testTag("empty_allow_media_access_button")
             ) {
                 Icon(Icons.Filled.PhotoLibrary, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    if (accessLevel == MediaAccessLevel.LIMITED) "Select photos or allow all"
-                    else "Allow photo & video access"
+                    text = if (accessLevel == MediaAccessLevel.LIMITED) "Select photos or allow all"
+                    else "Allow photo & video access",
+                    maxLines = 2,
+                    textAlign = TextAlign.Center
                 )
             }
             Spacer(Modifier.height(10.dp))
             TextButton(
                 onClick = onOpenAppSettings,
                 modifier = Modifier
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .testTag("empty_open_app_settings_button")
             ) {
-                Text("Open system permission settings")
+                Text(
+                    "Open system permission settings",
+                    maxLines = 2,
+                    textAlign = TextAlign.Center
+                )
             }
         } else {
             OutlinedButton(
                 onClick = onRefreshLibrary,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .heightIn(min = 52.dp)
                     .testTag("empty_refresh_library_button")
             ) {
                 Icon(Icons.Filled.Refresh, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("Refresh library")
+                Text("Refresh library", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
     }

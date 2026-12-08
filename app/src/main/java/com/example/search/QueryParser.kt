@@ -3,12 +3,17 @@ package com.example.search
 import com.example.data.db.PersonEntity
 import com.example.domain.RelationshipRules
 import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Calendar
+import java.util.Locale
 import kotlin.math.min
 
 data class PersonSlot(
     val label: String,
     val matchedPersonIds: Set<Long>,
-    val isAmbiguousGroup: Boolean // true when e.g. two sisters both match "sister" / "didi"
+    val isAmbiguousGroup: Boolean, // true when e.g. two sisters both match "sister" / "didi"
+    val filterKey: String = "",
+    val isFuzzyMatch: Boolean = false
 )
 
 data class QuerySuggestion(
@@ -16,6 +21,18 @@ data class QuerySuggestion(
     val suggestedText: String,
     val category: String // "person" | "place"
 )
+
+data class QueryRewriteResult(
+    val peopleHints: List<String> = emptyList(),
+    val timeHint: String? = null,
+    val placeHint: String? = null,
+    val visualQuery: String? = null,
+    val exactCodes: List<String> = emptyList()
+)
+
+fun interface QueryRewriter {
+    suspend fun rewrite(rawQuery: String): QueryRewriteResult?
+}
 
 data class ParsedQuery(
     val rawQuery: String,
@@ -29,10 +46,22 @@ data class ParsedQuery(
     val explicitlyRequestsScreenshots: Boolean,
     val semanticTerms: List<String>,
     val expandedActionHints: List<String>,
-    val suggestions: List<QuerySuggestion>
+    val suggestions: List<QuerySuggestion>,
+    val solarKeywords: List<String> = emptyList(),
+    val seasonHint: String? = null,
+    val seasonMonths: Set<Int> = emptySet(),
+    val placeFilterKey: String? = null,
+    val rewrittenVisualQuery: String? = null,
+    val excludedPersonSlots: List<PersonSlot> = emptyList(),
+    val dayDateFilter: String? = null,
+    val dayDateLabel: String? = null,
+    val explicitlyExcludesScreenshots: Boolean = false,
+    val softYearBoost: Int? = null,
+    val semanticEmbeddingQuery: String? = null
 ) {
     val hasStructuredFilters: Boolean
         get() = personSlots.isNotEmpty() ||
+            excludedPersonSlots.isNotEmpty() ||
             placeFilter != null ||
             solarPhases.isNotEmpty() ||
             mediaTypeHint != null ||
@@ -53,7 +82,8 @@ class QueryParser {
         rawQuery: String,
         people: List<PersonEntity>,
         knownPlaces: List<String>,
-        droppedFilterKeys: Set<String> = emptySet()
+        droppedFilterKeys: Set<String> = emptySet(),
+        referenceDateYmd: String? = null
     ): ParsedQuery {
         val trimmed = rawQuery.trim()
         if (trimmed.isEmpty()) {
@@ -109,8 +139,19 @@ class QueryParser {
         }
 
         val personSlots = mutableListOf<PersonSlot>()
+        val excludedPersonSlots = mutableListOf<PersonSlot>()
         val matchedSlotKeys = mutableSetOf<String>()
+        val excludedSlotKeys = mutableSetOf<String>()
         val personConsumedIndices = mutableSetOf<Int>()
+
+        fun isNegatedPersonSpan(startIdx: Int, spanLen: Int): Boolean {
+            val prev = lowerTokens.getOrNull(startIdx - 1)
+            val after1 = lowerTokens.getOrNull(startIdx + spanLen)
+            val after2 = lowerTokens.getOrNull(startIdx + spanLen + 1)
+            return prev in NEGATION_PREFIX_WORDS ||
+                after1 == "bina" ||
+                (after1 == "ke" && after2 == "bina")
+        }
 
         // 1. Match people & relationship aliases using dynamic longest-first token spans up to 16 tokens (R28)
         val maxAliasTokens = aliasTokensToPeople.keys.maxOfOrNull { it.size }?.coerceIn(1, 16) ?: 3
@@ -136,27 +177,43 @@ class QueryParser {
                 }
                 val matched = aliasTokensToPeople[spanLower]
                 if (!matched.isNullOrEmpty()) {
-                    val slotKey = "person:${matched.map { it.id }.sorted().joinToString(",")}"
-                    if (slotKey !in droppedFilterKeys) {
-                        if (slotKey !in matchedSlotKeys) {
-                            val rawSpan = tokens.subList(i, i + spanLen).joinToString(" ")
-                            val label = if (matched.size == 1) {
-                                matched.first().displayName ?: rawSpan.replaceFirstChar { it.uppercase() }
-                            } else {
-                                rawSpan.replaceFirstChar { it.uppercase() }
-                            }
-                            personSlots.add(
+                    val isNegated = isNegatedPersonSpan(i, spanLen)
+                    val idsStr = matched.map { it.id }.sorted().joinToString(",")
+                    val slotKey = if (isNegated) "exclude_person:$idsStr" else "person:$idsStr"
+                    val rawSpan = tokens.subList(i, i + spanLen).joinToString(" ")
+                    val label = if (matched.size == 1) {
+                        matched.first().displayName ?: rawSpan.replaceFirstChar { it.uppercase() }
+                    } else {
+                        rawSpan.replaceFirstChar { it.uppercase() }
+                    }
+                    val labelKey = if (isNegated) "exclude_person:${label.lowercase()}" else "person:${label.lowercase()}"
+                    val categoryDropped = if (isNegated) "exclude_person" in droppedFilterKeys else "person" in droppedFilterKeys
+                    if (slotKey !in droppedFilterKeys && labelKey !in droppedFilterKeys && !categoryDropped) {
+                        val targetList = if (isNegated) excludedPersonSlots else personSlots
+                        val seenKeys = if (isNegated) excludedSlotKeys else matchedSlotKeys
+                        if (slotKey !in seenKeys) {
+                            targetList.add(
                                 PersonSlot(
                                     label = label,
                                     matchedPersonIds = matched.map { it.id }.toSet(),
-                                    isAmbiguousGroup = matched.size > 1
+                                    isAmbiguousGroup = matched.size > 1,
+                                    filterKey = slotKey,
+                                    isFuzzyMatch = false
                                 )
                             )
-                            matchedSlotKeys.add(slotKey)
+                            seenKeys.add(slotKey)
                         }
                         for (idx in i until i + spanLen) {
                             consumedIndices.add(idx)
                             personConsumedIndices.add(idx)
+                        }
+                        if (isNegated) {
+                            if (lowerTokens.getOrNull(i - 1) in NEGATION_PREFIX_WORDS) consumedIndices.add(i - 1)
+                            if (lowerTokens.getOrNull(i + spanLen) == "bina") consumedIndices.add(i + spanLen)
+                            if (lowerTokens.getOrNull(i + spanLen) == "ke" && lowerTokens.getOrNull(i + spanLen + 1) == "bina") {
+                                consumedIndices.add(i + spanLen)
+                                consumedIndices.add(i + spanLen + 1)
+                            }
                         }
                     }
                     matchedSpanLen = spanLen
@@ -164,6 +221,47 @@ class QueryParser {
                 }
             }
             i += if (matchedSpanLen > 0) matchedSpanLen else 1
+        }
+
+        // 1b. Dynamic single-token fuzzy Person lookup against saved People DB (no hardcoded name lists)
+        for (idx in tokens.indices) {
+            if (idx in consumedIndices) continue
+            val tok = lowerTokens[idx]
+            if (tok.length < 4 || isReservedKeywordOrStopWord(tok)) continue
+            val fuzzyMatchedPeople = aliasTokensToPeople.entries
+                .filter { (seq, _) ->
+                    seq.size == 1 && seq[0].length >= 4 &&
+                        kotlin.math.abs(seq[0].length - tok.length) <= 1 &&
+                        levenshtein(tok, seq[0]) == 1
+                }
+                .flatMap { it.value }
+                .distinctBy { it.id }
+            if (fuzzyMatchedPeople.size == 1) {
+                val matched = fuzzyMatchedPeople.first()
+                val isNegated = isNegatedPersonSpan(idx, 1)
+                val slotKey = if (isNegated) "exclude_person:${matched.id}" else "person:${matched.id}"
+                val label = matched.displayName ?: tokens[idx]
+                val labelKey = if (isNegated) "exclude_person:${label.lowercase()}" else "person:${label.lowercase()}"
+                val categoryDropped = if (isNegated) "exclude_person" in droppedFilterKeys else "person" in droppedFilterKeys
+                if (slotKey !in droppedFilterKeys && labelKey !in droppedFilterKeys && !categoryDropped) {
+                    val targetList = if (isNegated) excludedPersonSlots else personSlots
+                    val seenKeys = if (isNegated) excludedSlotKeys else matchedSlotKeys
+                    if (slotKey !in seenKeys) {
+                        targetList.add(
+                            PersonSlot(
+                                label = label,
+                                matchedPersonIds = setOf(matched.id),
+                                isAmbiguousGroup = false,
+                                filterKey = slotKey,
+                                isFuzzyMatch = true
+                            )
+                        )
+                        seenKeys.add(slotKey)
+                    }
+                    consumedIndices.add(idx)
+                    personConsumedIndices.add(idx)
+                }
+            }
         }
 
         // 2. Match known places strictly on complete word-boundary token spans (F30: "Goa" NEVER matches "goal")
@@ -181,7 +279,7 @@ class QueryParser {
             val matchStart = findTokenSpan(lowerTokens, placeTokens, consumedIndices)
             if (matchStart >= 0) {
                 val key = "place:${place.lowercase()}"
-                if (key !in droppedFilterKeys) {
+                if (key !in droppedFilterKeys && "place" !in droppedFilterKeys) {
                     placeFilter = place
                     for (idx in matchStart until matchStart + placeTokens.size) {
                         consumedIndices.add(idx)
@@ -206,10 +304,18 @@ class QueryParser {
                         }
                         if (suffixMatches.size == 1) suffixMatches.first() else null
                     } else null
+                } ?: run {
+                    if (tok.length >= 5 && !isReservedKeywordOrStopWord(tok)) {
+                        val fuzzyPlaces = sortedPlaces.filter { p ->
+                            val cp = p.lowercase().replace(" ", "")
+                            cp.length >= 5 && kotlin.math.abs(cp.length - tok.length) <= 1 && levenshtein(tok, cp) == 1
+                        }
+                        if (fuzzyPlaces.size == 1) fuzzyPlaces.first() else null
+                    } else null
                 }
                 if (candidatePlace != null) {
                     val key = "place:${candidatePlace.lowercase()}"
-                    if (key !in droppedFilterKeys) {
+                    if (key !in droppedFilterKeys && "place" !in droppedFilterKeys) {
                         placeFilter = candidatePlace
                         consumedIndices.add(idx)
                         break
@@ -221,6 +327,7 @@ class QueryParser {
         // 3. Match solar phase / time-of-day
         val solarPhases = mutableSetOf<String>()
         var solarLabel: String? = null
+        val solarKeywords = mutableListOf<String>()
         for (idx in tokens.indices) {
             if (idx in consumedIndices) continue
             val tok = lowerTokens[idx]
@@ -229,6 +336,7 @@ class QueryParser {
                     val key = "solar:golden_hour"
                     if (key !in droppedFilterKeys && "solar" !in droppedFilterKeys) {
                         solarPhases.add("golden_hour")
+                        solarKeywords.add("golden hour")
                         if (solarLabel == null) solarLabel = "Golden hour"
                         consumedIndices.add(idx)
                         consumedIndices.add(idx + 1)
@@ -241,6 +349,7 @@ class QueryParser {
                 val key = "solar:$tok"
                 if (key !in droppedFilterKeys && "solar" !in droppedFilterKeys) {
                     solarPhases.addAll(phases)
+                    solarKeywords.add(tok)
                     if (solarLabel == null) solarLabel = tok.replaceFirstChar { it.uppercase() }
                     consumedIndices.add(idx)
                 }
@@ -252,12 +361,20 @@ class QueryParser {
         var sawVideoHint = false
         var sawPhotoHint = false
         var explicitlyRequestsScreenshots = false
+        var explicitlyExcludesScreenshots = false
         var yearFilter: Int? = null
         var monthFilter: Int? = null
+        var dayDateFilter: String? = null
+        var dayDateLabel: String? = null
+        var softYearBoost: Int? = null
 
+        val refCal = parseReferenceCalendar(referenceDateYmd)
         for (idx in tokens.indices) {
             if (idx in consumedIndices) continue
             val tok = lowerTokens[idx]
+            val nextTok = lowerTokens.getOrNull(idx + 1)
+            val next2Tok = lowerTokens.getOrNull(idx + 2)
+            val nAgoNum = tok.toIntOrNull() ?: HINDI_SMALL_NUMBERS[tok]
             when {
                 tok in RelationshipRules.VIDEO_KEYWORDS -> {
                     if ("media_type" !in droppedFilterKeys) {
@@ -272,7 +389,13 @@ class QueryParser {
                     }
                 }
                 tok in RelationshipRules.SCREENSHOT_KEYWORDS -> {
-                    if ("screenshots" !in droppedFilterKeys) {
+                    val prevNeg = lowerTokens.getOrNull(idx - 1) in NEGATION_PREFIX_WORDS ||
+                        lowerTokens.getOrNull(idx - 1) == "no"
+                    if (prevNeg) {
+                        explicitlyExcludesScreenshots = true
+                        consumedIndices.add(idx)
+                        consumedIndices.add(idx - 1)
+                    } else if ("screenshots" !in droppedFilterKeys) {
                         explicitlyRequestsScreenshots = true
                         consumedIndices.add(idx)
                     }
@@ -289,6 +412,72 @@ class QueryParser {
                         consumedIndices.add(idx)
                     }
                 }
+                nAgoNum != null && nAgoNum in 1..20 &&
+                    nextTok in setOf("year", "years", "saal", "sal") &&
+                    next2Tok in setOf("ago", "pehle", "pahle", "back") -> {
+                    if ("year" !in droppedFilterKeys && yearFilter == null) {
+                        yearFilter = refCal.get(Calendar.YEAR) - nAgoNum
+                    }
+                    consumedIndices.add(idx)
+                    consumedIndices.add(idx + 1)
+                    consumedIndices.add(idx + 2)
+                }
+                (tok == "last" && nextTok == "year") || ((tok == "pichle" || tok == "pichhle") && (nextTok == "saal" || nextTok == "sal")) -> {
+                    if ("year" !in droppedFilterKeys && yearFilter == null) {
+                        yearFilter = refCal.get(Calendar.YEAR) - 1
+                    }
+                    consumedIndices.add(idx)
+                    consumedIndices.add(idx + 1)
+                }
+                ((tok == "this" && nextTok == "year") || ((tok == "is" || tok == "iss") && (nextTok == "saal" || nextTok == "sal"))) -> {
+                    if ("year" !in droppedFilterKeys && yearFilter == null) {
+                        yearFilter = refCal.get(Calendar.YEAR)
+                    }
+                    consumedIndices.add(idx)
+                    consumedIndices.add(idx + 1)
+                }
+                (tok == "last" && nextTok == "month") || ((tok == "pichle" || tok == "pichhle") && (nextTok == "mahine" || nextTok == "mahina")) -> {
+                    val cal = (refCal.clone() as Calendar).apply { add(Calendar.MONTH, -1) }
+                    if ("year" !in droppedFilterKeys && yearFilter == null) yearFilter = cal.get(Calendar.YEAR)
+                    if ("month" !in droppedFilterKeys && monthFilter == null) monthFilter = cal.get(Calendar.MONTH) + 1
+                    consumedIndices.add(idx)
+                    consumedIndices.add(idx + 1)
+                }
+                ((tok == "this" && nextTok == "month") || ((tok == "is" || tok == "iss") && (nextTok == "mahine" || nextTok == "mahina"))) -> {
+                    if ("year" !in droppedFilterKeys && yearFilter == null) yearFilter = refCal.get(Calendar.YEAR)
+                    if ("month" !in droppedFilterKeys && monthFilter == null) monthFilter = refCal.get(Calendar.MONTH) + 1
+                    consumedIndices.add(idx)
+                    consumedIndices.add(idx + 1)
+                }
+                tok in setOf("last", "pichli", "pichle", "pichhle") && nextTok in setOf("night", "raat") -> {
+                    val cal = (refCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+                    if ("day_date" !in droppedFilterKeys && dayDateFilter == null) {
+                        dayDateFilter = formatCalendarYmd(cal)
+                        dayDateLabel = "Yesterday"
+                    }
+                    consumedIndices.add(idx)
+                }
+                tok in setOf("last", "pichli", "pichle", "pichhle") && nextTok != null -> {
+                    if ("year" !in droppedFilterKeys && softYearBoost == null) {
+                        softYearBoost = refCal.get(Calendar.YEAR) - 1
+                    }
+                    consumedIndices.add(idx)
+                }
+                tok == "today" || tok == "aaj" -> {
+                    if ("day_date" !in droppedFilterKeys && dayDateFilter == null) {
+                        dayDateFilter = formatCalendarYmd(refCal)
+                        dayDateLabel = "Today"
+                    }
+                    consumedIndices.add(idx)
+                }
+                tok == "yesterday" || tok == "kal" -> {
+                    val cal = (refCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
+                    if ("day_date" !in droppedFilterKeys && dayDateFilter == null) {
+                        dayDateFilter = formatCalendarYmd(cal)
+                        dayDateLabel = "Yesterday"
+                    }
+                    consumedIndices.add(idx)
+                }
             }
         }
         val mediaTypeHint: String? = when {
@@ -296,6 +485,21 @@ class QueryParser {
             sawVideoHint -> "video"
             sawPhotoHint -> "image"
             else -> null
+        }
+
+        // 4b. Soft season hint (e.g., "winter", "thand", "sardi", "summer", "monsoon") — NEVER consumed from semanticTerms
+        var seasonHint: String? = null
+        var seasonMonths: Set<Int> = emptySet()
+        if ("season" !in droppedFilterKeys) {
+            for (idx in tokens.indices) {
+                if (idx in consumedIndices) continue
+                val rule = RelationshipRules.SEASON_KEYWORDS[lowerTokens[idx]]
+                if (rule != null) {
+                    seasonHint = rule.label
+                    seasonMonths = rule.months
+                    break
+                }
+            }
         }
 
         // 5. Remaining semantic terms + action expansion + non-silent phonetic/edit-distance suggestions
@@ -310,7 +514,12 @@ class QueryParser {
             if (idx in consumedIndices) continue
             val rawTok = tokens[idx]
             val lowerTok = lowerTokens[idx]
-            if (lowerTok in RelationshipRules.STOP_WORDS || lowerTok.length < 2) continue
+            if (lowerTok in RelationshipRules.STOP_WORDS ||
+                lowerTok in RelationshipRules.SELF_PRONOUNS_WHEN_UNLINKED ||
+                lowerTok.length < 2
+            ) {
+                continue
+            }
 
             semanticTerms.add(rawTok)
             RelationshipRules.ACTION_SYNONYMS[lowerTok]?.let { expandedHints.addAll(it) }
@@ -346,6 +555,13 @@ class QueryParser {
             }
         }
 
+        val distinctSemantic = semanticTerms.distinct()
+        val semanticEmbQuery = buildSemanticEmbeddingQuery(
+            semanticTerms = distinctSemantic,
+            solarKeywords = solarKeywords.distinct(),
+            placeFilter = placeFilter
+        )
+
         return ParsedQuery(
             rawQuery = trimmed,
             personSlots = personSlots,
@@ -356,11 +572,212 @@ class QueryParser {
             yearFilter = yearFilter,
             monthFilter = monthFilter,
             explicitlyRequestsScreenshots = explicitlyRequestsScreenshots,
-            semanticTerms = semanticTerms.distinct(),
+            semanticTerms = distinctSemantic,
             expandedActionHints = expandedHints.distinct(),
-            suggestions = suggestions.take(3)
+            suggestions = suggestions.take(3),
+            solarKeywords = solarKeywords.distinct(),
+            seasonHint = seasonHint,
+            seasonMonths = seasonMonths,
+            placeFilterKey = placeFilter?.let { "place:${it.lowercase()}" },
+            excludedPersonSlots = excludedPersonSlots,
+            dayDateFilter = dayDateFilter,
+            dayDateLabel = dayDateLabel,
+            explicitlyExcludesScreenshots = explicitlyExcludesScreenshots,
+            softYearBoost = softYearBoost,
+            semanticEmbeddingQuery = semanticEmbQuery
         )
     }
+
+    fun applyRewrite(
+        base: ParsedQuery,
+        rewrite: QueryRewriteResult,
+        people: List<PersonEntity>,
+        knownPlaces: List<String>,
+        droppedFilterKeys: Set<String> = emptySet()
+    ): ParsedQuery {
+        val activePeople = people.filter { !it.isIgnored }
+        val mergedSlots = base.personSlots.toMutableList()
+        val existingSlotKeys = mergedSlots.map { it.filterKey }.toMutableSet()
+
+        if ("person" !in droppedFilterKeys) {
+            val rawTokensLower = tokenize(base.rawQuery).map { it.lowercase() }
+            val hasEnglishSelfToken = rawTokensLower.indices.any { idx ->
+                val t = rawTokensLower[idx]
+                t == "i" || t == "myself" || (t == "me" && (idx == 0 || rawTokensLower.getOrNull(idx - 1) in ENGLISH_ME_PRECEDERS))
+            }
+            for (hint in rewrite.peopleHints.map { it.trim() }.filter { it.isNotBlank() }) {
+                val hintLower = hint.lowercase()
+                val matched = when {
+                    hintLower == "self" || hintLower == "me" || hintLower == "i" || hintLower == "myself" -> {
+                        if (hasEnglishSelfToken) activePeople.filter { it.isSelf } else emptyList()
+                    }
+                    else -> activePeople.filter { p ->
+                        p.displayName?.equals(hint, ignoreCase = true) == true ||
+                            p.relationship?.equals(hint, ignoreCase = true) == true ||
+                            parseJsonStringList(p.aliasesJson).any { it.equals(hint, ignoreCase = true) }
+                    }
+                }
+                if (matched.isNotEmpty()) {
+                    val key = "person:${matched.map { it.id }.sorted().joinToString(",")}"
+                    val label = matched.firstOrNull()?.displayName ?: hint.replaceFirstChar { it.uppercase() }
+                    if (key !in droppedFilterKeys && "person:${label.lowercase()}" !in droppedFilterKeys && key !in existingSlotKeys) {
+                        mergedSlots.add(
+                            PersonSlot(
+                                label = label,
+                                matchedPersonIds = matched.map { it.id }.toSet(),
+                                isAmbiguousGroup = matched.size > 1,
+                                filterKey = key
+                            )
+                        )
+                        existingSlotKeys.add(key)
+                    }
+                }
+            }
+        }
+
+        var mergedPlace = base.placeFilter
+        var mergedPlaceKey = base.placeFilterKey
+        val placeHint = rewrite.placeHint?.trim()?.takeIf { it.isNotBlank() }
+        if (mergedPlace == null && placeHint != null && "place" !in droppedFilterKeys) {
+            val matchedPlace = knownPlaces.firstOrNull { p ->
+                p.equals(placeHint, ignoreCase = true) ||
+                    p.lowercase().contains(placeHint.lowercase())
+            }
+            if (matchedPlace != null) {
+                val k = "place:${matchedPlace.lowercase()}"
+                if (k !in droppedFilterKeys) {
+                    mergedPlace = matchedPlace
+                    mergedPlaceKey = k
+                }
+            }
+        }
+
+        var mergedSeason = base.seasonHint
+        var mergedSeasonMonths = base.seasonMonths
+        var mergedYear = base.yearFilter
+        var mergedMonth = base.monthFilter
+        val timeHint = rewrite.timeHint?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+        if (timeHint != null) {
+            Regex("""\b((?:19|20)\d{2})\b""").find(timeHint)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { yr ->
+                if (mergedYear == null && "year" !in droppedFilterKeys) mergedYear = yr
+            }
+            for ((mName, mNum) in RelationshipRules.MONTHS) {
+                if (timeHint.contains(mName) && mergedMonth == null && "month" !in droppedFilterKeys) {
+                    mergedMonth = mNum
+                    break
+                }
+            }
+            if (mergedSeason == null && "season" !in droppedFilterKeys) {
+                for ((sKey, sRule) in RelationshipRules.SEASON_KEYWORDS) {
+                    if (timeHint.contains(sKey)) {
+                        mergedSeason = sRule.label
+                        mergedSeasonMonths = sRule.months
+                        break
+                    }
+                }
+            }
+        }
+
+        val visualTokens = rewrite.visualQuery
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { tokenize(it) }
+            ?.map { it.lowercase() }
+            ?.filter {
+                it.length >= 2 &&
+                    it !in RelationshipRules.STOP_WORDS &&
+                    it !in RelationshipRules.PHOTO_KEYWORDS &&
+                    it !in RelationshipRules.VIDEO_KEYWORDS &&
+                    it !in RelationshipRules.SCREENSHOT_KEYWORDS
+            }
+            .orEmpty()
+        val extraActions = visualTokens.flatMap { RelationshipRules.ACTION_SYNONYMS[it].orEmpty() }
+        val mergedSemantic = (base.semanticTerms + visualTokens).distinct()
+        val mergedExpanded = (base.expandedActionHints + extraActions).distinct()
+        val mergedVisualString = mergedSemantic.takeIf { it.isNotEmpty() }?.joinToString(" ")
+        val mergedEmbQuery = buildSemanticEmbeddingQuery(
+            semanticTerms = mergedSemantic,
+            solarKeywords = base.solarKeywords,
+            placeFilter = mergedPlace
+        ) ?: mergedVisualString
+
+        return base.copy(
+            personSlots = mergedSlots,
+            placeFilter = mergedPlace,
+            placeFilterKey = mergedPlaceKey,
+            yearFilter = mergedYear,
+            monthFilter = mergedMonth,
+            seasonHint = mergedSeason,
+            seasonMonths = mergedSeasonMonths,
+            semanticTerms = mergedSemantic,
+            expandedActionHints = mergedExpanded,
+            rewrittenVisualQuery = mergedVisualString,
+            semanticEmbeddingQuery = mergedEmbQuery
+        )
+    }
+
+    private fun buildSemanticEmbeddingQuery(
+        semanticTerms: List<String>,
+        solarKeywords: List<String>,
+        placeFilter: String?
+    ): String? {
+        if (semanticTerms.isEmpty()) return null
+        val out = LinkedHashSet<String>()
+        for (term in semanticTerms) {
+            val lower = term.lowercase(Locale.US)
+            val bridged = RelationshipRules.SEMANTIC_BRIDGE[lower]
+            if (bridged != null) {
+                for (b in bridged) out.add(b)
+            } else {
+                out.add(lower)
+            }
+        }
+        for (sk in solarKeywords) {
+            val lower = sk.lowercase(Locale.US)
+            if (lower in setOf("sunset", "sunrise", "golden hour", "golden")) {
+                out.add(lower)
+            }
+        }
+        if (!placeFilter.isNullOrBlank()) {
+            out.add(placeFilter)
+        }
+        return out.takeIf { it.isNotEmpty() }?.joinToString(" ")
+    }
+
+    private fun isReservedKeywordOrStopWord(tok: String): Boolean {
+        return tok in RelationshipRules.STOP_WORDS ||
+            tok in RelationshipRules.SELF_PRONOUNS_WHEN_UNLINKED ||
+            tok in RelationshipRules.ACTION_SYNONYMS ||
+            tok in RelationshipRules.SEASON_KEYWORDS ||
+            tok in RelationshipRules.SOLAR_KEYWORDS ||
+            tok in RelationshipRules.MONTHS ||
+            tok in RelationshipRules.VIDEO_KEYWORDS ||
+            tok in RelationshipRules.PHOTO_KEYWORDS ||
+            tok in RelationshipRules.SCREENSHOT_KEYWORDS ||
+            tok in NEGATION_PREFIX_WORDS ||
+            tok in RELATIVE_TIME_WORDS
+    }
+
+    private fun parseReferenceCalendar(ymd: String?): Calendar {
+        val cal = Calendar.getInstance()
+        if (!ymd.isNullOrBlank()) {
+            val parts = ymd.split("-")
+            val y = parts.getOrNull(0)?.toIntOrNull()
+            val m = parts.getOrNull(1)?.toIntOrNull()
+            val d = parts.getOrNull(2)?.toIntOrNull()
+            if (y != null && m != null && d != null) {
+                cal.set(y, (m - 1).coerceIn(0, 11), d.coerceIn(1, 31), 12, 0, 0)
+            }
+        }
+        return cal
+    }
+
+    private fun formatCalendarYmd(cal: Calendar): String = "%04d-%02d-%02d".format(
+        Locale.US,
+        cal.get(Calendar.YEAR),
+        cal.get(Calendar.MONTH) + 1,
+        cal.get(Calendar.DAY_OF_MONTH)
+    )
 
     private fun findTokenSpan(
         haystack: List<String>,
@@ -417,6 +834,23 @@ class QueryParser {
             "only", "just", "featuring", "showing", "about", "like", "plus", "not", "without", "behind", "around"
         )
 
+        private val NEGATION_PREFIX_WORDS = setOf(
+            "without", "except", "excluding", "minus", "not"
+        )
+
+        private val RELATIVE_TIME_WORDS = setOf(
+            "last", "this", "year", "years", "month", "months", "today", "yesterday",
+            "aaj", "kal", "pichle", "pichhle", "pichli", "iss", "saal", "sal", "mahine", "mahina", "ago", "pehle", "pahle"
+        )
+
+        private val HINDI_SMALL_NUMBERS = mapOf(
+            "ek" to 1, "one" to 1,
+            "do" to 2, "two" to 2,
+            "teen" to 3, "three" to 3,
+            "chaar" to 4, "char" to 4, "four" to 4,
+            "paanch" to 5, "panch" to 5, "five" to 5
+        )
+
         private val PLACE_PREFIX_TOKENS = setOf(
             "new", "old", "north", "south", "east", "west", "greater", "navi", "san", "los", "las", "st", "saint"
         )
@@ -440,9 +874,27 @@ class QueryParser {
             "nyc" to "new york"
         )
 
+        private val SELF_CONTRACTION_RE = Regex(
+            """\b(?:i'm|i've|i'll|i'd|i’m|i’ve|i’ll|i’d)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val CONTRACTION_DROP_RE = Regex(
+            """\b(?:don't|didn't|doesn't|isn't|aren't|wasn't|weren't|won't|wouldn't|can't|couldn't|shouldn't|let's|that's|what's|who's|he's|she's|it's|we're|they're|you're|don’t|didn’t|doesn’t|isn’t|aren’t|wasn’t|weren’t|won’t|wouldn’t|can’t|couldn’t|shouldn’t|let’s|that’s|what’s|who’s|he’s|she’s|it’s|we’re|they’re|you’re)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        private val POSSESSIVE_SUFFIX_RE = Regex("""['’]s\b""", RegexOption.IGNORE_CASE)
+        private val ELONGATED_LETTERS_RE = Regex("""([A-Za-z])\1{2,}""")
+
+        fun normalizeTokenText(token: String): String =
+            ELONGATED_LETTERS_RE.replace(token, "$1")
+
         fun tokenize(input: String): List<String> {
-            return input.split(Regex("""[^\p{L}\p{M}\p{Nd}]+"""))
-                .map { it.trim() }
+            val cleaned = POSSESSIVE_SUFFIX_RE.replace(
+                CONTRACTION_DROP_RE.replace(SELF_CONTRACTION_RE.replace(input, " i "), " "),
+                ""
+            )
+            return cleaned.split(Regex("""[^\p{L}\p{M}\p{Nd}]+"""))
+                .map { normalizeTokenText(it.trim()) }
                 .filter { it.isNotEmpty() }
         }
 
@@ -472,23 +924,61 @@ class QueryParser {
                 .replace(Regex("[aeiouh]+"), "")
         }
 
+        /**
+         * Optimal String Alignment (Damerau-Levenshtein) edit distance so adjacent character
+         * transpositions (e.g. "bakcground" <-> "background", "chikcen" <-> "chicken") count as 1 edit.
+         */
         fun levenshtein(a: String, b: String): Int {
             if (a == b) return 0
             if (a.isEmpty()) return b.length
             if (b.isEmpty()) return a.length
+            var prevPrev = IntArray(b.length + 1)
             var prev = IntArray(b.length + 1) { it }
             var curr = IntArray(b.length + 1)
             for (i in 1..a.length) {
                 curr[0] = i
                 for (j in 1..b.length) {
                     val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                    curr[j] = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+                    var best = min(min(curr[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+                    if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+                        best = min(best, prevPrev[j - 2] + 1)
+                    }
+                    curr[j] = best
                 }
-                val tmp = prev
+                val tmp = prevPrev
+                prevPrev = prev
                 prev = curr
                 curr = tmp
             }
             return prev[b.length]
+        }
+        fun parseStrictRewriteJson(rawJson: String): QueryRewriteResult? {
+            if (rawJson.isBlank()) return null
+            val start = rawJson.indexOf('{')
+            val end = rawJson.lastIndexOf('}')
+            if (start < 0 || end <= start) return null
+            return try {
+                val obj = JSONObject(rawJson.substring(start, end + 1))
+                fun strList(key: String): List<String> {
+                    val arr = obj.optJSONArray(key) ?: return emptyList()
+                    return (0 until arr.length()).mapNotNull { i ->
+                        arr.optString(i)?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                    }
+                }
+                fun optNullableStr(key: String): String? {
+                    if (obj.isNull(key)) return null
+                    return obj.optString(key).trim().takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                }
+                QueryRewriteResult(
+                    peopleHints = strList("people_hints"),
+                    timeHint = optNullableStr("time_hint"),
+                    placeHint = optNullableStr("place_hint"),
+                    visualQuery = optNullableStr("visual_query"),
+                    exactCodes = strList("exact_codes")
+                )
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 }

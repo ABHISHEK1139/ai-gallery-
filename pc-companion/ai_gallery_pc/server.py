@@ -38,9 +38,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from ai_gallery_pc.store import PcStore
-from ai_gallery_pc.engine import PcEngine, StageRunner
+from ai_gallery_pc.engine import PcEngine, StageRunner, query_free_vram_mib
 from ai_gallery_pc.upload_buffer import snapshot as buffer_snapshot, batch_reservation, file_reservation
 from ai_gallery_pc.scheduling import media_policy
+from ai_gallery_pc.telemetry import configure_telemetry, emit_event, get_recent_events, telemetry_paths
 
 # Embed fallback HTML (base64) populated when exported as a single standalone script from Android.
 EMBEDDED_DASHBOARD_HTML_B64 = ""
@@ -186,8 +187,22 @@ def _atomic_write_json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f"{path.name}.{secrets.token_hex(6)}.tmp")
     data = json.dumps(payload, indent=2, ensure_ascii=False)
-    tmp_path.write_text(data, encoding="utf-8")
-    os.replace(str(tmp_path), str(path))
+    try:
+        tmp_path.write_text(data, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(str(tmp_path), str(path))
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 
 def _sha256_file(path: Path) -> str:
@@ -1620,8 +1635,9 @@ PC_STORE = PcStore(WORK_DIR / "pc_index.sqlite3")
 
 
 def _pc_engine():
+    configure_telemetry(WORK_DIR)
     config_path = WORK_DIR / "pipeline_settings.json"
-    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+    config = json.loads(config_path.read_text(encoding="utf-8-sig")) if config_path.exists() else {}
     return PcEngine(PC_STORE, StageRunner(INSTALLER._find_python_for_pip() or sys.executable, MODELS_DIR, config))
 
 
@@ -1664,7 +1680,7 @@ def _load_batches_ledger() -> None:
     if not BATCHES_LEDGER_FILE.exists():
         return
     try:
-        raw = json.loads(BATCHES_LEDGER_FILE.read_text(encoding="utf-8"))
+        raw = json.loads(BATCHES_LEDGER_FILE.read_text(encoding="utf-8-sig"))
         if isinstance(raw, dict):
             BATCHES.clear()
             dirty = False
@@ -1677,9 +1693,37 @@ def _load_batches_ledger() -> None:
                 entry["active_uploads"] = 0
                 if entry.get("state") == "processing":
                     entry["state"] = "queued"
+                    entry["updated_at"] = time.time()
                     dirty = True
+                if entry.get("state") == "ready" and (not isinstance(entry.get("result_delta"), dict) or not entry.get("delta_sha256")):
+                    mid = entry.get("member_id", "")
+                    cleaned, clean_err = _wipe_batch_temp_files(mid, bid)
+                    _wipe_batch_staged_edits(mid, bid)
+                    entry["error"] = entry.get("error") or "Missing result delta after restart"
+                    entry["result_delta"] = None
+                    entry["delta_sha256"] = None
+                    if cleaned:
+                        entry["state"] = "failed"
+                        entry["files"] = {}
+                        entry["cleanup_files"] = {}
+                        entry["total_batch_bytes"] = 0
+                    else:
+                        entry["state"] = "cleanup_pending"
+                        entry["cleanup_error"] = clean_err
+                    dirty = True
+                # Clean up orphaned batches for deleted members regardless of state
+                if not MEMBER_STORE.get_by_id(entry.get("member_id", "")):
+                    mid = entry.get("member_id", "")
+                    _wipe_batch_temp_files(mid, bid)
+                    _wipe_batch_staged_edits(mid, bid)
+                    dirty = True
+                    continue
                 # Verify uploaded files still exist and match ledger bytes after unexpected PC restart
                 if entry.get("state") in ("uploading", "queued"):
+                    # Drop abandoned empty probe_* handshakes on startup so they never pile up toward 429 limits.
+                    if str(bid).startswith("probe_") and entry.get("state") == "uploading" and not (entry.get("files") or {}):
+                        dirty = True
+                        continue
                     files_map = entry.get("files") or {}
                     has_missing_or_short = False
                     recomputed_bytes = 0
@@ -1710,7 +1754,10 @@ def _load_batches_ledger() -> None:
                             # A crash can happen after the final fsync and before the ledger
                             # commit. Verify those bytes instead of returning an unusable
                             # offset at EOF with complete=false.
-                            valid_hash = hmac.compare_digest(_sha256_file(fp), expected_sha)
+                            try:
+                                valid_hash = hmac.compare_digest(_sha256_file(fp), expected_sha)
+                            except OSError:
+                                valid_hash = False
                             if not valid_hash:
                                 try:
                                     fp.unlink(missing_ok=True)
@@ -1756,11 +1803,16 @@ def _load_batches_ledger() -> None:
             if dirty:
                 _save_batches_ledger_locked()
     except Exception:
+        BATCHES.clear()
         backup = BATCHES_LEDGER_FILE.with_name(f"{BATCHES_LEDGER_FILE.name}.corrupt.{int(time.time())}")
         try:
             shutil.copy2(str(BATCHES_LEDGER_FILE), str(backup))
         except Exception:
             pass
+    if TEMP_UPLOADS_DIR.exists():
+        for scratch_dir in TEMP_UPLOADS_DIR.glob("*/*/analysis_*"):
+            if scratch_dir.is_dir():
+                shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
 def _wipe_batch_staged_edits(member_id: str, batch_id: str) -> None:
@@ -1832,15 +1884,24 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
                 ok, err = _wipe_batch_temp_files(b.get("member_id", ""), bid)
                 _wipe_batch_staged_edits(b.get("member_id", ""), bid)
                 if ok:
-                    b["state"] = "acked"
+                    if not MEMBER_STORE.get_by_id(b.get("member_id", "")):
+                        BATCHES.pop(bid, None)
+                        DELTA_BYTES_CACHE.pop(bid, None)
+                        _clear_batch_upload_locks_locked(bid)
+                        cleaned += 1
+                        ledger_dirty = True
+                        continue
+                    was_acked_cleanup = bool(b.get("delta_sha256")) and not b.get("error")
+                    b["state"] = "acked" if was_acked_cleanup else "failed"
                     b["files"] = {}
                     b["cleanup_files"] = {}
                     b["total_batch_bytes"] = 0
                     b["result_delta"] = None
                     b["cleanup_error"] = None
-                    b["acked_at"] = now
+                    if was_acked_cleanup:
+                        b["acked_at"] = now
                     b["updated_at"] = now
-                    if b.get("delta_sha256"):
+                    if was_acked_cleanup and b.get("delta_sha256"):
                         PC_STORE.record_receipt(b["member_id"], bid, b["delta_sha256"], cleaned=True)
                     _clear_batch_upload_locks_locked(bid)
                     cleaned += 1
@@ -1850,7 +1911,7 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
                     ledger_dirty = True
                 continue
             effective_ttl = READY_BATCH_TTL_SECONDS if (state == "ready" and max_age_sec == BATCH_TTL_SECONDS) else max_age_sec
-            if state != "processing" and int(b.get("active_uploads", 0)) <= 0 and age > effective_ttl:
+            if state not in ("queued", "processing") and int(b.get("active_uploads", 0)) <= 0 and age > effective_ttl:
                 if state != "acked":
                     ok, err = _wipe_batch_temp_files(b.get("member_id", ""), bid)
                     _wipe_batch_staged_edits(b.get("member_id", ""), bid)
@@ -1934,7 +1995,6 @@ def family_worker_loop() -> None:
 
             items_out = []
             upgraded_count = 0
-            total = max(len(files_snapshot), 1)
             work = []
             for idx, (fhash, fmeta) in enumerate(files_snapshot.items(), start=1):
                 if media_meta_explicit and fhash not in media_meta:
@@ -1954,6 +2014,20 @@ def family_worker_loop() -> None:
                         return bool(MEMBER_STORE.get_by_id(member_id) and current and file_hash not in current.get("revoked_hashes", []))
                 work.append(dict(file_path=fpath, file_hash=fhash, media_type=mtype, input_kind=input_kind,
                     metadata=meta_entry, authorized=still_authorized))
+            batch_t0 = time.perf_counter()
+            last_tel_stage = None
+            last_tel_prog = -1.0
+            emit_event(
+                "batch_start",
+                work_dir=WORK_DIR,
+                batch_id=batch_id,
+                member_id=member_id,
+                total_items=len(work),
+                images=sum(1 for w in work if w["media_type"] == "image"),
+                videos=sum(1 for w in work if w["media_type"] == "video"),
+                vram_free_mib=query_free_vram_mib(),
+            )
+            total = max(len(work), 1)
             if hasattr(PIPELINE, "process_pc_batch"):
                 completed_files = 0
                 def progress(result):
@@ -1969,10 +2043,23 @@ def family_worker_loop() -> None:
                                 updated_at=time.time(),
                             )
                 def stage_progress_cb(active_stage, stage_fractions, done_count, total_count):
+                    nonlocal last_tel_stage, last_tel_prog
+                    weighted = (
+                        0.12 * float(stage_fractions.get("prepare", 0.0))
+                        + 0.18 * float(stage_fractions.get("faces", 0.0))
+                        + 0.28 * float(stage_fractions.get("captions", 0.0))
+                        + 0.14 * float(stage_fractions.get("ocr", 0.0))
+                        + 0.12 * float(stage_fractions.get("speech", 0.0))
+                        + 0.16 * float(stage_fractions.get("embedding", 0.0))
+                    )
+                    next_prog = 0.0
                     with BATCHES_LOCK:
                         current = BATCHES.get(batch_id)
                         if current:
+                            prev_prog = float(current.get("progress") or 0.0)
+                            next_prog = round(max(prev_prog, min(0.99, weighted)), 3)
                             current.update(
+                                progress=next_prog,
                                 current_stage=active_stage,
                                 completed_items=done_count,
                                 total_items=total_count,
@@ -1985,6 +2072,19 @@ def family_worker_loop() -> None:
                                 },
                                 updated_at=time.time(),
                             )
+                    if active_stage != last_tel_stage or (next_prog - last_tel_prog) >= 0.25:
+                        last_tel_stage = active_stage
+                        last_tel_prog = next_prog
+                        emit_event(
+                            "batch_stage_progress",
+                            work_dir=WORK_DIR,
+                            batch_id=batch_id,
+                            active_stage=active_stage,
+                            progress=next_prog,
+                            completed_items=done_count,
+                            total_items=total_count,
+                            vram_free_mib=query_free_vram_mib(),
+                        )
                 try:
                     processed = PIPELINE.process_pc_batch(member_id, work, progress, stage_progress_cb)
                 except TypeError:
@@ -2011,7 +2111,14 @@ def family_worker_loop() -> None:
                         cur_b["updated_at"] = time.time()
 
             with BATCHES_LOCK:
-                if batch_id in BATCHES and MEMBER_STORE.get_by_id(member_id):
+                if batch_id in BATCHES and not MEMBER_STORE.get_by_id(member_id):
+                    _wipe_batch_temp_files(member_id, batch_id)
+                    _wipe_batch_staged_edits(member_id, batch_id)
+                    BATCHES.pop(batch_id, None)
+                    DELTA_BYTES_CACHE.pop(batch_id, None)
+                    _clear_batch_upload_locks_locked(batch_id)
+                    _save_batches_ledger_locked()
+                elif batch_id in BATCHES and MEMBER_STORE.get_by_id(member_id):
                     revoked_set = set(BATCHES[batch_id].get("revoked_hashes") or [])
                     filtered_items = [it for it in items_out if it.get("file_hash") not in revoked_set]
                     dimensions = {it.get("stage_results", {}).get("embedding", {}).get("dimensions") for it in filtered_items}
@@ -2046,28 +2153,49 @@ def family_worker_loop() -> None:
                     }
                     BATCHES[batch_id]["updated_at"] = time.time()
                     _save_batches_ledger_locked()
+                    emit_event(
+                        "batch_ready",
+                        work_dir=WORK_DIR,
+                        batch_id=batch_id,
+                        member_id=member_id,
+                        elapsed_sec=round(time.perf_counter() - batch_t0, 4),
+                        items_count=len(filtered_items),
+                        upgraded_count=upgraded_count,
+                        delta_bytes=len(raw_delta_bytes),
+                        vram_free_mib=query_free_vram_mib(),
+                    )
             MEMBER_STORE.record_sync_complete(member_id, upgraded_count)
         except Exception as exc:
-            with BATCHES_LOCK:
-                DELTA_BYTES_CACHE.pop(batch_id, None)
-                if batch_id in BATCHES:
-                    mid = BATCHES[batch_id].get("member_id", "")
-                    BATCHES[batch_id]["state"] = "failed"
-                    BATCHES[batch_id]["error"] = str(exc)[:300]
-                    BATCHES[batch_id]["result_delta"] = None
-                    BATCHES[batch_id]["delta_sha256"] = None
-                    BATCHES[batch_id]["updated_at"] = time.time()
-                    cleaned, clean_err = _wipe_batch_temp_files(mid, batch_id)
-                    _wipe_batch_staged_edits(mid, batch_id)
-                    if not cleaned:
-                        BATCHES[batch_id]["cleanup_error"] = clean_err
-                        BATCHES[batch_id]["state"] = "cleanup_pending"
-                    else:
-                        BATCHES[batch_id]["files"] = {}
-                        BATCHES[batch_id]["cleanup_files"] = {}
-                        BATCHES[batch_id]["total_batch_bytes"] = 0
-                    _clear_batch_upload_locks_locked(batch_id)
-                    _save_batches_ledger_locked()
+            emit_event(
+                "batch_failed",
+                level="ERROR",
+                work_dir=WORK_DIR,
+                batch_id=batch_id,
+                error=str(exc)[:300],
+            )
+            try:
+                with BATCHES_LOCK:
+                    DELTA_BYTES_CACHE.pop(batch_id, None)
+                    if batch_id in BATCHES:
+                        mid = BATCHES[batch_id].get("member_id", "")
+                        BATCHES[batch_id]["state"] = "failed"
+                        BATCHES[batch_id]["error"] = str(exc)[:300]
+                        BATCHES[batch_id]["result_delta"] = None
+                        BATCHES[batch_id]["delta_sha256"] = None
+                        BATCHES[batch_id]["updated_at"] = time.time()
+                        cleaned, clean_err = _wipe_batch_temp_files(mid, batch_id)
+                        _wipe_batch_staged_edits(mid, batch_id)
+                        if not cleaned:
+                            BATCHES[batch_id]["cleanup_error"] = clean_err
+                            BATCHES[batch_id]["state"] = "cleanup_pending"
+                        else:
+                            BATCHES[batch_id]["files"] = {}
+                            BATCHES[batch_id]["cleanup_files"] = {}
+                            BATCHES[batch_id]["total_batch_bytes"] = 0
+                        _clear_batch_upload_locks_locked(batch_id)
+                        _save_batches_ledger_locked()
+            except Exception:
+                pass
         finally:
             ACTIVE_JOB["batch_id"] = None
             ACTIVE_JOB["member_name"] = None
@@ -2279,6 +2407,15 @@ def api_settings(_: None = Depends(verify_dashboard_request)):
     return _pc_engine().runner.config
 
 
+@ui_app.get("/api/telemetry")
+def api_telemetry(limit: int = 200, _: None = Depends(verify_dashboard_request)):
+    return {
+        "paths": telemetry_paths(WORK_DIR),
+        "vram_free_mib": query_free_vram_mib(),
+        "events": get_recent_events(limit=limit, work_dir=WORK_DIR),
+    }
+
+
 @ui_app.post("/api/settings")
 async def api_save_settings(request: Request, _: None = Depends(verify_dashboard_request)):
     body = await _read_json_body(request, max_bytes=16_384)
@@ -2286,20 +2423,23 @@ async def api_save_settings(request: Request, _: None = Depends(verify_dashboard
         "embedding_cpu_threads": range(1, 33), "stage_group_items": range(1, 33),
         "image_group_items": range(1, 129), "video_group_items": range(1, 9),
         "caption_num_ctx": (1024, 2048, 4096, 8192), "face_cpu_threads": range(1, 33),
-        "ocr_cpu_threads": range(1, 33), "ocr_det_batch_size": range(1, 17)}
+        "ocr_cpu_threads": range(1, 33), "ocr_det_batch_size": range(1, 17),
+        "ocr_gpu_threshold": range(1, 501)}
     bool_settings = ("caption_managed", "ocr_mkldnn", "face_track_reuse", "heterogeneous_pipeline")
     float_settings = {"ocr_hi_cascade_thresh": (0.0, 1.0), "ocr_frame_dedup_mae": (0.0, 32.0)}
     allowed = {"caption_backend", "caption_endpoint", "caption_model", "caption_revision",
         "face_weights_revision", "speech_device", "stage_python", "cuda_dll_directories",
-        "caption_runtime", "embedding_device", "ocr_text_gate", "gpu_co_residency",
-        *bool_settings, *integer_settings, *float_settings}
+        "caption_runtime", "embedding_device", "ocr_text_gate", "ocr_device", "ocr_gpu_python",
+        "gpu_co_residency", *bool_settings, *integer_settings, *float_settings}
     simple = {k: v for k, v in body.items()
         if k not in ("stage_python", "cuda_dll_directories", *bool_settings, *integer_settings, *float_settings)}
     interpreters = body.get("stage_python", {})
     dll_paths = body.get("cuda_dll_directories", [])
+    ocr_gpu_py = body.get("ocr_gpu_python")
     if (set(body) - allowed or any(not isinstance(v, str) or len(v) > 512 for v in simple.values())
             or not isinstance(interpreters, dict) or set(interpreters) - {"prepare", "faces", "captions", "ocr", "speech", "embedding"}
             or any(not isinstance(p, str) or len(p) > 1024 or not Path(p).is_file() for p in interpreters.values())
+            or (ocr_gpu_py is not None and (not isinstance(ocr_gpu_py, str) or len(ocr_gpu_py) > 1024 or not Path(ocr_gpu_py).is_file()))
             or not isinstance(dll_paths, list) or len(dll_paths) > 10
             or any(not isinstance(p, str) or len(p) > 1024 or not Path(p).is_dir() for p in dll_paths)
             or any(key in body and not isinstance(body[key], bool) for key in bool_settings)
@@ -2308,6 +2448,7 @@ async def api_save_settings(request: Request, _: None = Depends(verify_dashboard
             or body.get("speech_device", "cpu") not in ("cpu", "cuda")
             or body.get("embedding_device", "cpu") not in ("cpu", "cuda")
             or body.get("ocr_text_gate", "off") not in ("off", "caption", "qwen_primary")
+            or body.get("ocr_device", "auto") not in ("auto", "cpu", "gpu", "cuda")
             or body.get("gpu_co_residency", "auto") not in ("auto", "serial", "pair", "all")
             or body.get("caption_backend", "llamacpp") not in ("llamacpp", "ollama")):
         raise HTTPException(status_code=400, detail="Invalid pipeline settings")
@@ -2357,17 +2498,19 @@ async def api_local_job(request: Request, _: None = Depends(verify_dashboard_req
         inputs.append(path)
     batch_id = "local_" + secrets.token_hex(8)
     directory = TEMP_UPLOADS_DIR / member_id / batch_id
-    directory.mkdir(parents=True)
     files, media = {}, {}
     with BATCHES_LOCK:
         capacity = buffer_snapshot(BATCHES, UPLOAD_BUFFER_BYTES)
         if total > capacity["available_bytes"]:
             raise HTTPException(status_code=429, headers={"Retry-After": "2"}, detail={"code": "upload_buffer_full", "upload_buffer": capacity})
+        if sum(b.get("state") in ("uploading", "queued", "processing", "ready") for b in BATCHES.values()) >= MAX_TOTAL_OPEN_BATCHES:
+            raise HTTPException(status_code=429, detail="Finish an active job first")
         BATCHES[batch_id] = {"member_id": member_id, "state": "uploading", "files": {},
             "total_batch_bytes": total, "active_uploads": 1, "source": "local_test",
             "created_at": time.time(), "updated_at": time.time()}
         _save_batches_ledger_locked()
     try:
+        directory.mkdir(parents=True)
         for path in inputs:
             file_hash = _sha256_file(path)
             target = directory / (file_hash + ".bin")
@@ -2489,6 +2632,33 @@ async def pair_exchange_pin(request: Request):
     }
 
 
+def _prune_stale_probe_batches_locked(member_id: Optional[str] = None, exclude_batch_id: Optional[str] = None, max_age_sec: float = 60.0) -> int:
+    """Reclaims abandoned empty probe_* uploading stubs so retries never exhaust MAX_OPEN_BATCHES_PER_MEMBER."""
+    now = time.time()
+    removed = 0
+    for bid in list(BATCHES.keys()):
+        if bid == exclude_batch_id or not str(bid).startswith("probe_"):
+            continue
+        b = BATCHES.get(bid)
+        if not isinstance(b, dict):
+            continue
+        if member_id is not None and b.get("member_id") != member_id:
+            continue
+        if (
+            b.get("state") == "uploading"
+            and not (b.get("files") or {})
+            and int(b.get("active_uploads", 0)) == 0
+            and (now - float(b.get("updated_at") or b.get("created_at") or 0.0)) >= max_age_sec
+        ):
+            BATCHES.pop(bid, None)
+            DELTA_BYTES_CACHE.pop(bid, None)
+            _clear_batch_upload_locks_locked(bid)
+            removed += 1
+    if removed:
+        _save_batches_ledger_locked()
+    return removed
+
+
 @sync_app.post("/sync/handshake")
 async def sync_handshake(request: Request, member: dict = Depends(authenticate_member)):
     body = await _read_json_body(request, max_bytes=16_384)
@@ -2498,6 +2668,7 @@ async def sync_handshake(request: Request, member: dict = Depends(authenticate_m
     now = time.time()
 
     with BATCHES_LOCK:
+        _prune_stale_probe_batches_locked(member_id=member["member_id"], exclude_batch_id=batch_id)
         existing = BATCHES.get(batch_id)
         if existing is not None:
             if existing["member_id"] != member["member_id"]:
@@ -2526,6 +2697,13 @@ async def sync_handshake(request: Request, member: dict = Depends(authenticate_m
                 if b.get("member_id") == member["member_id"] and b.get("state") in open_states
             )
             total_open = sum(1 for b in BATCHES.values() if b.get("state") in open_states)
+            if member_open >= MAX_OPEN_BATCHES_PER_MEMBER or total_open >= MAX_TOTAL_OPEN_BATCHES:
+                if _prune_stale_probe_batches_locked(member_id=member["member_id"], exclude_batch_id=batch_id, max_age_sec=1.0):
+                    member_open = sum(
+                        1 for b in BATCHES.values()
+                        if b.get("member_id") == member["member_id"] and b.get("state") in open_states
+                    )
+                    total_open = sum(1 for b in BATCHES.values() if b.get("state") in open_states)
             if member_open >= MAX_OPEN_BATCHES_PER_MEMBER or total_open >= MAX_TOTAL_OPEN_BATCHES:
                 raise HTTPException(
                     status_code=429,
@@ -2803,16 +2981,25 @@ def _store_upload_chunk(batch, member, x_batch_id, clean_hash, clean_input_kind,
             if int(batch.get("total_batch_bytes", 0)) + delta_bytes > MAX_BATCH_BYTES:
                 raise HTTPException(status_code=413, detail="Batch storage quota exceeded")
 
-            batch["total_batch_bytes"] = int(batch.get("total_batch_bytes", 0)) + delta_bytes
+            prev_total_batch_bytes = int(batch.get("total_batch_bytes", 0))
+            batch["total_batch_bytes"] = prev_total_batch_bytes + delta_bytes
             reserved_delta = delta_bytes
-            batch["active_uploads"] = int(batch.get("active_uploads", 0)) + 1
             # Reserve the whole file durably on chunk 0 so partial files can finish even if buffer fills.
             is_new_reservation = (x_byte_offset == 0 or existing_meta is None)
             batch["files"][clean_hash] = {"path": str(target), "bytes_received": current_size,
                 "total_bytes": x_total_bytes, "expected_sha256": expected_sha256,
                 "input_kind": clean_input_kind, "source_file_hash": source_hash, "complete": False, "sha256_verified": False}
             if is_new_reservation:
-                _save_batches_ledger_locked()
+                try:
+                    _save_batches_ledger_locked()
+                except Exception:
+                    batch["total_batch_bytes"] = prev_total_batch_bytes
+                    if existing_meta is not None:
+                        batch["files"][clean_hash] = existing_meta
+                    else:
+                        batch["files"].pop(clean_hash, None)
+                    raise
+            batch["active_uploads"] = int(batch.get("active_uploads", 0)) + 1
 
         try:
             mode = "r+b" if target.exists() else "wb"
@@ -3155,7 +3342,6 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
                     merged_corrections.extend(pdata.get("correction_edits") or [])
                 except Exception:
                     pass
-            shutil.rmtree(staged_dir, ignore_errors=True)
         merged_people.extend(people_body)
         merged_notes.extend(notes_body)
         merged_corrections.extend(corrections_body)
@@ -3164,6 +3350,9 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
             PC_STORE.apply_edits(member["member_id"], merged_people, merged_corrections, merged_notes)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+
+        if staged_dir.exists() and staged_dir.is_dir():
+            shutil.rmtree(staged_dir, ignore_errors=True)
 
         _atomic_write_json(
             member_dir / "latest_edits.json",
@@ -3179,6 +3368,14 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
         batch["state"] = "queued"
         batch["updated_at"] = time.time()
         _save_batches_ledger_locked()
+    emit_event(
+        "batch_queued",
+        work_dir=WORK_DIR,
+        batch_id=batch_id,
+        member_id=member["member_id"],
+        files_count=len(batch.get("files", {})),
+        queue_depth=JOB_QUEUE.qsize() + 1,
+    )
     JOB_QUEUE.put(batch_id)
     return {"ok": True, "state": "queued", "queue_depth": JOB_QUEUE.qsize()}
 
@@ -3196,6 +3393,7 @@ def sync_status(batch_id: str, member: dict = Depends(authenticate_member)):
             "total_items": batch.get("total_items", len(batch.get("files", {}))),
             "stage_progress": batch.get("stage_progress"),
             "error": batch.get("error"),
+            "delta_sha256": batch.get("delta_sha256") if batch.get("state") in ("ready", "cleanup_pending") else None,
             "active_member": ACTIVE_JOB["member_name"],
             "queue_depth": JOB_QUEUE.qsize(),
         }
@@ -3238,6 +3436,40 @@ async def sync_ack(request: Request, member: dict = Depends(authenticate_member)
             if submitted_digest and acked_digest and not hmac.compare_digest(submitted_digest, acked_digest):
                 raise HTTPException(status_code=409, detail="Delta digest mismatch on repeated ack")
             return {"ok": True, "cleaned": True, "cleanup_pending": False, "already_acked": True}
+        is_empty_uploading = (
+            batch.get("state") == "uploading"
+            and not submitted_digest
+            and not (batch.get("files") or {})
+            and not (batch.get("cleanup_files") or {})
+            and int(batch.get("active_uploads", 0)) == 0
+        )
+        is_explicit_cancel = (
+            batch.get("state") == "uploading"
+            and not submitted_digest
+            and bool(body.get("cancel", False))
+            and int(batch.get("active_uploads", 0)) == 0
+        )
+        if is_empty_uploading or is_explicit_cancel:
+            cleaned, clean_err = _wipe_batch_temp_files(member["member_id"], batch_id)
+            _wipe_batch_staged_edits(member["member_id"], batch_id)
+            if not cleaned:
+                batch["state"] = "cleanup_pending"
+                batch["error"] = batch.get("error") or "Cancelled by client"
+                batch["cleanup_error"] = clean_err
+                batch["updated_at"] = time.time()
+                _save_batches_ledger_locked()
+                return {
+                    "ok": False,
+                    "cleaned": False,
+                    "cleanup_pending": True,
+                    "already_acked": False,
+                    "error": clean_err or "Temporary upload directory could not be removed yet",
+                }
+            BATCHES.pop(batch_id, None)
+            DELTA_BYTES_CACHE.pop(batch_id, None)
+            _clear_batch_upload_locks_locked(batch_id)
+            _save_batches_ledger_locked()
+            return {"ok": True, "cleaned": True, "cleanup_pending": False, "already_acked": False}
         if batch.get("state") not in ("ready", "cleanup_pending"):
             raise HTTPException(
                 status_code=409,
@@ -3281,6 +3513,13 @@ async def sync_ack(request: Request, member: dict = Depends(authenticate_member)
         _save_batches_ledger_locked()
 
         PC_STORE.record_receipt(member["member_id"], batch_id, expected_digest, cleaned=True)
+        emit_event(
+            "batch_acked",
+            work_dir=WORK_DIR,
+            batch_id=batch_id,
+            member_id=member["member_id"],
+            digest=expected_digest[:12],
+        )
 
     return {"ok": True, "cleaned": True, "cleanup_pending": False, "already_acked": False}
 
@@ -3327,6 +3566,7 @@ def main() -> None:
         os.chmod(WORK_DIR / "admin_credentials.json", 0o600)
     except OSError:
         pass
+    PC_STORE.recover_interrupted_tasks()
     threading.Thread(target=family_worker_loop, daemon=True).start()
     threading.Thread(target=_reaper_loop, daemon=True).start()
     reap_expired_batches()

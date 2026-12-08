@@ -33,9 +33,11 @@ import com.example.data.db.PersonSplitEventEntity
 import com.example.data.db.SyncBatchEntity
 import com.example.data.db.SyncUploadEntity
 import com.example.data.db.VideoMomentEntity
+import com.example.data.prefs.PreferencesRepository
 import com.example.media.SafFolderScanner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.awaitClose
@@ -61,6 +63,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -210,8 +213,8 @@ internal data class DeltaCommitResult(
 class PcSyncClient(
     private val context: Context,
     private val repository: GalleryRepository,
-    internal val httpClientFactory: ((String) -> OkHttpClient)? = null,
-    internal val baseUrlFactory: ((String, Int) -> String)? = null
+    internal var httpClientFactory: ((String) -> OkHttpClient)? = null,
+    internal var baseUrlFactory: ((String, Int) -> String)? = null
 ) {
     private val deltaCommitter = PcDeltaCommitter(repository)
 
@@ -517,6 +520,8 @@ class PcSyncClient(
                 ?: return@withContext Result.failure(IllegalStateException("Unable to read PC certificate."))
             val sas = computeSasCode(fingerprint, pin.trim())
             Result.success(PinCertificateProbe(cleanHost, port, fingerprint, sas, pin.trim()))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Result.failure(IllegalStateException("Could not reach Home PC at $cleanHost:$port (${e.localizedMessage})"))
         }
@@ -561,9 +566,12 @@ class PcSyncClient(
                 val pcName = json.optString("pc_name", "").ifBlank { fallbackPcName.ifBlank { "Home PC" } }
                 Result.success(ExchangedPinPairing(pcId, pcName, probe.host, probe.port, probe.certSha256Hex, token))
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: CertificatePinMismatchException) {
             Result.failure(e)
         } catch (e: Exception) {
+            unwrapCertificateMismatch(e)?.let { return@withContext Result.failure(it) }
             Result.failure(IllegalStateException("PIN exchange failed: ${e.localizedMessage}"))
         }
     }
@@ -980,6 +988,9 @@ class PcSyncClient(
         val newUnnamedPeopleCount: Int,
         val acked: Boolean,
         val disconnectedWhileProcessing: Boolean = false,
+        val authExpired: Boolean = false,
+        val batchFailedOnPc: Boolean = false,
+        val needsReupload: Boolean = false,
         val errorMessage: String? = null
     )
 
@@ -1002,6 +1013,11 @@ class PcSyncClient(
 
             val client = clientForPc(pc.tlsSha256)
             val baseUrl = baseUrlFor(targetHost, pc.port)
+            cleanupStaleProxyFiles()
+            val existingOpenBatches = repository.dao.getAllOpenSyncBatchesForPc(deviceId, pc.pcId)
+            val probeBatchId = "probe_${UUID.randomUUID().toString().take(12)}"
+            var createdProbeOnPc = false
+            var probeConsumedOrAcked = false
 
             try {
                 // 1. Protocol v3 Handshake & Capability Negotiation
@@ -1014,9 +1030,6 @@ class PcSyncClient(
                     )
                 )
 
-                val existingOpenBatches = repository.dao.getAllOpenSyncBatchesForPc(deviceId, pc.pcId)
-                val probeBatchId = existingOpenBatches.firstOrNull()?.batchId
-                    ?: "probe_${UUID.randomUUID().toString().take(12)}"
                 val initialHandshake = performHandshake(
                     client = client,
                     baseUrl = baseUrl,
@@ -1026,7 +1039,10 @@ class PcSyncClient(
                     pc = pc
                 )
                 val caps = when (initialHandshake) {
-                    is HandshakeOutcome.Ok -> initialHandshake.capabilities
+                    is HandshakeOutcome.Ok -> {
+                        createdProbeOnPc = true
+                        initialHandshake.capabilities
+                    }
                     is HandshakeOutcome.RetryLater -> return@withLock SyncRunOutcome.Error(
                         "PC is busy with active batches. Try again in ${initialHandshake.retryAfterSec}s."
                     )
@@ -1048,10 +1064,10 @@ class PcSyncClient(
                     embeddingDimensions = caps.embeddingDimensions
                 )
 
-                // Retry any pending excluded-album revocations automatically (library-scoped)
+                // Retry any pending excluded-album revocations (only hashes with zero remaining eligible copies)
                 val pendingRevocations = repository.dao.getAllExcludedAlbums().filter { it.cleanupState == "revoking" }
                 for (ex in pendingRevocations) {
-                    val hashes = repository.dao.getFileHashesInAlbum(ex.volumeName, ex.bucketId)
+                    val hashes = repository.dao.getExcludedFileHashesInAlbum(ex.volumeName, ex.bucketId)
                     if (hashes.isEmpty()) {
                         repository.updateExcludedAlbumCleanupState(ex.volumeName, ex.bucketId, "cleaned")
                     } else {
@@ -1059,43 +1075,159 @@ class PcSyncClient(
                     }
                 }
 
-                // 2. Drain any previously triggered open batches first so PC buffer space is freed
+                // Drain any offline externally-deleted file revocations queued while PC was unreachable
+                val prefsRepo = runCatching { PreferencesRepository(context) }.getOrNull()
+                val pendingDeleted = prefsRepo?.getPendingDeletedHashes().orEmpty()
+                if (pendingDeleted.isNotEmpty()) {
+                    if (revokeDeletedItemsOnPc(pc.copy(hostHint = targetHost), pendingDeleted.toList())) {
+                        prefsRepo?.removePendingDeletedHashes(pendingDeleted)
+                    }
+                }
+
+                // 2. Reconcile & drain previously open batches cleanly (self-healing failed, expired, or mid-trigger batches)
                 var totalReady = 0
                 var totalProcessedAll = 0
                 var totalNewUnnamed = 0
                 var lastBatchId = probeBatchId
                 var allAcked = true
+                val resumableUploadingBatches = mutableListOf<SyncBatchEntity>()
 
-                val resumableReadyOrProcessing = existingOpenBatches.filter {
-                    it.status in setOf("queued", "processing", "ready", "cleanup_pending")
-                }
-                for (open in resumableReadyOrProcessing) {
+                for (open in existingOpenBatches) {
                     currentCoroutineContext().ensureActive()
-                    val drain = pollPullCommitAndAckBatch(
-                        client = client,
-                        baseUrl = baseUrl,
-                        sessionToken = pc.sessionToken,
-                        deviceId = deviceId,
-                        pc = pc,
-                        batchId = open.batchId,
-                        batchCreatedAt = open.createdAt,
-                        batchItemCount = open.totalItems,
-                        totalPlannedItems = open.totalItems.coerceAtLeast(1),
-                        completedBeforeBatch = totalProcessedAll,
-                        activeBatchCount = 1,
-                        onProgress = onProgress
-                    )
-                    if (drain.errorMessage != null) {
-                        return@withLock SyncRunOutcome.Error(
-                            message = drain.errorMessage,
-                            disconnectedWhileProcessing = drain.disconnectedWhileProcessing
-                        )
+                    when (val remote = fetchRemoteBatchState(client, baseUrl, pc.sessionToken, open.batchId)) {
+                        is RemoteBatchState.Unauthorized -> {
+                            return@withLock SyncRunOutcome.Error("Pairing expired on ${pc.pcName}. Re-pair to sync.")
+                        }
+                        is RemoteBatchState.Forbidden -> {
+                            repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, open.batchId, "cancelled")
+                            resetBatchProcessingItems(deviceId, pc.pcId, open.batchId, "pending_pc")
+                        }
+                        is RemoteBatchState.NotFound -> {
+                            repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, open.batchId, "acked")
+                            resetBatchProcessingItems(deviceId, pc.pcId, open.batchId, "pending_pc")
+                        }
+                        is RemoteBatchState.Found -> {
+                            when (remote.state) {
+                                "acked" -> {
+                                    repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, open.batchId, "acked")
+                                }
+                                "failed", "error" -> {
+                                    repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, open.batchId, "failed")
+                                    resetBatchProcessingItems(deviceId, pc.pcId, open.batchId, "failed")
+                                }
+                                "cleanup_pending" -> {
+                                    val digest = remote.deltaSha256?.takeIf { it.isNotBlank() } ?: open.deltaSha256.orEmpty()
+                                    if (digest.isNotBlank()) {
+                                        val acked = sendBatchAck(client, baseUrl, pc.sessionToken, open.batchId, digest)
+                                        if (acked) {
+                                            repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, open.batchId, "acked")
+                                        } else {
+                                            allAcked = false
+                                        }
+                                    } else {
+                                        repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, open.batchId, "failed")
+                                        resetBatchProcessingItems(deviceId, pc.pcId, open.batchId, "failed")
+                                    }
+                                }
+                                "uploading" -> {
+                                    reconcileBatchUploadOffsets(deviceId, pc.pcId, open.batchId, remote.files)
+                                    resumableUploadingBatches.add(open)
+                                }
+                                else -> {
+                                    val drain = pollPullCommitAndAckBatch(
+                                        client = client,
+                                        baseUrl = baseUrl,
+                                        sessionToken = pc.sessionToken,
+                                        deviceId = deviceId,
+                                        pc = pc,
+                                        batchId = open.batchId,
+                                        batchCreatedAt = open.createdAt,
+                                        batchItemCount = open.totalItems,
+                                        totalPlannedItems = open.totalItems.coerceAtLeast(1),
+                                        completedBeforeBatch = totalProcessedAll,
+                                        activeBatchCount = 1,
+                                        onProgress = onProgress
+                                    )
+                                    if (drain.errorMessage != null) {
+                                        if (drain.disconnectedWhileProcessing) {
+                                            return@withLock SyncRunOutcome.Error(
+                                                message = drain.errorMessage,
+                                                disconnectedWhileProcessing = true
+                                            )
+                                        }
+                                        if (drain.authExpired) {
+                                            return@withLock SyncRunOutcome.Error(drain.errorMessage)
+                                        }
+                                        if (drain.needsReupload) {
+                                            repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, open.batchId, "uploading")
+                                            val refreshed = fetchRemoteBatchState(client, baseUrl, pc.sessionToken, open.batchId)
+                                            if (refreshed is RemoteBatchState.Found && refreshed.state == "uploading") {
+                                                reconcileBatchUploadOffsets(deviceId, pc.pcId, open.batchId, refreshed.files)
+                                            }
+                                            resumableUploadingBatches.add(open.copy(status = "uploading"))
+                                        } else if (!drain.batchFailedOnPc) {
+                                            return@withLock SyncRunOutcome.Error(drain.errorMessage)
+                                        }
+                                    } else {
+                                        totalReady += drain.readyCount
+                                        totalProcessedAll += drain.totalProcessed
+                                        totalNewUnnamed += drain.newUnnamedPeopleCount
+                                        lastBatchId = open.batchId
+                                        if (!drain.acked) allAcked = false
+                                    }
+                                }
+                            }
+                        }
+                        is RemoteBatchState.TransientError -> {
+                            if (open.status in setOf("queued", "processing", "ready", "cleanup_pending")) {
+                                val drain = pollPullCommitAndAckBatch(
+                                    client = client,
+                                    baseUrl = baseUrl,
+                                    sessionToken = pc.sessionToken,
+                                    deviceId = deviceId,
+                                    pc = pc,
+                                    batchId = open.batchId,
+                                    batchCreatedAt = open.createdAt,
+                                    batchItemCount = open.totalItems,
+                                    totalPlannedItems = open.totalItems.coerceAtLeast(1),
+                                    completedBeforeBatch = totalProcessedAll,
+                                    activeBatchCount = 1,
+                                    onProgress = onProgress
+                                )
+                                if (drain.errorMessage != null) {
+                                    if (drain.disconnectedWhileProcessing) {
+                                        return@withLock SyncRunOutcome.Error(
+                                            message = drain.errorMessage,
+                                            disconnectedWhileProcessing = true
+                                        )
+                                    }
+                                    if (drain.authExpired) {
+                                        return@withLock SyncRunOutcome.Error(drain.errorMessage)
+                                    }
+                                    if (drain.needsReupload) {
+                                        repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, open.batchId, "uploading")
+                                        resumableUploadingBatches.add(open.copy(status = "uploading"))
+                                    } else if (!drain.batchFailedOnPc) {
+                                        return@withLock SyncRunOutcome.Error(drain.errorMessage)
+                                    }
+                                } else {
+                                    totalReady += drain.readyCount
+                                    totalProcessedAll += drain.totalProcessed
+                                    totalNewUnnamed += drain.newUnnamedPeopleCount
+                                    lastBatchId = open.batchId
+                                    if (!drain.acked) allAcked = false
+                                }
+                            } else {
+                                resumableUploadingBatches.add(open)
+                            }
+                        }
                     }
-                    totalReady += drain.readyCount
-                    totalProcessedAll += drain.totalProcessed
-                    totalNewUnnamed += drain.newUnnamedPeopleCount
-                    lastBatchId = open.batchId
-                    if (!drain.acked) allAcked = false
+                }
+
+                // Self-heal any items stuck in 'processing' when no active queued/processing batches remain on PC
+                val remainingOpenAfterDrain = repository.dao.getAllOpenSyncBatchesForPc(deviceId, pc.pcId)
+                if (remainingOpenAfterDrain.none { it.status in setOf("queued", "processing") }) {
+                    repository.dao.resetOrphanedProcessingMediaToState("pending_pc")
                 }
 
                 // 3. Build authorized local scope & run Protocol v3 Startup Identity Sync BEFORE media upload
@@ -1201,22 +1333,52 @@ class PcSyncClient(
                     else plan.missingStages.isNotEmpty() || item.pcAnalysisState != "ready"
                 }
 
-                // Release unused probe batch cleanly if we won't reuse it for new work
-                val plannedBatches = PcSyncV3Protocol.planHomogeneousBatches(
+                // Reuse resumable uploading batches whose file hashes overlap planned work; cancel unused stubs cleanly
+                val rawPlannedBatches = PcSyncV3Protocol.planHomogeneousBatches(
                     items = finalWorkItems,
                     planByHash = planByHash,
                     caps = caps
                 ) { idx, kind ->
-                    if (idx == 0 && existingOpenBatches.none { it.batchId == probeBatchId }) {
+                    if (idx == 0 && resumableUploadingBatches.isEmpty()) {
                         probeBatchId
                     } else {
                         "b_${kind}_${idx}_${UUID.randomUUID().toString().take(8)}"
                     }
                 }
+                val reusedBatchIds = mutableSetOf<String>()
+                val plannedBatches = if (resumableUploadingBatches.isEmpty() || rawPlannedBatches.isEmpty()) {
+                    rawPlannedBatches
+                } else {
+                    val uploadHashesByBatch = resumableUploadingBatches.associate { ub ->
+                        ub.batchId to repository.dao.getSyncUploadHashesForBatch(deviceId, pc.pcId, ub.batchId).toSet()
+                    }
+                    rawPlannedBatches.map { pb ->
+                        val pbHashes = pb.items.map { it.first.fileHash }.toSet()
+                        val match = if (!pb.cacheOnly) {
+                            resumableUploadingBatches.firstOrNull { ub ->
+                                ub.batchId !in reusedBatchIds &&
+                                    (uploadHashesByBatch[ub.batchId].orEmpty() intersect pbHashes).isNotEmpty()
+                            }
+                        } else null
+                        if (match != null) {
+                            reusedBatchIds.add(match.batchId)
+                            pb.copy(batchId = match.batchId)
+                        } else {
+                            pb
+                        }
+                    }
+                }
+                for (ub in resumableUploadingBatches) {
+                    if (ub.batchId !in reusedBatchIds) {
+                        repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, ub.batchId, "cancelled")
+                        sendBatchAck(client, baseUrl, pc.sessionToken, ub.batchId, "", cancel = true)
+                    }
+                }
 
                 if (plannedBatches.isEmpty()) {
                     if (probeBatchId.startsWith("probe_")) {
-                        sendBatchAck(client, baseUrl, pc.sessionToken, probeBatchId, "")
+                        probeConsumedOrAcked = true
+                        sendBatchAck(client, baseUrl, pc.sessionToken, probeBatchId, "", cancel = true)
                     }
                     repository.updatePairedPcSyncStatsIfUnchanged(
                         pcId = pc.pcId,
@@ -1249,39 +1411,13 @@ class PcSyncClient(
                 val totalPlannedItems = finalWorkItems.size
                 val openBatchPermits = Semaphore(caps.maxOpenBatchesPerMember.coerceIn(1, 4))
                 val triggeredChannel = Channel<TriggeredBatch>(Channel.UNLIMITED)
-                val progressLock = Mutex()
+                val progressLock = Any()
+                val tracker = SyncPipelineProgressTracker(totalPlannedItems)
                 var uploadedItemsSoFar = 0
                 var committedItemsSoFar = 0
                 var skippedOversized = 0
-                var inFlightBatches = 0
 
-                suspend fun emitPipelineProgress(
-                    uiState: PcConnectionUiState,
-                    label: String,
-                    analysisFrac: Float,
-                    stageProgress: PcStageProgress = PcStageProgress(),
-                    currentStage: String? = null
-                ) {
-                    progressLock.withLock {
-                        val txFrac = (uploadedItemsSoFar.toFloat() / totalPlannedItems.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        val anFrac = ((committedItemsSoFar.toFloat() + analysisFrac) / totalPlannedItems.coerceAtLeast(1)).coerceIn(0f, 1f)
-                        onProgress(
-                            SyncProgressUpdate(
-                                uiState = uiState,
-                                phaseLabel = label,
-                                transferFraction = txFrac,
-                                analysisFraction = maxOf(anFrac, analysisFrac.coerceIn(0f, 1f)),
-                                stageProgress = stageProgress,
-                                completedItems = committedItemsSoFar,
-                                totalItems = totalPlannedItems,
-                                currentStage = currentStage,
-                                activeBatches = inFlightBatches
-                            )
-                        )
-                    }
-                }
-
-                var pipelineError: SyncRunOutcome.Error? = null
+                val pipelineErrorRef = java.util.concurrent.atomic.AtomicReference<SyncRunOutcome.Error?>(null)
 
                 coroutineScope {
                     // Collector coroutine: polls status, pulls verified delta, commits atomically, and acks to free PC buffer!
@@ -1299,33 +1435,35 @@ class PcSyncClient(
                                     batchItemCount = tb.itemCount,
                                     totalPlannedItems = totalPlannedItems,
                                     completedBeforeBatch = committedItemsSoFar,
-                                    activeBatchCount = inFlightBatches,
+                                    activeBatchCount = 1,
                                     onProgress = { upd ->
-                                        onProgress(
-                                            upd.copy(
-                                                transferFraction = (uploadedItemsSoFar.toFloat() / totalPlannedItems.coerceAtLeast(1)).coerceIn(0f, 1f),
-                                                completedItems = committedItemsSoFar + upd.completedItems,
-                                                totalItems = totalPlannedItems,
-                                                activeBatches = inFlightBatches
-                                            )
-                                        )
+                                        val stabilized = synchronized(progressLock) {
+                                            tracker.recordCollectorUpdate(upd, tb.itemCount)
+                                        }
+                                        onProgress(stabilized)
                                     }
                                 )
                                 if (drain.errorMessage != null) {
-                                    pipelineError = SyncRunOutcome.Error(
-                                        message = drain.errorMessage,
-                                        disconnectedWhileProcessing = drain.disconnectedWhileProcessing
+                                    pipelineErrorRef.compareAndSet(
+                                        null,
+                                        SyncRunOutcome.Error(
+                                            message = drain.errorMessage,
+                                            disconnectedWhileProcessing = drain.disconnectedWhileProcessing
+                                        )
                                     )
                                 } else {
                                     totalReady += drain.readyCount
                                     totalProcessedAll += drain.totalProcessed
                                     totalNewUnnamed += drain.newUnnamedPeopleCount
                                     committedItemsSoFar += tb.itemCount
+                                    synchronized(progressLock) {
+                                        tracker.recordBatchCommitted(tb.itemCount)
+                                    }
                                     lastBatchId = tb.batchId
                                     if (!drain.acked) allAcked = false
                                 }
                             } finally {
-                                progressLock.withLock { inFlightBatches = (inFlightBatches - 1).coerceAtLeast(0) }
+                                synchronized(progressLock) { tracker.recordBatchDrained() }
                                 if (tb.hasPermit) openBatchPermits.release()
                             }
                         }
@@ -1336,7 +1474,7 @@ class PcSyncClient(
                         val pendingQueue = ArrayDeque(plannedBatches)
                         var splitSeq = 0
                         try {
-                            while (pendingQueue.isNotEmpty() && pipelineError == null) {
+                            while (pendingQueue.isNotEmpty() && pipelineErrorRef.get() == null) {
                                 currentCoroutineContext().ensureActive()
                                 val planned = pendingQueue.removeFirst()
 
@@ -1346,11 +1484,15 @@ class PcSyncClient(
                                     val batchId = planned.batchId
                                     val batchCreatedAt = repository.nowUtcIso()
 
-                                    // Handshake this batch (retrying cleanly on HTTP 429 while collector drains!)
-                                    if (batchId != probeBatchId) {
+                                    // Handshake this batch (skipping already-open probe or resumed uploading batch; retrying cleanly on HTTP 429)
+                                    if (batchId == probeBatchId) {
+                                        probeConsumedOrAcked = true
+                                    } else if (batchId in reusedBatchIds) {
+                                        // Resumed uploading batch already exists on PC in 'uploading' state
+                                    } else {
                                         var handshakeOk = false
                                         var attempts = 0
-                                        while (!handshakeOk && attempts < 30 && pipelineError == null) {
+                                        while (!handshakeOk && attempts < 30 && pipelineErrorRef.get() == null) {
                                             attempts++
                                             when (
                                                 val h = performHandshake(
@@ -1364,24 +1506,29 @@ class PcSyncClient(
                                             ) {
                                                 is HandshakeOutcome.Ok -> handshakeOk = true
                                                 is HandshakeOutcome.RetryLater -> {
-                                                    emitPipelineProgress(
-                                                        uiState = PcConnectionUiState.ANALYZING_ON_PC,
-                                                        label = "Waiting for ${pc.pcName} to finish current batch...",
-                                                        analysisFrac = 0.5f
-                                                    )
+                                                    val upd = synchronized(progressLock) {
+                                                        tracker.recordWait("Waiting for ${pc.pcName} to finish current batch...")
+                                                    }
+                                                    onProgress(upd)
                                                     delay(h.retryAfterSec.coerceIn(1, 5) * 1000L)
                                                 }
                                                 is HandshakeOutcome.Incompatible -> {
-                                                    pipelineError = SyncRunOutcome.Error(h.message)
+                                                    pipelineErrorRef.compareAndSet(null, SyncRunOutcome.Error(h.message))
                                                     break
                                                 }
                                                 is HandshakeOutcome.Error -> {
-                                                    pipelineError = SyncRunOutcome.Error(h.message)
+                                                    pipelineErrorRef.compareAndSet(null, SyncRunOutcome.Error(h.message))
                                                     break
                                                 }
                                             }
                                         }
-                                        if (!handshakeOk) break
+                                        if (!handshakeOk) {
+                                            pipelineErrorRef.compareAndSet(
+                                                null,
+                                                SyncRunOutcome.Error("PC stayed busy with active batches. Try again shortly.")
+                                            )
+                                            break
+                                        }
                                     }
 
                                     repository.dao.upsertSyncBatch(
@@ -1403,13 +1550,24 @@ class PcSyncClient(
                                         for (pair in planned.items) {
                                             if (isCopyStillAuthorizedForPc(pc.pcId, pair.second)) {
                                                 uploadedForBatch.add(pair)
-                                                inputKindByHash[pair.first.fileHash] = "original"
+                                                inputKindByHash[pair.first.fileHash] =
+                                                    if (pair.first.mediaType == "video" && pc.videoUploadMode == "proxy_720p") "proxy_720p"
+                                                    else "original"
                                                 uploadedItemsSoFar++
                                             }
                                         }
+                                        if (uploadedForBatch.isNotEmpty()) {
+                                            val upd = synchronized(progressLock) {
+                                                tracker.recordUploadStep(
+                                                    itemsUploadedIncrement = uploadedForBatch.size,
+                                                    label = "Sending ${uploadedItemsSoFar.coerceAtLeast(1)} of $totalPlannedItems items to ${pc.pcName}..."
+                                                )
+                                            }
+                                            onProgress(upd)
+                                        }
                                     } else {
                                         var idx = 0
-                                        while (idx < planned.items.size && pipelineError == null) {
+                                        while (idx < planned.items.size && pipelineErrorRef.get() == null) {
                                             currentCoroutineContext().ensureActive()
                                             val (item, copy) = planned.items[idx]
                                             if (!isCopyStillAuthorizedForPc(pc.pcId, copy)) {
@@ -1417,11 +1575,13 @@ class PcSyncClient(
                                                 continue
                                             }
 
-                                            emitPipelineProgress(
-                                                uiState = PcConnectionUiState.TRANSFERRING,
-                                                label = "Sending ${uploadedItemsSoFar + 1} of $totalPlannedItems items to ${pc.pcName}...",
-                                                analysisFrac = 0f
-                                            )
+                                            val uploadStepUpd = synchronized(progressLock) {
+                                                tracker.recordUploadStep(
+                                                    itemsUploadedIncrement = 0,
+                                                    label = "Sending ${uploadedItemsSoFar + 1} of $totalPlannedItems items to ${pc.pcName}..."
+                                                )
+                                            }
+                                            onProgress(uploadStepUpd)
 
                                             val uri = Uri.parse(copy.mobileUri)
                                             var uploadInputKind = "original"
@@ -1449,47 +1609,69 @@ class PcSyncClient(
                                                 continue
                                             }
 
-                                            val existingUpload = repository.dao.getSyncUpload(deviceId, pc.pcId, batchId, item.fileHash)
-                                            val startOffset = if (existingUpload != null && existingUpload.payloadSha256 == payloadSha) {
-                                                existingUpload.durableOffset.coerceIn(0L, payloadBytes)
-                                            } else 0L
                                             val uploadRole = if (item.fileHash in refOnlyHashes) "person_reference" else "new_media"
 
                                             var itemDone = false
                                             var bufferRetries = 0
+                                            var transientIoRetries = 0
+                                            var offsetResetRetried = false
                                             var splitRemainder = false
-                                            while (!itemDone && bufferRetries < 30 && pipelineError == null) {
-                                                val chunkRes = streamFileInChunks(
-                                                    client = client,
-                                                    baseUrl = baseUrl,
-                                                    sessionToken = pc.sessionToken,
-                                                    deviceId = deviceId,
-                                                    pcId = pc.pcId,
-                                                    batchId = batchId,
-                                                    fileHash = item.fileHash,
-                                                    payloadSha256 = payloadSha,
-                                                    totalBytes = payloadBytes,
-                                                    startOffset = startOffset,
-                                                    chunkSizeBytes = caps.maxChunkBytes,
-                                                    inputKind = uploadInputKind,
-                                                    uploadRole = uploadRole,
-                                                    verifyAuthorizedBeforeChunk = { isCopyStillAuthorizedForPc(pc.pcId, copy) },
-                                                    openStream = openStream
-                                                )
+                                            while (!itemDone && bufferRetries < 30 && pipelineErrorRef.get() == null) {
+                                                val latestUpload = repository.dao.getSyncUpload(deviceId, pc.pcId, batchId, item.fileHash)
+                                                val resumeOffset = if (latestUpload != null && latestUpload.payloadSha256 == payloadSha) {
+                                                    latestUpload.durableOffset.coerceIn(0L, payloadBytes)
+                                                } else 0L
+                                                val chunkRes = try {
+                                                    streamFileInChunks(
+                                                        client = client,
+                                                        baseUrl = baseUrl,
+                                                        sessionToken = pc.sessionToken,
+                                                        deviceId = deviceId,
+                                                        pcId = pc.pcId,
+                                                        batchId = batchId,
+                                                        fileHash = item.fileHash,
+                                                        payloadSha256 = payloadSha,
+                                                        totalBytes = payloadBytes,
+                                                        startOffset = resumeOffset,
+                                                        chunkSizeBytes = caps.maxChunkBytes,
+                                                        inputKind = uploadInputKind,
+                                                        uploadRole = uploadRole,
+                                                        verifyAuthorizedBeforeChunk = { isCopyStillAuthorizedForPc(pc.pcId, copy) },
+                                                        openStream = openStream
+                                                    )
+                                                } catch (ioe: IOException) {
+                                                    unwrapCertificateMismatch(ioe)?.let { throw it }
+                                                    if (transientIoRetries < 2) {
+                                                        transientIoRetries++
+                                                        delay(1000L * transientIoRetries)
+                                                        val remoteState = fetchRemoteBatchState(client, baseUrl, pc.sessionToken, batchId)
+                                                        if (remoteState is RemoteBatchState.Found) {
+                                                            reconcileBatchUploadOffsets(deviceId, pc.pcId, batchId, remoteState.files)
+                                                        }
+                                                        continue
+                                                    }
+                                                    throw ioe
+                                                }
                                                 when (chunkRes) {
                                                     is ChunkUploadResult.Uploaded -> {
                                                         uploadedForBatch.add(item to copy)
                                                         inputKindByHash[item.fileHash] = uploadInputKind
                                                         uploadedItemsSoFar++
+                                                        val txUpd = synchronized(progressLock) {
+                                                            tracker.recordUploadStep(
+                                                                itemsUploadedIncrement = 1,
+                                                                label = "Sending $uploadedItemsSoFar of $totalPlannedItems items to ${pc.pcName}..."
+                                                            )
+                                                        }
+                                                        onProgress(txUpd)
                                                         itemDone = true
                                                     }
                                                     is ChunkUploadResult.BufferFull -> {
                                                         bufferRetries++
-                                                        emitPipelineProgress(
-                                                            uiState = PcConnectionUiState.ANALYZING_ON_PC,
-                                                            label = "Waiting for ${pc.pcName} upload buffer...",
-                                                            analysisFrac = 0.4f
-                                                        )
+                                                        val waitUpd = synchronized(progressLock) {
+                                                            tracker.recordWait("Waiting for ${pc.pcName} upload buffer...")
+                                                        }
+                                                        onProgress(waitUpd)
                                                         delay(chunkRes.retryAfterSec.coerceIn(1, 5) * 1000L)
                                                     }
                                                     is ChunkUploadResult.BatchExceedsBuffer -> {
@@ -1512,12 +1694,41 @@ class PcSyncClient(
                                                         itemDone = true
                                                     }
                                                     is ChunkUploadResult.Failed -> {
-                                                        pipelineError = SyncRunOutcome.Error(
-                                                            "Upload failed (HTTP ${chunkRes.code}): ${chunkRes.detail}"
-                                                        )
-                                                        itemDone = true
+                                                        val isResettableMismatch = (chunkRes.code == 409 && "offset" in chunkRes.detail.lowercase()) ||
+                                                            chunkRes.code == 422
+                                                        if (isResettableMismatch && !offsetResetRetried) {
+                                                            offsetResetRetried = true
+                                                            repository.dao.upsertSyncUpload(
+                                                                SyncUploadEntity(
+                                                                    deviceId = deviceId,
+                                                                    pcId = pc.pcId,
+                                                                    batchId = batchId,
+                                                                    originalSha256 = item.fileHash,
+                                                                    payloadSha256 = payloadSha,
+                                                                    payloadBytes = payloadBytes,
+                                                                    durableOffset = 0L,
+                                                                    inputKind = uploadInputKind
+                                                                )
+                                                            )
+                                                        } else {
+                                                            pipelineErrorRef.compareAndSet(
+                                                                null,
+                                                                SyncRunOutcome.Error(
+                                                                    "Upload failed (HTTP ${chunkRes.code}): ${chunkRes.detail}"
+                                                                )
+                                                            )
+                                                            itemDone = true
+                                                        }
                                                     }
                                                 }
+                                            }
+                                            if (!itemDone && pipelineErrorRef.get() == null) {
+                                                pipelineErrorRef.compareAndSet(
+                                                    null,
+                                                    SyncRunOutcome.Error(
+                                                        "PC upload buffer remained full. Try again shortly."
+                                                    )
+                                                )
                                             }
                                             proxyFile?.delete()
                                             if (splitRemainder) break
@@ -1538,7 +1749,8 @@ class PcSyncClient(
                                     }
 
                                     if (uploadedForBatch.isEmpty()) {
-                                        sendBatchAck(client, baseUrl, pc.sessionToken, batchId, "")
+                                        repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, batchId, "cancelled")
+                                        sendBatchAck(client, baseUrl, pc.sessionToken, batchId, "", cancel = true)
                                         continue
                                     }
 
@@ -1561,17 +1773,45 @@ class PcSyncClient(
                                         })
                                     }.toString()
 
-                                    val triggerReq = Request.Builder()
-                                        .url("$baseUrl/sync/trigger-upgrade")
-                                        .header("Authorization", "Bearer ${pc.sessionToken}")
-                                        .post(triggerPayload.toRequestBody(JSON_MEDIA_TYPE))
-                                        .build()
-
-                                    val triggerOk = executeCancellable(client, triggerReq).use { resp ->
-                                        if (!resp.isSuccessful) {
-                                            pipelineError = SyncRunOutcome.Error("PC could not start analysis (HTTP ${resp.code}).")
+                                    var triggerOk = false
+                                    for (trigAttempt in 0 until 5) {
+                                        val triggerReq = Request.Builder()
+                                            .url("$baseUrl/sync/trigger-upgrade")
+                                            .header("Authorization", "Bearer ${pc.sessionToken}")
+                                            .post(triggerPayload.toRequestBody(JSON_MEDIA_TYPE))
+                                            .build()
+                                        var shouldRetry = false
+                                        triggerOk = try {
+                                            executeCancellable(client, triggerReq).use { resp ->
+                                                if (resp.isSuccessful) {
+                                                    true
+                                                } else {
+                                                    val errBody = resp.body?.string().orEmpty()
+                                                    if (resp.code == 409 && "in progress" in errBody.lowercase() && trigAttempt < 4) {
+                                                        shouldRetry = true
+                                                        false
+                                                    } else {
+                                                        pipelineErrorRef.compareAndSet(null, SyncRunOutcome.Error("PC could not start analysis (HTTP ${resp.code})."))
+                                                        false
+                                                    }
+                                                }
+                                            }
+                                        } catch (ioe: IOException) {
+                                            unwrapCertificateMismatch(ioe)?.let { throw it }
+                                            if (trigAttempt < 4) {
+                                                shouldRetry = true
+                                            } else {
+                                                pipelineErrorRef.compareAndSet(
+                                                    null,
+                                                    SyncRunOutcome.Error(
+                                                        ioe.localizedMessage ?: "Connection to ${pc.pcName} interrupted."
+                                                    )
+                                                )
+                                            }
                                             false
-                                        } else true
+                                        }
+                                        if (triggerOk || !shouldRetry) break
+                                        delay(500L)
                                     }
                                     if (!triggerOk) break
 
@@ -1593,7 +1833,7 @@ class PcSyncClient(
                                         )
                                     }
 
-                                    progressLock.withLock { inFlightBatches++ }
+                                    synchronized(progressLock) { tracker.recordBatchTriggered() }
                                     permitTransferred = true
                                     triggeredChannel.send(
                                         TriggeredBatch(
@@ -1604,6 +1844,19 @@ class PcSyncClient(
                                             hasPermit = true
                                         )
                                     )
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (e: CertificatePinMismatchException) {
+                                    throw e
+                                } catch (ioe: IOException) {
+                                    unwrapCertificateMismatch(ioe)?.let { throw it }
+                                    pipelineErrorRef.compareAndSet(
+                                        null,
+                                        SyncRunOutcome.Error(
+                                            ioe.localizedMessage ?: "Connection to ${pc.pcName} interrupted."
+                                        )
+                                    )
+                                    break
                                 } finally {
                                     if (!permitTransferred) openBatchPermits.release()
                                 }
@@ -1617,7 +1870,7 @@ class PcSyncClient(
                     collectorJob.await()
                 }
 
-                pipelineError?.let { return@withLock it }
+                pipelineErrorRef.get()?.let { return@withLock it }
 
                 repository.updatePairedPcSyncStatsIfUnchanged(
                     pcId = pc.pcId,
@@ -1653,10 +1906,22 @@ class PcSyncClient(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: CertificatePinMismatchException) {
-                repository.dao.upsertPairedPc(pc.copy(certMismatchBlocked = true))
+                val latestPc = runCatching { repository.dao.getPairedPc(pc.pcId) }.getOrNull() ?: pc
+                repository.dao.upsertPairedPc(latestPc.copy(certMismatchBlocked = true))
                 SyncRunOutcome.CertificateMismatch(e.expectedSha256, e.actualSha256)
             } catch (e: Exception) {
+                unwrapCertificateMismatch(e)?.let { pinErr ->
+                    val latestPc = runCatching { repository.dao.getPairedPc(pc.pcId) }.getOrNull() ?: pc
+                    repository.dao.upsertPairedPc(latestPc.copy(certMismatchBlocked = true))
+                    return@withLock SyncRunOutcome.CertificateMismatch(pinErr.expectedSha256, pinErr.actualSha256)
+                }
                 SyncRunOutcome.Error(e.localizedMessage ?: "Connection to ${pc.pcName} interrupted.")
+            } finally {
+                if (createdProbeOnPc && !probeConsumedOrAcked && probeBatchId.startsWith("probe_")) {
+                    withContext(NonCancellable) {
+                        sendBatchAck(client, baseUrl, pc.sessionToken, probeBatchId, "", cancel = true)
+                    }
+                }
             }
         }
     }
@@ -1756,6 +2021,9 @@ class PcSyncClient(
                     .build()
 
                 val pageJson = executeCancellable(client, req).use { resp ->
+                    if (resp.code == 401 || resp.code == 403) {
+                        throw IllegalStateException("Pairing expired on PC (HTTP ${resp.code}). Re-pair to sync.")
+                    }
                     if (resp.code == 409) {
                         restartNeeded = true
                         return@use null
@@ -1856,6 +2124,9 @@ class PcSyncClient(
                 .post(body.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             executeCancellable(client, req).use { resp ->
+                if (resp.code == 401 || resp.code == 403) {
+                    throw IllegalStateException("Pairing expired on ${pc.pcName}. Re-pair to sync.")
+                }
                 if (resp.isSuccessful) {
                     val json = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
                     out.putAll(PcSyncV3Protocol.parsePlanResponse(json))
@@ -1863,6 +2134,105 @@ class PcSyncClient(
             }
         }
         return out
+    }
+
+    private sealed interface RemoteBatchState {
+        data class Found(
+            val state: String,
+            val error: String?,
+            val deltaSha256: String?,
+            val files: JSONObject?
+        ) : RemoteBatchState
+        data object NotFound : RemoteBatchState
+        data object Forbidden : RemoteBatchState
+        data object Unauthorized : RemoteBatchState
+        data class TransientError(val code: Int? = null) : RemoteBatchState
+    }
+
+    private suspend fun fetchRemoteBatchState(
+        client: OkHttpClient,
+        baseUrl: String,
+        sessionToken: String,
+        batchId: String
+    ): RemoteBatchState {
+        val req = Request.Builder()
+            .url("$baseUrl/sync/batch-state?batch_id=${Uri.encode(batchId)}")
+            .header("Authorization", "Bearer $sessionToken")
+            .get()
+            .build()
+        return try {
+            executeCancellable(client, req).use { resp ->
+                when (resp.code) {
+                    401 -> RemoteBatchState.Unauthorized
+                    403 -> RemoteBatchState.Forbidden
+                    404 -> RemoteBatchState.NotFound
+                    else -> {
+                        if (!resp.isSuccessful) {
+                            RemoteBatchState.TransientError(resp.code)
+                        } else {
+                            val json = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                            RemoteBatchState.Found(
+                                state = json.optString("state", "uploading"),
+                                error = if (json.isNull("error")) null else json.optString("error", "").takeIf { it.isNotBlank() },
+                                deltaSha256 = if (json.isNull("delta_sha256")) null else json.optString("delta_sha256", "").takeIf { it.isNotBlank() },
+                                files = json.optJSONObject("files")
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: CertificatePinMismatchException) {
+            throw e
+        } catch (e: Exception) {
+            unwrapCertificateMismatch(e)?.let { throw it }
+            RemoteBatchState.TransientError()
+        }
+    }
+
+    private suspend fun reconcileBatchUploadOffsets(
+        deviceId: String,
+        pcId: String,
+        batchId: String,
+        remoteFiles: JSONObject?
+    ) {
+        val trackedHashes = repository.dao.getSyncUploadHashesForBatch(deviceId, pcId, batchId)
+        for (hash in trackedHashes) {
+            val local = repository.dao.getSyncUpload(deviceId, pcId, batchId, hash) ?: continue
+            val remoteMeta = remoteFiles?.optJSONObject(hash)
+            val remoteOffset = remoteMeta?.optLong("bytes_received", 0L)?.coerceIn(0L, local.payloadBytes) ?: 0L
+            if (local.durableOffset != remoteOffset) {
+                repository.dao.upsertSyncUpload(local.copy(durableOffset = remoteOffset))
+            }
+        }
+    }
+
+    private suspend fun resetBatchProcessingItems(
+        deviceId: String,
+        pcId: String,
+        batchId: String,
+        toState: String
+    ) {
+        val hashes = repository.dao.getSyncUploadHashesForBatch(deviceId, pcId, batchId)
+        if (hashes.isNotEmpty()) {
+            hashes.chunked(500).forEach { chunk ->
+                repository.dao.resetMediaStateByHashes(chunk, "processing", toState)
+            }
+        }
+    }
+
+    private fun cleanupStaleProxyFiles() {
+        runCatching {
+            val dir = File(context.cacheDir, "sync_proxies")
+            if (!dir.exists()) return
+            val cutoff = System.currentTimeMillis() - 48L * 3600L * 1000L
+            dir.listFiles()?.forEach { f ->
+                if (f.name.endsWith(".tmp") || f.lastModified() < cutoff) {
+                    f.delete()
+                }
+            }
+        }
     }
 
     private suspend fun pollPullCommitAndAckBatch(
@@ -1880,10 +2250,11 @@ class PcSyncClient(
         onProgress: (SyncProgressUpdate) -> Unit
     ): BatchDrainResult {
         var pollState = "processing"
+        var remoteDeltaSha: String? = null
         var consecutiveErrors = 0
         val deadlineMs = android.os.SystemClock.elapsedRealtime() + 20L * 60_000L
 
-        while (pollState !in setOf("ready", "failed", "error", "acked")) {
+        while (pollState !in setOf("ready", "failed", "error", "acked", "cleanup_pending")) {
             currentCoroutineContext().ensureActive()
             if (android.os.SystemClock.elapsedRealtime() > deadlineMs) {
                 onProgress(
@@ -1906,44 +2277,90 @@ class PcSyncClient(
 
             try {
                 executeCancellable(client, stReq).use { resp ->
-                    if (resp.code == 404) {
-                        pollState = "acked"
-                    } else if (!resp.isSuccessful) {
-                        throw IllegalStateException("HTTP ${resp.code}")
-                    } else {
-                        val stJson = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
-                        pollState = stJson.optString("state", "processing")
-                        val overall = stJson.optDouble("progress", 0.35).toFloat().coerceIn(0f, 1f)
-                        val sp = parseStageProgress(stJson.optJSONObject("stage_progress"), overall)
-                        val stageName = if (stJson.isNull("current_stage")) null
-                        else stJson.optString("current_stage", "").takeIf { it.isNotBlank() }
-                        val doneInBatch = stJson.optInt("completed_items", 0)
-                        if (pollState == "failed" || pollState == "error") {
-                            val errMsg = stJson.optString("error", "PC analysis failed.")
-                            return BatchDrainResult(0, 0, batchItemCount, 0, 0, acked = false, errorMessage = errMsg)
+                    when (resp.code) {
+                        404 -> {
+                            pollState = "acked"
                         }
-                        val friendlyStage = when (stageName) {
-                            "prepare" -> "Preparing media"
-                            "faces" -> "Recognizing people"
-                            "captions" -> "Understanding scenes"
-                            "ocr" -> "Reading text"
-                            "speech" -> "Transcribing speech"
-                            "embedding" -> "Indexing meaning"
-                            else -> "Analyzing"
-                        }
-                        onProgress(
-                            SyncProgressUpdate(
-                                uiState = PcConnectionUiState.ANALYZING_ON_PC,
-                                phaseLabel = "$friendlyStage on ${pc.pcName} (${(overall * 100).toInt()}%)...",
-                                transferFraction = 1f,
-                                analysisFraction = overall,
-                                stageProgress = sp,
-                                completedItems = doneInBatch,
-                                totalItems = totalPlannedItems,
-                                currentStage = stageName,
-                                activeBatches = activeBatchCount
+                        401 -> {
+                            return BatchDrainResult(
+                                0, 0, 0, 0, 0,
+                                acked = false,
+                                authExpired = true,
+                                errorMessage = "Pairing expired on ${pc.pcName}. Re-pair to sync."
                             )
-                        )
+                        }
+                        403 -> {
+                            repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, batchId, "cancelled")
+                            resetBatchProcessingItems(deviceId, pc.pcId, batchId, "pending_pc")
+                            return BatchDrainResult(
+                                0, 0, 0, 0, 0,
+                                acked = false,
+                                errorMessage = "Batch belongs to a different profile on ${pc.pcName}."
+                            )
+                        }
+                        else -> {
+                            if (!resp.isSuccessful) {
+                                throw IllegalStateException("HTTP ${resp.code}")
+                            }
+                            val stJson = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                            pollState = stJson.optString("state", "processing")
+                            val overall = stJson.optDouble("progress", 0.35).toFloat().coerceIn(0f, 1f)
+                            val sp = parseStageProgress(stJson.optJSONObject("stage_progress"), overall)
+                            val stageName = if (stJson.isNull("current_stage")) null
+                            else stJson.optString("current_stage", "").takeIf { it.isNotBlank() }
+                            val doneInBatch = stJson.optInt("completed_items", 0)
+                            if (pollState == "failed" || pollState == "error") {
+                                val errMsg = stJson.optString("error", "PC analysis failed.")
+                                repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, batchId, "failed")
+                                resetBatchProcessingItems(deviceId, pc.pcId, batchId, "failed")
+                                return BatchDrainResult(0, 0, batchItemCount, 0, 0, acked = false, batchFailedOnPc = true, errorMessage = errMsg)
+                            }
+                            if (pollState == "uploading") {
+                                repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, batchId, "uploading")
+                                resetBatchProcessingItems(deviceId, pc.pcId, batchId, "pending_pc")
+                                return BatchDrainResult(0, 0, 0, 0, 0, acked = false, needsReupload = true, errorMessage = "Upload incomplete on PC; resuming upload.")
+                            }
+                            if (pollState == "cleanup_pending") {
+                                val errText = if (stJson.isNull("error")) null else stJson.optString("error", "").takeIf { it.isNotBlank() }
+                                val statusDigest = if (stJson.isNull("delta_sha256")) null else stJson.optString("delta_sha256", "").takeIf { it.isNotBlank() }
+                                val existingBatch = repository.dao.getSyncBatch(deviceId, pc.pcId, batchId)
+                                remoteDeltaSha = statusDigest ?: existingBatch?.deltaSha256
+                                if (remoteDeltaSha.isNullOrBlank()) {
+                                    if (!errText.isNullOrBlank()) {
+                                        repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, batchId, "failed")
+                                        resetBatchProcessingItems(deviceId, pc.pcId, batchId, "failed")
+                                        return BatchDrainResult(0, 0, batchItemCount, 0, 0, acked = false, batchFailedOnPc = true, errorMessage = errText)
+                                    } else {
+                                        repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, batchId, "cancelled")
+                                        resetBatchProcessingItems(deviceId, pc.pcId, batchId, "pending_pc")
+                                        return BatchDrainResult(0, 0, 0, 0, 0, acked = false)
+                                    }
+                                }
+                            } else {
+                                val friendlyStage = when (stageName) {
+                                    "prepare" -> "Preparing media"
+                                    "faces" -> "Recognizing people"
+                                    "captions" -> "Understanding scenes"
+                                    "ocr" -> "Reading text"
+                                    "speech" -> "Transcribing speech"
+                                    "embedding" -> "Indexing meaning"
+                                    else -> "Analyzing"
+                                }
+                                onProgress(
+                                    SyncProgressUpdate(
+                                        uiState = PcConnectionUiState.ANALYZING_ON_PC,
+                                        phaseLabel = "$friendlyStage on ${pc.pcName} (${(overall * 100).toInt()}%)...",
+                                        transferFraction = 1f,
+                                        analysisFraction = overall,
+                                        stageProgress = sp,
+                                        completedItems = doneInBatch,
+                                        totalItems = totalPlannedItems,
+                                        currentStage = stageName,
+                                        activeBatches = activeBatchCount
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
                 consecutiveErrors = 0
@@ -1951,7 +2368,8 @@ class PcSyncClient(
                 throw ce
             } catch (e: CertificatePinMismatchException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                unwrapCertificateMismatch(e)?.let { throw it }
                 consecutiveErrors++
                 if (consecutiveErrors >= 4) {
                     onProgress(
@@ -1968,8 +2386,18 @@ class PcSyncClient(
                 delay(1500L)
                 continue
             }
-            if (pollState == "ready" || pollState == "acked") break
+            if (pollState == "ready" || pollState == "acked" || pollState == "cleanup_pending") break
             delay(800L)
+        }
+
+        if (pollState == "cleanup_pending") {
+            val digest = remoteDeltaSha.orEmpty()
+            val acked = if (digest.isNotBlank()) sendBatchAck(client, baseUrl, sessionToken, batchId, digest) else false
+            if (acked) {
+                repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, batchId, "acked")
+                return BatchDrainResult(0, 0, 0, 0, 0, acked = true)
+            }
+            return BatchDrainResult(0, 0, 0, 0, 0, acked = false)
         }
 
         if (pollState == "acked") {
@@ -1985,6 +2413,7 @@ class PcSyncClient(
                     processedItems = batchItemCount
                 )
             )
+            resetBatchProcessingItems(deviceId, pc.pcId, batchId, "pending_pc")
             return BatchDrainResult(0, 0, 0, 0, 0, acked = true)
         }
 
@@ -2001,26 +2430,84 @@ class PcSyncClient(
             )
         )
 
-        val pullReq = Request.Builder()
-            .url("$baseUrl/sync/pull-delta?batch_id=${Uri.encode(batchId)}")
-            .header("Authorization", "Bearer $sessionToken")
-            .get()
-            .build()
-
-        val (deltaBytes, deltaDigest) = executeCancellable(client, pullReq).use { resp ->
-            if (!resp.isSuccessful) {
-                return BatchDrainResult(0, 0, 0, 0, 0, acked = false, errorMessage = "Failed to receive results (HTTP ${resp.code}).")
+        var pullResult: Pair<ByteArray, String>? = null
+        var lastPullError: String? = null
+        for (pullAttempt in 0 until 3) {
+            currentCoroutineContext().ensureActive()
+            val pullReq = Request.Builder()
+                .url("$baseUrl/sync/pull-delta?batch_id=${Uri.encode(batchId)}")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+            try {
+                val attemptRes = executeCancellable(client, pullReq).use { resp ->
+                    if (!resp.isSuccessful) {
+                        lastPullError = "Failed to receive results (HTTP ${resp.code})."
+                        when {
+                            resp.code == 401 -> return BatchDrainResult(
+                                0, 0, 0, 0, 0,
+                                acked = false,
+                                authExpired = true,
+                                errorMessage = "Pairing expired on ${pc.pcName}. Re-pair to sync."
+                            )
+                            resp.code == 409 -> {
+                                val remote = fetchRemoteBatchState(client, baseUrl, sessionToken, batchId)
+                                if (remote is RemoteBatchState.Found && remote.state == "uploading") {
+                                    repository.dao.updateSyncBatchStatus(deviceId, pc.pcId, batchId, "uploading")
+                                    resetBatchProcessingItems(deviceId, pc.pcId, batchId, "pending_pc")
+                                    return BatchDrainResult(0, 0, 0, 0, 0, acked = false, needsReupload = true, errorMessage = "Upload incomplete on PC; resuming upload.")
+                                }
+                                if (pullAttempt < 2) null
+                                else return BatchDrainResult(0, 0, 0, 0, 0, acked = false, errorMessage = lastPullError)
+                            }
+                            resp.code >= 500 && pullAttempt < 2 -> null
+                            else -> return BatchDrainResult(0, 0, 0, 0, 0, acked = false, errorMessage = lastPullError)
+                        }
+                    } else {
+                        val expectedSha = resp.header("X-Delta-Sha256")?.trim()?.lowercase().orEmpty()
+                        val raw = resp.body?.bytes() ?: ByteArray(0)
+                        val actualSha = sha256Hex(raw)
+                        if (expectedSha.isBlank() || !isValidSha256Hex(expectedSha) || expectedSha != actualSha) {
+                            lastPullError = "Result integrity check failed. Aborted safely."
+                            if (pullAttempt < 2) null
+                            else return BatchDrainResult(0, 0, 0, 0, 0, acked = false, errorMessage = lastPullError)
+                        } else {
+                            raw to actualSha
+                        }
+                    }
+                }
+                if (attemptRes != null) {
+                    pullResult = attemptRes
+                    break
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: CertificatePinMismatchException) {
+                throw e
+            } catch (ioe: IOException) {
+                unwrapCertificateMismatch(ioe)?.let { throw it }
+                lastPullError = ioe.localizedMessage ?: "Connection interrupted while receiving results."
+                if (pullAttempt >= 2) {
+                    return BatchDrainResult(
+                        0, 0, 0, 0, 0,
+                        acked = false,
+                        disconnectedWhileProcessing = true,
+                        errorMessage = lastPullError
+                    )
+                }
             }
-            val expectedSha = resp.header("X-Delta-Sha256")?.trim()?.lowercase().orEmpty()
-            val raw = resp.body?.bytes() ?: ByteArray(0)
-            val actualSha = sha256Hex(raw)
-            if (expectedSha.isBlank() || !isValidSha256Hex(expectedSha) || expectedSha != actualSha) {
-                return BatchDrainResult(0, 0, 0, 0, 0, acked = false, errorMessage = "Result integrity check failed. Aborted safely.")
-            }
-            raw to actualSha
+            delay(1000L * (pullAttempt + 1))
         }
+        val (deltaBytes, deltaDigest) = pullResult
+            ?: return BatchDrainResult(0, 0, 0, 0, 0, acked = false, errorMessage = lastPullError ?: "Failed to receive results.")
 
-        val deltaJson = JSONObject(String(deltaBytes, Charsets.UTF_8))
+        val deltaJson = try {
+            JSONObject(String(deltaBytes, Charsets.UTF_8))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return BatchDrainResult(0, 0, 0, 0, 0, acked = false, errorMessage = "PC returned malformed analysis results.")
+        }
         val commitResult = commitDeltaAtomically(
             batchId = batchId,
             deviceId = deviceId,
@@ -2132,12 +2619,23 @@ class PcSyncClient(
         }
     }
 
+    private fun unwrapCertificateMismatch(t: Throwable): CertificatePinMismatchException? {
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth++ < 8) {
+            if (cur is CertificatePinMismatchException) return cur
+            cur = cur.cause
+        }
+        return null
+    }
+
     private suspend fun sendBatchAck(
         client: OkHttpClient,
         baseUrl: String,
         sessionToken: String,
         batchId: String,
-        deltaDigest: String
+        deltaDigest: String,
+        cancel: Boolean = false
     ): Boolean {
         return try {
             val req = Request.Builder()
@@ -2147,6 +2645,7 @@ class PcSyncClient(
                     JSONObject().apply {
                         put("batch_id", batchId)
                         put("delta_sha256", deltaDigest)
+                        if (cancel) put("cancel", true)
                     }.toString().toRequestBody(JSON_MEDIA_TYPE)
                 )
                 .build()
@@ -2161,18 +2660,24 @@ class PcSyncClient(
     }
 
     private fun computeStreamSizeAndSha256(openStream: () -> InputStream?): Pair<Long, String>? {
-        val stream = openStream() ?: return null
-        return stream.use { input ->
-            val digest = MessageDigest.getInstance("SHA-256")
-            val buf = ByteArray(128 * 1024)
-            var total = 0L
-            while (true) {
-                val read = input.read(buf)
-                if (read <= 0) break
-                digest.update(buf, 0, read)
-                total += read
+        val stream = runCatching { openStream() }.getOrNull() ?: return null
+        return try {
+            stream.use { input ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(128 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    digest.update(buf, 0, read)
+                    total += read
+                }
+                total to digest.digest().joinToString("") { "%02x".format(it) }
             }
-            total to digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (_: SecurityException) {
+            null
+        } catch (_: IOException) {
+            null
         }
     }
 
@@ -2193,7 +2698,7 @@ class PcSyncClient(
         verifyAuthorizedBeforeChunk: suspend () -> Boolean,
         openStream: () -> InputStream?
     ): ChunkUploadResult {
-        val stream = openStream() ?: return ChunkUploadResult.Aborted("Unable to open file.")
+        val stream = runCatching { openStream() }.getOrNull() ?: return ChunkUploadResult.Aborted("Unable to open file.")
         return stream.use { input ->
             var toSkip = startOffset
             while (toSkip > 0L) {
@@ -2352,4 +2857,116 @@ class PcSyncClient(
 
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+}
+
+/**
+ * Coordinates concurrent upload-ahead and batch-draining emissions so progress bars, stage bars,
+ * and top-level status pills never flicker backward or reset between pipelined batches.
+ */
+internal class SyncPipelineProgressTracker(private val totalPlannedItems: Int) {
+    private var uploadedItems: Int = 0
+    private var committedItems: Int = 0
+    private var inFlightBatches: Int = 0
+    private var latestStageProgress: PcStageProgress = PcStageProgress()
+    private var latestCurrentStage: String? = null
+    private var latestCollectorState: PcConnectionUiState? = null
+    private var latestCollectorLabel: String? = null
+    private var maxTransferFraction: Float = 0f
+    private var maxAnalysisFraction: Float = 0f
+
+    fun recordUploadStep(itemsUploadedIncrement: Int, label: String): SyncProgressUpdate {
+        if (itemsUploadedIncrement > 0) {
+            uploadedItems = (uploadedItems + itemsUploadedIncrement).coerceAtMost(totalPlannedItems)
+        }
+        val txFrac = (uploadedItems.toFloat() / totalPlannedItems.coerceAtLeast(1)).coerceIn(0f, 1f)
+        maxTransferFraction = maxOf(maxTransferFraction, txFrac)
+        val analyzingActive = inFlightBatches > 0
+        val stableState = if (analyzingActive) {
+            when (latestCollectorState) {
+                PcConnectionUiState.RECEIVING_RESULTS,
+                PcConnectionUiState.CLEANUP_PENDING -> PcConnectionUiState.ANALYZING_ON_PC
+                null -> PcConnectionUiState.ANALYZING_ON_PC
+                else -> latestCollectorState!!
+            }
+        } else {
+            PcConnectionUiState.TRANSFERRING
+        }
+        return SyncProgressUpdate(
+            uiState = stableState,
+            phaseLabel = if (analyzingActive && !latestCollectorLabel.isNullOrBlank()) latestCollectorLabel!! else label,
+            transferFraction = maxTransferFraction,
+            analysisFraction = maxAnalysisFraction,
+            stageProgress = latestStageProgress,
+            completedItems = committedItems,
+            totalItems = totalPlannedItems,
+            currentStage = if (analyzingActive) latestCurrentStage else null,
+            activeBatches = inFlightBatches
+        )
+    }
+
+    fun recordWait(label: String): SyncProgressUpdate {
+        val stableState = if (inFlightBatches > 0) PcConnectionUiState.ANALYZING_ON_PC else PcConnectionUiState.PC_AVAILABLE
+        return SyncProgressUpdate(
+            uiState = stableState,
+            phaseLabel = label,
+            transferFraction = maxTransferFraction,
+            analysisFraction = maxAnalysisFraction,
+            stageProgress = latestStageProgress,
+            completedItems = committedItems,
+            totalItems = totalPlannedItems,
+            currentStage = latestCurrentStage,
+            activeBatches = inFlightBatches
+        )
+    }
+
+    fun recordBatchTriggered() {
+        inFlightBatches++
+    }
+
+    fun recordCollectorUpdate(upd: SyncProgressUpdate, batchItemCount: Int): SyncProgressUpdate {
+        val batchFrac = upd.analysisFraction.coerceIn(0f, 1f)
+        val scaledOverall = ((committedItems.toFloat() + batchItemCount * batchFrac) /
+            totalPlannedItems.coerceAtLeast(1)).coerceIn(0f, 1f)
+        maxAnalysisFraction = maxOf(maxAnalysisFraction, scaledOverall)
+
+        // Preserve non-zero stage bars cleanly when transitioning between pipelined batches.
+        if (upd.uiState == PcConnectionUiState.ANALYZING_ON_PC || upd.uiState == PcConnectionUiState.RECEIVING_RESULTS || upd.uiState == PcConnectionUiState.CLEANUP_PENDING) {
+            latestStageProgress = upd.stageProgress
+        }
+        if (!upd.currentStage.isNullOrBlank()) {
+            latestCurrentStage = upd.currentStage
+        }
+
+        val allUploadsSubmitted = uploadedItems >= totalPlannedItems
+        val allowTerminalSubstate = allUploadsSubmitted && inFlightBatches <= 1
+        val stableState = if (!allowTerminalSubstate && upd.uiState in setOf(PcConnectionUiState.RECEIVING_RESULTS, PcConnectionUiState.CLEANUP_PENDING)) {
+            PcConnectionUiState.ANALYZING_ON_PC
+        } else {
+            upd.uiState
+        }
+        latestCollectorState = stableState
+        latestCollectorLabel = upd.phaseLabel
+
+        return SyncProgressUpdate(
+            uiState = stableState,
+            phaseLabel = upd.phaseLabel,
+            transferFraction = maxTransferFraction,
+            analysisFraction = maxAnalysisFraction,
+            stageProgress = latestStageProgress,
+            completedItems = (committedItems + upd.completedItems).coerceAtMost(totalPlannedItems),
+            totalItems = totalPlannedItems,
+            currentStage = latestCurrentStage,
+            activeBatches = inFlightBatches
+        )
+    }
+
+    fun recordBatchCommitted(itemCount: Int) {
+        committedItems = (committedItems + itemCount).coerceAtMost(totalPlannedItems)
+        val floorFrac = (committedItems.toFloat() / totalPlannedItems.coerceAtLeast(1)).coerceIn(0f, 1f)
+        maxAnalysisFraction = maxOf(maxAnalysisFraction, floorFrac)
+    }
+
+    fun recordBatchDrained() {
+        inFlightBatches = (inFlightBatches - 1).coerceAtLeast(0)
+    }
 }

@@ -1789,7 +1789,16 @@ class GalleryRepository(val database: GalleryDatabase) {
     // --- Paired PCs & Task History ---
 
     suspend fun savePairedPc(pc: PairedPcEntity) {
-        dao.upsertPairedPc(pc)
+        database.withTransaction {
+            val existing = dao.getPairedPc(pc.pcId)
+            if (existing != null && existing.sessionToken != pc.sessionToken) {
+                dao.cancelOpenBatchesForPc(pc.pcId)
+                if (dao.countActiveProcessingBatches() == 0) {
+                    dao.resetOrphanedProcessingMediaToState("pending_pc")
+                }
+            }
+            dao.upsertPairedPc(pc)
+        }
         bumpLibraryRevision()
     }
 
@@ -1828,6 +1837,9 @@ class GalleryRepository(val database: GalleryDatabase) {
             dao.deletePcPersonLinksForPc(pcId)
             dao.deleteTaskHistoryForPc(pcId)
             dao.deletePairedPc(pcId)
+            if (dao.countActiveProcessingBatches() == 0) {
+                dao.resetOrphanedProcessingMediaToState("pending_pc")
+            }
         }
         bumpLibraryRevision()
     }
@@ -1838,6 +1850,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                 dao.resetFailedTaskHistoryForPc(pcId)
             }
             dao.resetFailedMediaToPending()
+            dao.resetOrphanedProcessingMediaToState("pending_pc")
         }
         bumpLibraryRevision()
     }

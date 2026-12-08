@@ -32,7 +32,7 @@ def test_library_scoped_revoke_without_batch_id_and_foreign_batch_rejection(pc):
             json={"file_hashes": [file_hash], "reason": "album_excluded"},
         )
         assert resp.status_code == 200
-        assert resp.json()["revoked_items"] >= 1
+        assert resp.json()["revoked_count"] >= 1
         assert pc.PC_STORE.identity_state(member["member_id"], "observations")["items"] == []
 
         # Foreign active batch_id must still return 403
@@ -93,17 +93,17 @@ def test_vectorized_face_matching_matches_exact_cosine_across_many_clusters(stor
         sig = [0.0] * 32
         sig[i] = 1.0
         fh = f"{i:064x}"
-        obs = discover(store, fh, member_id=member_id, observations=[face(sig)])[0]
+        obs = discover(store, fh, library=member_id, observations=[face(sig)])[0]
         cluster_ids.append((obs["pc_person_id"], sig))
 
     # Re-query with a slightly perturbed version of cluster #17 -> must match cluster #17
     query_sig = list(cluster_ids[17][1])
     query_sig[31] = 0.05
     query_sig = _unit(query_sig)
-    matched = discover(store, "f" * 64, member_id=member_id, observations=[face(query_sig)])[0]
+    matched = discover(store, "f" * 64, library=member_id, observations=[face(query_sig)])[0]
     assert matched["pc_person_id"] == cluster_ids[17][0]
 
     # Revoking the seed item must invalidate the in-memory ref cache cleanly
     store.revoke(member_id, [f"{17:064x}", "f" * 64])
-    fresh = discover(store, "e" * 64, member_id=member_id, observations=[face(query_sig)])[0]
+    fresh = discover(store, "e" * 64, library=member_id, observations=[face(query_sig)])[0]
     assert fresh["pc_person_id"] != cluster_ids[17][0]

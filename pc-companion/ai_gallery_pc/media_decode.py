@@ -8,6 +8,8 @@ import threading
 
 def ffmpeg_frames(path, scratch, executable, width, height):
     import numpy as np
+    if width <= 0 or height <= 0:
+        raise RuntimeError(f"Invalid video dimensions ({width}x{height}) for FFmpeg fallback")
     scale = min(1, 768 / max(width, height))
     width, height = max(1, round(width * scale)), max(1, round(height * scale))
     command = [executable, "-hide_banner", "-i", str(path), "-map", "0:v:0", "-an",
@@ -23,7 +25,10 @@ def ffmpeg_frames(path, scratch, executable, width, height):
                     log.write(line)
                     match = pattern.search(line)
                     if match:
-                        timestamps.put(float(match[1]))
+                        try:
+                            timestamps.put(float(match[1]))
+                        except ValueError:
+                            timestamps.put(math.nan)
         finally:
             timestamps.put(None)
     reader = threading.Thread(target=read_log, daemon=True)
@@ -46,7 +51,14 @@ def ffmpeg_frames(path, scratch, executable, width, height):
     finally:
         if process.poll() is None:
             process.kill()
-        process.wait(timeout=10)
+        try:
+            process.wait(timeout=10)
+        except Exception:
+            pass
         reader.join(timeout=5)
-        process.stdout.close()
-        process.stderr.close()
+        for stream in (process.stdout, process.stderr):
+            try:
+                if stream:
+                    stream.close()
+            except Exception:
+                pass

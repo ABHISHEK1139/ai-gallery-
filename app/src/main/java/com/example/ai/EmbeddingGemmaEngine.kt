@@ -171,6 +171,12 @@ class EmbeddingGemmaEngine(private val context: Context) {
         if (!downloadMutex.tryLock()) {
             return@withContext Result.failure(IllegalStateException("Model download already in progress."))
         }
+        // Clean up orphaned .part/.prev staging files from prior killed downloads
+        modelDirectory.listFiles()?.forEach { f ->
+            if (f.name.startsWith("$DEFAULT_MODEL_FILE.") && (f.name.endsWith(".part") || f.name.endsWith(".prev"))) {
+                f.delete()
+            }
+        }
         val partFile = File(modelDirectory, "$DEFAULT_MODEL_FILE.${UUID.randomUUID().toString().take(8)}.part")
         try {
             if (!isOfficialGoogleModelUrl(downloadUrl)) {
@@ -331,7 +337,17 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     }
                     throw IllegalStateException("Could not save downloaded model file to storage.")
                 }
-                writeVerifiedSidecar(modelFile, computedSha256)
+                try {
+                    writeVerifiedSidecar(modelFile, computedSha256)
+                } catch (sidecarErr: Throwable) {
+                    if (hadExisting && backupFile.exists()) {
+                        modelFile.delete()
+                        backupFile.renameTo(modelFile)
+                    } else {
+                        modelFile.delete()
+                    }
+                    throw sidecarErr
+                }
                 verifiedDigestCacheKey = Triple(modelFile.length(), modelFile.lastModified(), computedSha256.lowercase())
                 if (backupFile.exists()) backupFile.delete()
             }
@@ -544,6 +560,11 @@ class EmbeddingGemmaEngine(private val context: Context) {
             val legacyFile = File(modelDirectory, LEGACY_MULTIMODAL_MODEL_FILE)
             if (legacyFile.exists()) legacyFile.delete()
             if (verifiedSidecarFile.exists()) verifiedSidecarFile.delete()
+            modelDirectory.listFiles()?.forEach { f ->
+                if (f.name.startsWith("$DEFAULT_MODEL_FILE.") && (f.name.endsWith(".part") || f.name.endsWith(".prev"))) {
+                    f.delete()
+                }
+            }
         }
         refreshStatus()
     }
@@ -553,6 +574,14 @@ class EmbeddingGemmaEngine(private val context: Context) {
         if (!isModelReady()) {
             verifiedDigestCacheKey = null
             closeActiveEngineLocked()
+            if (_status.value.isInstalled) {
+                _status.value = _status.value.copy(
+                    isInstalled = false,
+                    installedSizeMb = 0,
+                    activeBackend = "Not loaded",
+                    statusMessage = "Optional · Compact text-only query model (~165 MB)"
+                )
+            }
             return false
         }
         return try {
@@ -638,16 +667,13 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 Log.w(TAG, "EmbeddingGemma 2 init failed on $label backend, trying fallback", e)
             }
         }
-        // Both GPU and CPU failed to initialize this file — invalidate the verified sidecar so UI doesn't report "Ready offline"
-        try {
-            if (verifiedSidecarFile.exists()) verifiedSidecarFile.delete()
-        } catch (_: Exception) {}
+        // Both GPU and CPU failed to initialize this intact file; report runtime error without destroying verified sidecar
         activeBackendName = "Not loaded"
         _status.value = _status.value.copy(
-            isInstalled = false,
-            installedSizeMb = 0,
+            isInstalled = isModelReady(),
             activeBackend = "Not loaded",
-            statusMessage = "Model pack could not initialize — tap to re-download"
+            statusMessage = "Model pack could not initialize — tap to retry or re-download",
+            lastError = "LiteRT-LM runtime failed to initialize"
         )
         return null
     }
@@ -690,7 +716,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     try {
                         val prefixed = formatSearchQueryPrompt(cleaned)
                         val raw = engine.computeEmbedding(listOf(InputData.Text(prefixed))).embedding
-                        truncateAndNormalize(raw, mrlDims)
+                        truncateAndNormalize(raw, mrlDims).takeIf { it.isNotEmpty() }
                     } catch (e: Throwable) {
                         Log.w(TAG, "Query embedding failed", e)
                         null
@@ -716,7 +742,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 try {
                     val formatted = formatDocumentPrompt(title, cleaned)
                     val raw = engine.computeEmbedding(listOf(InputData.Text(formatted))).embedding
-                    truncateAndNormalize(raw, mrlDims)
+                    truncateAndNormalize(raw, mrlDims).takeIf { it.isNotEmpty() }
                 } catch (e: Throwable) {
                     Log.w(TAG, "Text document embedding failed", e)
                     null
@@ -738,7 +764,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     val engine = getOrInitEngineLocked() ?: return@withLock null
                     try {
                         val raw = engine.computeEmbedding(listOf(InputData.Image(jpegBytes))).embedding
-                        truncateAndNormalize(raw, mrlDims)
+                        truncateAndNormalize(raw, mrlDims).takeIf { it.isNotEmpty() }
                     } catch (e: Throwable) {
                         Log.w(TAG, "Image embedding failed", e)
                         null
@@ -759,7 +785,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     val engine = getOrInitEngineLocked() ?: return@withLock null
                     try {
                         val raw = engine.computeEmbedding(listOf(InputData.Audio(wavBytes))).embedding
-                        truncateAndNormalize(raw, mrlDims)
+                        truncateAndNormalize(raw, mrlDims).takeIf { it.isNotEmpty() }
                     } catch (e: Throwable) {
                         Log.w(TAG, "Audio embedding failed", e)
                         null
@@ -1005,13 +1031,14 @@ class EmbeddingGemmaEngine(private val context: Context) {
             var sumSq = 0.0
             for (i in 0 until n) {
                 val v = raw[i]
+                if (!v.isFinite()) return FloatArray(0)
                 out[i] = v
                 sumSq += (v * v).toDouble()
             }
+            if (!sumSq.isFinite()) return FloatArray(0)
             val norm = sqrt(sumSq).toFloat()
-            if (norm > 1e-6f) {
-                for (i in 0 until n) out[i] /= norm
-            }
+            if (!norm.isFinite() || norm <= 1e-6f) return FloatArray(0)
+            for (i in 0 until n) out[i] /= norm
             return out
         }
 
@@ -1058,7 +1085,9 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 nb += bi * bi
             }
             val denom = sqrt(na) * sqrt(nb)
-            return if (denom <= 1e-6f) 0f else dot / denom
+            if (!dot.isFinite() || !denom.isFinite() || denom <= 1e-6f) return 0f
+            val sim = dot / denom
+            return if (sim.isFinite()) sim else 0f
         }
 
         /**
@@ -1086,7 +1115,9 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 offset += 4
             }
             val denom = sqrt(na) * sqrt(nb)
-            return if (denom <= 1e-6f) 0f else dot / denom
+            if (!dot.isFinite() || !denom.isFinite() || denom <= 1e-6f) return 0f
+            val sim = dot / denom
+            return if (sim.isFinite()) sim else 0f
         }
 
         /**

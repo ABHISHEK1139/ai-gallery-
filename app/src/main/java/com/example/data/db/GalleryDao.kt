@@ -7,6 +7,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Relation
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -190,6 +191,7 @@ interface GalleryDao {
     suspend fun moveCopiesToAlbum(uris: List<String>, albumName: String, bucketId: String)
 
     // --- Reactive Timeline & Library Counts ---
+    @Transaction
     @Query(
         """
         SELECT mc.*, mn.body AS note_body
@@ -208,6 +210,7 @@ interface GalleryDao {
     )
     fun observeActiveTimeline(): Flow<List<TimelineMediaItem>>
 
+    @Transaction
     @Query(
         """
         SELECT mc.*, mn.body AS note_body
@@ -223,6 +226,7 @@ interface GalleryDao {
     )
     fun observeAlbumTimeline(volumeName: String, bucketId: String): Flow<List<TimelineMediaItem>>
 
+    @Transaction
     @Query(
         """
         SELECT mc.*, mn.body AS note_body
@@ -363,6 +367,7 @@ interface GalleryDao {
     )
     suspend fun getMediaIdsForAnyPerson(personIds: List<Long>): List<Long>
 
+    @Transaction
     @Query(
         """
         SELECT mc.*, mn.body AS note_body
@@ -434,12 +439,57 @@ interface GalleryDao {
     )
     suspend fun getFileHashesInAlbum(volumeName: String, bucketId: String): List<String>
 
-    // --- Video Moments & Protected Manual Captions ---
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertVideoMoments(moments: List<VideoMomentEntity>)
+    @Query(
+        """
+        SELECT DISTINCT mi.file_hash FROM media_items mi
+        INNER JOIN media_copies mc ON mc.media_id = mi.id
+        WHERE mc.volume_name = :volumeName
+          AND mc.bucket_id = :bucketId
+          AND NOT EXISTS (
+              SELECT 1 FROM media_copies mc2
+              WHERE mc2.media_id = mi.id
+                AND mc2.accessible = 1
+                AND mc2.copy_removal_state = 'active'
+                AND NOT EXISTS (
+                    SELECT 1 FROM excluded_albums ea
+                    WHERE ea.volume_name = mc2.volume_name AND ea.bucket_id = mc2.bucket_id
+                )
+          )
+        """
+    )
+    suspend fun getExcludedFileHashesInAlbum(volumeName: String, bucketId: String): List<String>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertVideoMoment(moment: VideoMomentEntity): Long
+    // --- Video Moments & Protected Manual Captions ---
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertVideoMomentsIgnore(moments: List<VideoMomentEntity>): List<Long>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertVideoMomentIgnore(moment: VideoMomentEntity): Long
+
+    @Update
+    suspend fun updateVideoMoment(moment: VideoMomentEntity)
+
+    @Transaction
+    suspend fun insertVideoMoments(moments: List<VideoMomentEntity>) {
+        if (moments.isEmpty()) return
+        val rowIds = insertVideoMomentsIgnore(moments)
+        for (i in moments.indices) {
+            if (rowIds[i] == -1L && moments[i].id != 0L) {
+                updateVideoMoment(moments[i])
+            }
+        }
+    }
+
+    @Transaction
+    suspend fun insertVideoMoment(moment: VideoMomentEntity): Long {
+        val rowId = insertVideoMomentIgnore(moment)
+        if (rowId != -1L) return rowId
+        if (moment.id != 0L) {
+            updateVideoMoment(moment)
+            return moment.id
+        }
+        return insertVideoMomentIgnore(moment.copy(id = 0L))
+    }
 
     @Query("SELECT * FROM video_moments WHERE media_id = :mediaId ORDER BY start_sec ASC")
     suspend fun getMomentsForMedia(mediaId: Long): List<VideoMomentEntity>
@@ -482,11 +532,26 @@ interface GalleryDao {
     suspend fun deletePendingManualCaptionsForHash(fileHash: String)
 
     // --- People, PC Person Links, Faces & Corrections ---
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertPerson(person: PersonEntity): Long
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPersonIgnore(person: PersonEntity): Long
 
     @Update
     suspend fun updatePerson(person: PersonEntity)
+
+    @Transaction
+    suspend fun insertPerson(person: PersonEntity): Long {
+        val rowId = insertPersonIgnore(person)
+        if (rowId != -1L) return rowId
+        val existing = getPersonByUuid(person.personUuid)
+            ?: if (person.id != 0L) getPersonById(person.id) else null
+        return if (existing != null && existing.personUuid == person.personUuid) {
+            updatePerson(person.copy(id = existing.id))
+            existing.id
+        } else {
+            // Rare PK collision with a distinct personUuid (e.g. merge undo); preserve existing row
+            insertPersonIgnore(person.copy(id = 0L))
+        }
+    }
 
     @Query("DELETE FROM people WHERE id = :personId")
     suspend fun deletePersonById(personId: Long)
@@ -603,14 +668,46 @@ interface GalleryDao {
     suspend fun clearCoverFaceIds(faceIds: List<Long>)
 
     // --- Faces ---
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertFace(face: FaceEntity): Long
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertFaceIgnore(face: FaceEntity): Long
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertFaces(faces: List<FaceEntity>)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertFacesIgnore(faces: List<FaceEntity>): List<Long>
 
     @Update
     suspend fun updateFace(face: FaceEntity)
+
+    @Transaction
+    suspend fun insertFace(face: FaceEntity): Long {
+        val rowId = insertFaceIgnore(face)
+        if (rowId != -1L) return rowId
+        val existing = getFaceByUuid(face.faceUuid)
+            ?: if (face.id != 0L) getFaceById(face.id) else null
+        return if (existing != null && existing.faceUuid == face.faceUuid) {
+            updateFace(face.copy(id = existing.id))
+            existing.id
+        } else {
+            insertFaceIgnore(face.copy(id = 0L))
+        }
+    }
+
+    @Transaction
+    suspend fun insertFaces(faces: List<FaceEntity>) {
+        if (faces.isEmpty()) return
+        val rowIds = insertFacesIgnore(faces)
+        for (i in faces.indices) {
+            if (rowIds[i] == -1L) {
+                val f = faces[i]
+                val existing = getFaceByUuid(f.faceUuid)
+                    ?: if (f.id != 0L) getFaceById(f.id) else null
+                if (existing != null && existing.faceUuid == f.faceUuid) {
+                    updateFace(f.copy(id = existing.id))
+                } else {
+                    insertFaceIgnore(f.copy(id = 0L))
+                }
+            }
+        }
+    }
 
     @Query("SELECT * FROM faces WHERE id = :id")
     suspend fun getFaceById(id: Long): FaceEntity?
@@ -659,6 +756,7 @@ interface GalleryDao {
     )
     fun observeUncertainFaces(): Flow<List<UncertainFaceReviewItem>>
 
+    @Transaction
     @Query(
         """
         SELECT DISTINCT mc.*, mn.body AS note_body
@@ -862,6 +960,12 @@ interface GalleryDao {
     @Query("UPDATE media_items SET pc_analysis_state = 'pending_pc' WHERE pc_analysis_state = 'failed'")
     suspend fun resetFailedMediaToPending()
 
+    @Query("UPDATE media_items SET pc_analysis_state = :newState WHERE pc_analysis_state = 'processing'")
+    suspend fun resetOrphanedProcessingMediaToState(newState: String)
+
+    @Query("UPDATE media_items SET pc_analysis_state = :toState WHERE file_hash IN (:hashes) AND pc_analysis_state = :fromState")
+    suspend fun resetMediaStateByHashes(hashes: List<String>, fromState: String, toState: String)
+
     // --- Paired PCs & Resumable Sync Batches ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPairedPc(pc: PairedPcEntity)
@@ -937,8 +1041,18 @@ interface GalleryDao {
     @Query("DELETE FROM paired_pcs WHERE pc_id = :pcId")
     suspend fun deletePairedPc(pcId: String)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertSyncBatch(batch: SyncBatchEntity)
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertSyncBatchIgnore(batch: SyncBatchEntity): Long
+
+    @Update
+    suspend fun updateSyncBatch(batch: SyncBatchEntity)
+
+    @Transaction
+    suspend fun upsertSyncBatch(batch: SyncBatchEntity) {
+        if (insertSyncBatchIgnore(batch) == -1L) {
+            updateSyncBatch(batch)
+        }
+    }
 
     @Query("SELECT * FROM sync_batches WHERE device_id = :deviceId AND pc_id = :pcId AND batch_id = :batchId LIMIT 1")
     suspend fun getSyncBatch(deviceId: String, pcId: String, batchId: String): SyncBatchEntity?
@@ -967,14 +1081,23 @@ interface GalleryDao {
     @Query("UPDATE sync_batches SET status = 'cancelled' WHERE pc_id = :pcId AND status IN ('uploading', 'queued', 'processing', 'ready', 'cleanup_pending')")
     suspend fun cancelOpenBatchesForPc(pcId: String)
 
+    @Query("SELECT COUNT(*) FROM sync_batches WHERE status IN ('queued', 'processing')")
+    suspend fun countActiveProcessingBatches(): Int
+
     @Query("UPDATE sync_batches SET status = 'cancelled' WHERE pc_id = :pcId AND status = 'uploading'")
     suspend fun cancelUploadingBatchesForPc(pcId: String)
+
+    @Query("UPDATE sync_batches SET status = :status WHERE device_id = :deviceId AND pc_id = :pcId AND batch_id = :batchId")
+    suspend fun updateSyncBatchStatus(deviceId: String, pcId: String, batchId: String, status: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSyncUpload(upload: SyncUploadEntity)
 
     @Query("SELECT * FROM sync_uploads WHERE device_id = :deviceId AND pc_id = :pcId AND batch_id = :batchId AND original_sha256 = :originalSha256 LIMIT 1")
     suspend fun getSyncUpload(deviceId: String, pcId: String, batchId: String, originalSha256: String): SyncUploadEntity?
+
+    @Query("SELECT original_sha256 FROM sync_uploads WHERE device_id = :deviceId AND pc_id = :pcId AND batch_id = :batchId")
+    suspend fun getSyncUploadHashesForBatch(deviceId: String, pcId: String, batchId: String): List<String>
 
     // --- Multimodal Vector Embeddings (Candidate-Scoped + Keyset-Paged) ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)

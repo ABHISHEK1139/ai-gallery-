@@ -23,8 +23,19 @@ data class FtsHit(
  */
 class FtsIndexManager(private val database: GalleryDatabase) {
 
+    private fun isMissingFtsTableError(e: Exception): Boolean {
+        val msg = e.message.orEmpty().lowercase()
+        return msg.contains("no such table") && msg.contains("media_fts")
+    }
+
     fun deleteAllForMedia(db: SupportSQLiteDatabase, mediaId: Long) {
-        db.execSQL("DELETE FROM media_fts WHERE media_id = ?", arrayOf(mediaId))
+        try {
+            db.execSQL("DELETE FROM media_fts WHERE media_id = ?", arrayOf(mediaId))
+        } catch (e: Exception) {
+            if (!isMissingFtsTableError(e)) throw e
+            GalleryDatabase.ensureFtsTable(db, database)
+            db.execSQL("DELETE FROM media_fts WHERE media_id = ?", arrayOf(mediaId))
+        }
     }
 
     fun replaceForMedia(
@@ -114,15 +125,19 @@ class FtsIndexManager(private val database: GalleryDatabase) {
         val matchExpression = sanitizedTokens.joinToString(" OR ") { "$it*" }
         val db = database.openHelper.readableDatabase
 
-        // When candidate pre-filter is active, fetch a broader pool so matching items aren't crowded out
-        val sqlFetchLimit = if (candidateIds != null) (safeLimit * 4).coerceAtMost(2500) else safeLimit
+        // When candidate pre-filter is active, scope SQL directly when compact (<= 400 ids),
+        // or fetch a broader pool so matching items aren't crowded out on 20k+ libraries.
+        val sqlCandidateFilter = if (candidateIds != null && candidateIds.isNotEmpty() && candidateIds.size <= 400) {
+            "AND media_id IN (${candidateIds.joinToString(",")})"
+        } else ""
+        val sqlFetchLimit = if (candidateIds != null && sqlCandidateFilter.isEmpty()) (safeLimit * 4).coerceAtMost(2500) else safeLimit
 
         val fts5Sql = """
             SELECT media_id, moment_id, bm25(media_fts) AS rank_score,
                    transcript_text, scene_text, visual_labels_text,
                    ocr_text, memory_note_text, people_text, place_text, album_text
             FROM media_fts
-            WHERE media_fts MATCH ?
+            WHERE media_fts MATCH ? $sqlCandidateFilter
             ORDER BY bm25(media_fts) ASC
             LIMIT ?
         """.trimIndent()
@@ -132,7 +147,7 @@ class FtsIndexManager(private val database: GalleryDatabase) {
                    transcript_text, scene_text, visual_labels_text,
                    ocr_text, memory_note_text, people_text, place_text, album_text
             FROM media_fts
-            WHERE media_fts MATCH ?
+            WHERE media_fts MATCH ? $sqlCandidateFilter
             LIMIT ?
         """.trimIndent()
 
@@ -203,6 +218,18 @@ class FtsIndexManager(private val database: GalleryDatabase) {
                 executeQuery(fts4Sql, maxOf(sqlFetchLimit, 2000), computeFallbackScore = true)
             }
         } catch (e: Exception) {
+            if (isMissingFtsTableError(e)) {
+                try {
+                    GalleryDatabase.ensureFtsTable(database.openHelper.writableDatabase, database)
+                    return if (database.isFts5Supported) {
+                        executeQuery(fts5Sql, sqlFetchLimit, computeFallbackScore = false)
+                    } else {
+                        executeQuery(fts4Sql, maxOf(sqlFetchLimit, 2000), computeFallbackScore = true)
+                    }
+                } catch (healErr: Exception) {
+                    Log.w("FtsIndexManager", "FTS table self-heal retry failed", healErr)
+                }
+            }
             val msg = e.message.orEmpty().lowercase()
             if (database.isFts5Supported && (msg.contains("bm25") || msg.contains("fts5") || msg.contains("no such function"))) {
                 database.isFts5Supported = false
@@ -218,8 +245,16 @@ class FtsIndexManager(private val database: GalleryDatabase) {
 
     fun countRowsForMedia(mediaId: Long): Int {
         val db = database.openHelper.readableDatabase
-        db.query("SELECT COUNT(*) FROM media_fts WHERE media_id = ?", arrayOf(mediaId)).use { c ->
-            return if (c.moveToFirst()) c.getInt(0) else 0
+        return try {
+            db.query("SELECT COUNT(*) FROM media_fts WHERE media_id = ?", arrayOf(mediaId)).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else 0
+            }
+        } catch (e: Exception) {
+            if (!isMissingFtsTableError(e)) throw e
+            GalleryDatabase.ensureFtsTable(database.openHelper.writableDatabase, database)
+            db.query("SELECT COUNT(*) FROM media_fts WHERE media_id = ?", arrayOf(mediaId)).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else 0
+            }
         }
     }
 
@@ -232,6 +267,7 @@ class FtsIndexManager(private val database: GalleryDatabase) {
                     type == Character.COMBINING_SPACING_MARK.toInt() ||
                     type == Character.ENCLOSING_MARK.toInt()
             }
+            if (cleaned.none { it.isLetterOrDigit() }) return ""
             return if (cleaned.uppercase() in setOf("AND", "OR", "NOT", "NEAR")) "" else cleaned
         }
     }

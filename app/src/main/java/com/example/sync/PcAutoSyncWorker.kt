@@ -92,7 +92,11 @@ class PcAutoSyncWorker(
         private const val UNIQUE_WORK_NAME = "ai_gallery_pc_auto_sync_charging"
 
         fun scheduleOrCancel(context: Context, hasAutoSyncPc: Boolean) {
-            val wm = WorkManager.getInstance(context)
+            val wm = try {
+                WorkManager.getInstance(context)
+            } catch (_: IllegalStateException) {
+                return
+            }
             if (!hasAutoSyncPc) {
                 wm.cancelUniqueWork(UNIQUE_WORK_NAME)
                 return

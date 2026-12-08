@@ -43,6 +43,7 @@ import com.example.sync.PinCertificateProbe
 import com.example.sync.SyncProgressUpdate
 import com.example.sync.SyncRunOutcome
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -51,6 +52,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -163,46 +166,50 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _activePinPcName = MutableStateFlow("Home PC")
 
     val pcSyncUi: StateFlow<PcSyncUiModel> = combine(
-        pairedPcs,
-        syncCounts,
-        _liveSyncProgress,
-        _isSyncing,
-        _discoveredPcs
-    ) { pcs, counts, progress, syncing, discovered ->
-        val primaryPc = pcs.firstOrNull()
-        val derivedState: PcConnectionUiState = when {
-            pcs.isEmpty() -> PcConnectionUiState.NO_PC_CONNECTED
-            progress != null && syncing -> progress.uiState
-            progress != null && progress.disconnectedWhileProcessing -> PcConnectionUiState.ANALYZING_ON_PC
-            counts.processingCount > 0 -> PcConnectionUiState.ANALYZING_ON_PC
-            counts.waitingCount > 0 || counts.failedCount > 0 -> PcConnectionUiState.PC_AVAILABLE
-            else -> PcConnectionUiState.UP_TO_DATE
-        }
-        val subtitle = when {
-            pcs.isEmpty() -> "Pair your Home PC over local Wi-Fi to analyze photos and videos."
-            progress != null && (syncing || progress.disconnectedWhileProcessing) -> progress.phaseLabel
-            primaryPc?.certMismatchBlocked == true -> "Security certificate changed on ${primaryPc.pcName}. Re-pair to resume."
-            counts.failedCount > 0 -> "${counts.failedCount} items need a retry on ${primaryPc?.pcName ?: "your PC"}."
-            counts.waitingCount > 0 -> "${counts.waitingCount} items waiting for ${primaryPc?.pcName ?: "your PC"}."
-            else -> "All ${counts.readyCount} analyzed items are searchable offline."
-        }
-        PcSyncUiModel(
-            uiState = derivedState,
-            statusSubtitle = subtitle,
-            isSyncing = syncing,
-            transferFraction = progress?.transferFraction ?: if (derivedState == PcConnectionUiState.UP_TO_DATE) 1f else 0f,
-            analysisFraction = progress?.analysisFraction ?: if (derivedState == PcConnectionUiState.UP_TO_DATE) 1f else 0f,
-            stageProgress = progress?.stageProgress ?: PcStageProgress(),
-            completedItems = progress?.completedItems ?: counts.readyCount,
-            totalItems = progress?.totalItems ?: counts.totalEligible,
-            disconnectedWhileProcessing = progress?.disconnectedWhileProcessing ?: false,
-            discoveredPcs = discovered,
-            activePinProbe = _activePinProbe.value,
-            activePinPcName = _activePinPcName.value,
-            currentStage = progress?.currentStage,
-            activeBatches = progress?.activeBatches ?: 0
-        )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PcSyncUiModel())
+        combine(
+            pairedPcs,
+            syncCounts,
+            _liveSyncProgress,
+            _isSyncing,
+            _discoveredPcs
+        ) { pcs, counts, progress, syncing, discovered ->
+            val primaryPc = pcs.firstOrNull()
+            val derivedState: PcConnectionUiState = when {
+                pcs.isEmpty() -> PcConnectionUiState.NO_PC_CONNECTED
+                progress != null && syncing -> progress.uiState
+                progress != null && progress.disconnectedWhileProcessing -> PcConnectionUiState.ANALYZING_ON_PC
+                counts.processingCount > 0 -> PcConnectionUiState.ANALYZING_ON_PC
+                counts.waitingCount > 0 || counts.failedCount > 0 -> PcConnectionUiState.PC_AVAILABLE
+                else -> PcConnectionUiState.UP_TO_DATE
+            }
+            val subtitle = when {
+                pcs.isEmpty() -> "Pair your Home PC over local Wi-Fi to analyze photos and videos."
+                progress != null && (syncing || progress.disconnectedWhileProcessing) -> progress.phaseLabel
+                primaryPc?.certMismatchBlocked == true -> "Security certificate changed on ${primaryPc.pcName}. Re-pair to resume."
+                counts.failedCount > 0 -> "${counts.failedCount} items need a retry on ${primaryPc?.pcName ?: "your PC"}."
+                counts.waitingCount > 0 -> "${counts.waitingCount} items waiting for ${primaryPc?.pcName ?: "your PC"}."
+                else -> "All ${counts.readyCount} analyzed items are searchable offline."
+            }
+            PcSyncUiModel(
+                uiState = derivedState,
+                statusSubtitle = subtitle,
+                isSyncing = syncing,
+                transferFraction = progress?.transferFraction ?: if (derivedState == PcConnectionUiState.UP_TO_DATE) 1f else 0f,
+                analysisFraction = progress?.analysisFraction ?: if (derivedState == PcConnectionUiState.UP_TO_DATE) 1f else 0f,
+                stageProgress = progress?.stageProgress ?: PcStageProgress(),
+                completedItems = progress?.completedItems ?: counts.readyCount,
+                totalItems = progress?.totalItems ?: counts.totalEligible,
+                disconnectedWhileProcessing = progress?.disconnectedWhileProcessing ?: false,
+                discoveredPcs = discovered,
+                currentStage = progress?.currentStage,
+                activeBatches = progress?.activeBatches ?: 0
+            )
+        },
+        _activePinProbe,
+        _activePinPcName
+    ) { base, pinProbe, pinPcName ->
+        base.copy(activePinProbe = pinProbe, activePinPcName = pinPcName)
+    }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PcSyncUiModel())
 
     // Expose PIN probe reactively alongside pcSyncUi
     val activePinProbe: StateFlow<PinCertificateProbe?> = _activePinProbe.asStateFlow()
@@ -217,6 +224,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     private var searchJob: Job? = null
     private var syncJob: Job? = null
+    private var pendingPairJob: Job? = null
     private var discoveryJob: Job? = null
     private var mediaReconcileJob: Job? = null
     private var mediaObserver: ContentObserver? = null
@@ -303,27 +311,20 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             if (level == MediaAccessLevel.DENIED && repository.dao.getAllMediaCopies().isEmpty()) {
                 return@launch
             }
-            _isIngesting.value = true
-            _ingestionLabel.value = "Checking library..."
+            if (!silent) {
+                _isIngesting.value = true
+                _ingestionLabel.value = "Checking library..."
+            }
+            var purgedHashes = emptyList<String>()
             try {
                 val summary = mediaLibrarySyncManager.syncAndReconcile { label ->
-                    _ingestionLabel.value = label
+                    if (!silent) _ingestionLabel.value = label
                 }
                 _mediaAccessLevel.value = summary.accessLevel
                 if (summary.addedOrUpdatedCount > 0) {
                     preferencesRepository.resetDismissedPendingBanner()
                 }
-
-                // Best-effort notify paired PCs to also drop derived data for externally deleted originals
-                val purgedHashes = summary.deletionResult.purgedFileHashes
-                if (purgedHashes.isNotEmpty()) {
-                    val activePcs = pairedPcs.value.filter { !it.certMismatchBlocked }
-                    for (pc in activePcs) {
-                        viewModelScope.launch {
-                            pcSyncClient.revokeDeletedItemsOnPc(pc, purgedHashes)
-                        }
-                    }
-                }
+                purgedHashes = summary.deletionResult.purgedFileHashes
 
                 if (!silent) {
                     val parts = mutableListOf<String>()
@@ -345,8 +346,39 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             } catch (e: Exception) {
                 if (!silent) showMessage("Could not refresh library: ${e.localizedMessage ?: "error"}")
             } finally {
-                _isIngesting.value = false
-                _ingestionLabel.value = ""
+                if (!silent) {
+                    _isIngesting.value = false
+                    _ingestionLabel.value = ""
+                }
+            }
+
+            // Write-ahead persist externally deleted hashes when paired PCs exist, then best-effort
+            // notify reachable PCs and clear persisted hashes only when all paired PCs confirm.
+            if (purgedHashes.isNotEmpty()) {
+                try {
+                    val allPcs = repository.dao.getAllPairedPcs()
+                    if (allPcs.isNotEmpty()) {
+                        preferencesRepository.addPendingDeletedHashes(purgedHashes)
+                        var allRevoked = true
+                        for (pc in allPcs) {
+                            val ok = try {
+                                !pc.certMismatchBlocked && pcSyncClient.revokeDeletedItemsOnPc(pc, purgedHashes)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (!ok) allRevoked = false
+                        }
+                        if (allRevoked) {
+                            preferencesRepository.removePendingDeletedHashes(purgedHashes)
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    runCatching { preferencesRepository.addPendingDeletedHashes(purgedHashes) }
+                }
             }
         }
     }
@@ -363,6 +395,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 }
                 preferencesRepository.resetDismissedPendingBanner()
                 showMessage("Added ${summary.importedCount} items. Ready to browse now.")
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showMessage("Could not add some items: ${e.localizedMessage ?: "error"}")
             } finally {
@@ -389,6 +423,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     preferencesRepository.resetDismissedPendingBanner()
                     showMessage("Connected ${scan.rootFolderName} (${summary.importedCount} items).")
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showMessage("Folder scan failed: ${e.localizedMessage ?: "error"}")
             } finally {
@@ -399,12 +435,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun rescanConnectedFolders() {
-        val uris = preferences.value.connectedFolderUris
-        if (uris.isEmpty()) {
-            showMessage("No folders connected yet. Tap Connect folder to add one.")
-            return
-        }
         viewModelScope.launch {
+            val uris = preferencesRepository.preferences.first().connectedFolderUris
+            if (uris.isEmpty()) {
+                showMessage("No folders connected yet. Tap Connect folder to add one.")
+                return@launch
+            }
             _isIngesting.value = true
             var totalAdded = 0
             try {
@@ -418,6 +454,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 showMessage("Refreshed connected folders ($totalAdded items checked).")
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 showMessage("Refresh failed: ${e.localizedMessage ?: "error"}")
             } finally {
@@ -442,9 +480,15 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         if (uris.isEmpty() || cleanName.isEmpty()) return
         val bucketId = "custom_${cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
         viewModelScope.launch {
-            repository.moveCopiesToAlbum(uris, cleanName, bucketId)
-            clearSelection()
-            showMessage("Moved ${uris.size} items to $cleanName")
+            runCatching { repository.moveCopiesToAlbum(uris, cleanName, bucketId) }
+                .onSuccess {
+                    clearSelection()
+                    showMessage("Moved ${uris.size} items to $cleanName")
+                }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not move selected items")
+                }
         }
     }
 
@@ -452,28 +496,42 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val uris = _selectedUris.value.toList()
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            repository.removeCopiesFromApp(uris)
-            clearSelection()
-            showMessage("Removed ${uris.size} items from AI Gallery (originals untouched)")
+            runCatching { repository.removeCopiesFromApp(uris) }
+                .onSuccess {
+                    clearSelection()
+                    showMessage("Removed ${uris.size} items from AI Gallery (originals untouched)")
+                }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not remove selected items")
+                }
         }
     }
 
     fun removeSingleItemFromApp(mobileUri: String) {
         viewModelScope.launch {
-            repository.removeCopyFromApp(mobileUri)
-            showMessage("Removed from AI Gallery. Restore anytime from Recently Removed.")
+            runCatching { repository.removeCopyFromApp(mobileUri) }
+                .onSuccess { showMessage("Removed from AI Gallery. Restore anytime from Recently Removed.") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not remove item")
+                }
         }
     }
 
     fun restoreRemovedItem(mobileUri: String) {
         viewModelScope.launch {
-            repository.restoreRemovedCopy(mobileUri)
-            showMessage("Restored item to your gallery")
+            runCatching { repository.restoreRemovedCopy(mobileUri) }
+                .onSuccess { showMessage("Restored item to your gallery") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not restore item")
+                }
         }
     }
 
     // --- Fast Offline Search (Debounced + Cancellable) ---
-    fun updateSearchQuery(query: String, immediate: Boolean = false) {
+    fun updateSearchQuery(query: String, immediate: Boolean = false, allowSmartRewrite: Boolean = false) {
         _searchQuery.value = query
         _droppedFilters.value = emptySet()
         searchJob?.cancel()
@@ -484,7 +542,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
         searchJob = viewModelScope.launch {
             if (!immediate) delay(180L)
-            executeSearchImmediate(query)
+            executeSearchImmediate(query, allowSmartRewrite = allowSmartRewrite)
         }
     }
 
@@ -493,7 +551,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _searchQuery.value = trimmed
         if (trimmed.isNotEmpty()) {
             viewModelScope.launch { preferencesRepository.addRecentSearch(trimmed) }
-            updateSearchQuery(trimmed, immediate = true)
+            updateSearchQuery(trimmed, immediate = true, allowSmartRewrite = true)
         }
     }
 
@@ -521,14 +579,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch { preferencesRepository.clearRecentSearches() }
     }
 
-    private suspend fun executeSearchImmediate(query: String) {
+    private suspend fun executeSearchImmediate(query: String, allowSmartRewrite: Boolean = false) {
         _isSearching.value = true
         try {
-            val includeShots = _includeScreenshotsInSearch.value || !preferences.value.hideScreenshotsDefault
+            val prefs = preferencesRepository.preferences.first()
+            val includeShots = _includeScreenshotsInSearch.value || !prefs.hideScreenshotsDefault
             val resp = hybridRanker.search(
                 rawQuery = query,
                 includeScreenshots = includeShots,
-                droppedFilterKeys = _droppedFilters.value
+                droppedFilterKeys = _droppedFilters.value,
+                allowSmartRewrite = allowSmartRewrite
             )
             _searchResponse.value = resp
         } catch (ce: CancellationException) {
@@ -621,6 +681,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             runCatching { repository.hidePerson(personId, hide) }
                 .onSuccess { handleEditResult(it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not update person visibility")
+                }
         }
     }
 
@@ -628,6 +692,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             runCatching { repository.reassignFace(faceId, targetPersonId) }
                 .onSuccess { handleEditResult(it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not reassign face")
+                }
         }
     }
 
@@ -635,35 +703,55 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             runCatching { repository.reviewUncertainFace(faceId, approve) }
                 .onSuccess { handleEditResult(it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not save face review")
+                }
         }
     }
 
     fun undoLastEdit(editUuid: String) {
         viewModelScope.launch {
-            val ok = repository.undoEdit(editUuid)
-            if (ok) showMessage("Change undone")
+            runCatching { repository.undoEdit(editUuid) }
+                .onSuccess { ok -> if (ok) showMessage("Change undone") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not undo change")
+                }
         }
     }
 
     // --- Viewer Actions ---
     fun saveMemoryNote(fileHash: String, body: String) {
         viewModelScope.launch {
-            repository.saveMemoryNote(fileHash, body)
-            showMessage(if (body.isBlank()) "Memory note cleared" else "Memory note saved")
+            runCatching { repository.saveMemoryNote(fileHash, body) }
+                .onSuccess { showMessage(if (body.isBlank()) "Memory note cleared" else "Memory note saved") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not save memory note")
+                }
         }
     }
 
     fun addManualVideoCaption(mediaId: Long, startSec: Double, endSec: Double, transcript: String) {
         viewModelScope.launch {
-            repository.addManualVideoCaption(mediaId, startSec, endSec, transcript)
-            showMessage("Protected caption saved")
+            runCatching { repository.addManualVideoCaption(mediaId, startSec, endSec, transcript) }
+                .onSuccess { showMessage("Protected caption saved") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not save caption")
+                }
         }
     }
 
     fun reportIncorrectResult(mediaId: Long, reason: String = "Incorrect match") {
         viewModelScope.launch {
-            val res = repository.reportIncorrectResult(mediaId, reason)
-            handleEditResult(res)
+            runCatching { repository.reportIncorrectResult(mediaId, reason) }
+                .onSuccess { handleEditResult(it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not submit report")
+                }
         }
     }
 
@@ -681,28 +769,32 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     // --- Albums & PC Privacy Controls ---
     fun setAlbumPcAllowed(volumeName: String, bucketId: String, albumName: String, allowPc: Boolean) {
         viewModelScope.launch {
-            val deviceId = preferencesRepository.ensureDeviceId()
-            if (allowPc) {
-                repository.reincludeAlbum(volumeName, bucketId, albumName)
-                showMessage("PC analysis enabled for $albumName")
-            } else {
-                val revokedHashes = repository.excludeAlbum(deviceId, volumeName, bucketId, albumName)
-                val pcs = pairedPcs.value.filter { !it.certMismatchBlocked }
-                if (pcs.isNotEmpty() && revokedHashes.isNotEmpty()) {
-                    var cleaned = false
-                    for (pc in pcs) {
-                        if (pcSyncClient.revokeExcludedItemsOnPc(pc, revokedHashes, volumeName, bucketId)) {
-                            cleaned = true
+            runCatching {
+                val deviceId = preferencesRepository.ensureDeviceId()
+                if (allowPc) {
+                    repository.reincludeAlbum(volumeName, bucketId, albumName)
+                    "PC analysis enabled for $albumName"
+                } else {
+                    val revokedHashes = repository.excludeAlbum(deviceId, volumeName, bucketId, albumName)
+                    val pcs = repository.dao.getAllPairedPcs().filter { !it.certMismatchBlocked }
+                    if (pcs.isNotEmpty() && revokedHashes.isNotEmpty()) {
+                        var cleaned = false
+                        for (pc in pcs) {
+                            if (pcSyncClient.revokeExcludedItemsOnPc(pc, revokedHashes, volumeName, bucketId)) {
+                                cleaned = true
+                            }
                         }
-                    }
-                    showMessage(
                         if (cleaned) "$albumName excluded and cleaned up on your PC."
                         else "$albumName excluded. PC cleanup will finish next time you connect."
-                    )
-                } else {
-                    showMessage("$albumName excluded from PC analysis and search. Still browsable here.")
+                    } else {
+                        "$albumName excluded from PC analysis and search. Still browsable here."
+                    }
                 }
-            }
+            }.onSuccess { msg -> showMessage(msg) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not update album permission")
+                }
         }
     }
 
@@ -723,19 +815,25 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val parsed = PcSyncClient.parseQrPairingPayload(rawQr)
         return parsed.fold(
             onSuccess = { payload ->
-                viewModelScope.launch {
-                    repository.savePairedPc(
-                        PairedPcEntity(
-                            pcId = payload.pcId,
-                            pcName = payload.pcName,
-                            hostHint = payload.host,
-                            port = payload.port,
-                            tlsSha256 = payload.tlsSha256,
-                            sessionToken = payload.sessionToken,
-                            certMismatchBlocked = false
+                pendingPairJob = viewModelScope.launch {
+                    runCatching {
+                        repository.savePairedPc(
+                            PairedPcEntity(
+                                pcId = payload.pcId,
+                                pcName = payload.pcName,
+                                hostHint = payload.host,
+                                port = payload.port,
+                                tlsSha256 = payload.tlsSha256,
+                                sessionToken = payload.sessionToken,
+                                certMismatchBlocked = false
+                            )
                         )
-                    )
-                    showMessage("Connected to ${payload.pcName}")
+                    }.onSuccess {
+                        showMessage("Connected to ${payload.pcName}")
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        showMessage(err.localizedMessage ?: "Could not save paired PC")
+                    }
                 }
                 true
             },
@@ -753,6 +851,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             result.onSuccess { probe ->
                 _activePinProbe.value = probe
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 showMessage(err.localizedMessage ?: "Could not reach PC at $host:$port")
             }
         }
@@ -764,10 +863,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun confirmPinPairing() {
         val probe = _activePinProbe.value ?: return
-        viewModelScope.launch {
-            val deviceId = preferencesRepository.ensureDeviceId()
-            val result = pcSyncClient.exchangePinForToken(probe, deviceId, _activePinPcName.value)
-            result.onSuccess { paired ->
+        if (pendingPairJob?.isActive == true) return
+        pendingPairJob = viewModelScope.launch {
+            runCatching {
+                val deviceId = preferencesRepository.ensureDeviceId()
+                val paired = pcSyncClient.exchangePinForToken(probe, deviceId, _activePinPcName.value).getOrThrow()
                 repository.savePairedPc(
                     PairedPcEntity(
                         pcId = paired.pcId,
@@ -779,24 +879,30 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                         certMismatchBlocked = false
                     )
                 )
+                paired
+            }.onSuccess { paired ->
                 _activePinProbe.value = null
                 showMessage("Connected to ${paired.pcName}")
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 showMessage(err.localizedMessage ?: "PIN pairing failed")
             }
         }
     }
 
     fun syncNow(pcId: String? = null) {
-        val targetPc = pairedPcs.value.firstOrNull { pcId == null || it.pcId == pcId }
-        if (targetPc == null) {
-            showMessage("Connect a Home PC first to start analysis.")
-            return
-        }
-        syncJob?.cancel()
-        syncJob = viewModelScope.launch {
-            _isSyncing.value = true
+        val prevJob = syncJob
+        lateinit var currentJob: Job
+        currentJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
+                pendingPairJob?.join()
+                val targetPc = repository.dao.getAllPairedPcs().firstOrNull { pcId == null || it.pcId == pcId }
+                    ?: pairedPcs.value.firstOrNull { pcId == null || it.pcId == pcId }
+                if (targetPc == null) {
+                    showMessage("Connect a Home PC first to start analysis.")
+                    return@launch
+                }
+                _isSyncing.value = true
                 val deviceId = preferencesRepository.ensureDeviceId()
                 val matchedHost = _discoveredPcs.value.firstOrNull {
                     it.pcId == targetPc.pcId ||
@@ -811,10 +917,16 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 )
                 when (outcome) {
                     is SyncRunOutcome.Success -> showMessage(outcome.message)
-                    is SyncRunOutcome.CertificateMismatch -> showMessage(
-                        "Security fingerprint changed on ${targetPc.pcName}. Re-pair before syncing."
-                    )
-                    is SyncRunOutcome.IncompatibleVersion -> showMessage(outcome.message)
+                    is SyncRunOutcome.CertificateMismatch -> {
+                        _liveSyncProgress.value = null
+                        showMessage(
+                            "Security fingerprint changed on ${targetPc.pcName}. Re-pair before syncing."
+                        )
+                    }
+                    is SyncRunOutcome.IncompatibleVersion -> {
+                        _liveSyncProgress.value = null
+                        showMessage(outcome.message)
+                    }
                     is SyncRunOutcome.Error -> {
                         if (outcome.disconnectedWhileProcessing) {
                             _liveSyncProgress.value = SyncProgressUpdate(
@@ -824,54 +936,101 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                                 analysisFraction = 0.5f,
                                 disconnectedWhileProcessing = true
                             )
+                        } else {
+                            _liveSyncProgress.value = null
                         }
                         showMessage(outcome.message)
                     }
                 }
             } catch (ce: CancellationException) {
-                showMessage("Transfer paused. Progress is saved to resume anytime.")
+                if (syncJob === currentJob) {
+                    showMessage("Transfer paused. Progress is saved to resume anytime.")
+                }
                 throw ce
+            } catch (e: Exception) {
+                if (syncJob === currentJob) {
+                    _liveSyncProgress.value = null
+                    showMessage(e.localizedMessage ?: "Sync interrupted — tap Sync now to retry.")
+                }
             } finally {
-                _isSyncing.value = false
+                if (syncJob === currentJob) {
+                    _isSyncing.value = false
+                    syncJob = null
+                }
             }
         }
+        syncJob = currentJob
+        prevJob?.cancel()
+        currentJob.start()
     }
 
-    fun pauseSync() {
-        syncJob?.cancel()
+    fun pauseSync(showPausedMessage: Boolean = true) {
+        val active = syncJob
+        val wasActive = active?.isActive == true
         syncJob = null
+        active?.cancel()
         _isSyncing.value = false
+        if (showPausedMessage && wasActive) {
+            showMessage("Transfer paused. Progress is saved to resume anytime.")
+        }
     }
 
     fun retryFailedItems() {
         viewModelScope.launch {
-            val primaryPc = pairedPcs.value.firstOrNull()
-            repository.retryFailedPcItems(primaryPc?.pcId)
-            showMessage("Queued failed items for retry")
-            if (primaryPc != null) syncNow(primaryPc.pcId)
+            runCatching {
+                val primaryPc = repository.dao.getAllPairedPcs().firstOrNull()
+                    ?: pairedPcs.value.firstOrNull()
+                repository.retryFailedPcItems(primaryPc?.pcId)
+                primaryPc
+            }.onSuccess { primaryPc ->
+                showMessage("Queued failed items for retry")
+                if (primaryPc != null) syncNow(primaryPc.pcId)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                showMessage(err.localizedMessage ?: "Could not queue failed items for retry")
+            }
         }
     }
 
     fun setAutoSyncWhileCharging(pcId: String, enabled: Boolean) {
         viewModelScope.launch {
-            repository.setPairedPcAutoSync(pcId, enabled)
-            showMessage(if (enabled) "Auto-sync while charging enabled" else "Auto-sync disabled")
+            runCatching { repository.setPairedPcAutoSync(pcId, enabled) }
+                .onSuccess { showMessage(if (enabled) "Auto-sync while charging enabled" else "Auto-sync disabled") }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    showMessage(err.localizedMessage ?: "Could not update auto-sync preference")
+                }
         }
     }
 
     fun setVideoUploadMode(pcId: String, mode: String) {
         viewModelScope.launch {
-            repository.setPairedPcVideoUploadMode(pcId, mode)
-            showMessage(if (mode == "original") "Sending original video files" else "Sending faster 720p video copies")
+            runCatching { repository.setPairedPcVideoUploadMode(pcId, mode) }
+                .onSuccess { showMessage(if (mode == "original") "Sending original video files" else "Sending faster 720p video copies") }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    showMessage(err.localizedMessage ?: "Could not update video transfer preference")
+                }
         }
     }
 
     fun forgetPc(pcId: String) {
         viewModelScope.launch {
-            pauseSync()
-            repository.forgetPairedPc(pcId)
-            _liveSyncProgress.value = null
-            showMessage("Disconnected PC from this phone")
+            val active = syncJob
+            syncJob = null
+            active?.cancel()
+            _isSyncing.value = false
+            active?.join()
+            pendingPairJob?.join()
+            runCatching { repository.forgetPairedPc(pcId) }
+                .onSuccess {
+                    _liveSyncProgress.value = null
+                    showMessage("Disconnected PC from this phone")
+                }
+                .onFailure { err ->
+                    if (err is CancellationException) throw err
+                    showMessage(err.localizedMessage ?: "Could not disconnect PC")
+                }
         }
     }
 

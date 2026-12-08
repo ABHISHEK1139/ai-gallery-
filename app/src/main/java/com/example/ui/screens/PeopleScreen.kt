@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -27,11 +28,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MergeType
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.MergeType
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonOff
 import androidx.compose.material.icons.filled.QuestionMark
@@ -133,12 +134,12 @@ fun PeopleScreen(
                 onClick = onOpenPcSync,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp)
+                    .heightIn(min = 52.dp)
                     .testTag("people_empty_open_sync_button")
             ) {
                 Icon(Icons.Filled.Computer, contentDescription = null)
                 Spacer(Modifier.width(8.dp))
-                Text("Open PC & Sync")
+                Text("Open PC & Sync", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
         return
@@ -264,7 +265,9 @@ fun PeopleScreen(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         if (showHiddenSection) "Hide hidden people (${hiddenPeople.size})"
-                        else "Show hidden people (${hiddenPeople.size})"
+                        else "Show hidden people (${hiddenPeople.size})",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -284,7 +287,10 @@ fun PeopleScreen(
                         ) {
                             Text(
                                 text = hidden.displayName ?: "Hidden person",
-                                style = MaterialTheme.typography.bodyLarge
+                                style = MaterialTheme.typography.bodyLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
                             TextButton(onClick = { viewModel.hidePerson(hidden.id, hide = false) }) {
                                 Text("Unhide")
@@ -359,16 +365,20 @@ private fun UnnamedPcGroupCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Found in ${group.observationCount} ${if (group.observationCount == 1) "item" else "items"}",
                         style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = "Discovered by your Home PC",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 IconButton(
@@ -418,22 +428,24 @@ private fun UnnamedPcGroupCard(
             ) {
                 Button(
                     onClick = onName,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .heightIn(min = 48.dp)
                         .testTag("name_group_button_${group.pcPersonId}")
                 ) {
-                    Text("Name")
+                    Text("Name", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
                 if (hasExistingPeople) {
                     OutlinedButton(
                         onClick = onLinkExisting,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("link_group_button_${group.pcPersonId}")
                     ) {
-                        Text("Same person")
+                        Text("Same person", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                     }
                 }
             }
@@ -443,7 +455,7 @@ private fun UnnamedPcGroupCard(
             ) {
                 Icon(Icons.Filled.PersonOff, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Different people")
+                Text("Different people", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -523,6 +535,8 @@ private fun PersonGridCard(
                         text = "Waiting to sync",
                         style = MaterialTheme.typography.labelSmall,
                         color = semantic.warning,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                     )
                 }
@@ -563,7 +577,10 @@ fun PersonDetailScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     IconButton(
                         onClick = onBack,
                         modifier = Modifier
@@ -572,7 +589,7 @@ fun PersonDetailScreen(
                     ) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = person?.displayName ?: "Person",
                             style = MaterialTheme.typography.titleLarge,
@@ -582,7 +599,9 @@ fun PersonDetailScreen(
                         Text(
                             text = "${mediaItems.size} photos & videos",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -611,12 +630,12 @@ fun PersonDetailScreen(
                         OutlinedButton(
                             onClick = { showEditDialog = true },
                             modifier = Modifier
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("person_action_rename")
                         ) {
                             Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Edit name")
+                            Text("Edit name", maxLines = 1, softWrap = false)
                         }
                     }
                     if (otherPeople.isNotEmpty()) {
@@ -624,24 +643,24 @@ fun PersonDetailScreen(
                             OutlinedButton(
                                 onClick = { showMergeDialog = true },
                                 modifier = Modifier
-                                    .height(48.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("person_action_merge")
                             ) {
-                                Icon(Icons.Filled.MergeType, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Merge")
+                                Text("Merge", maxLines = 1, softWrap = false)
                             }
                         }
                         item {
                             OutlinedButton(
                                 onClick = { showDifferentDialog = true },
                                 modifier = Modifier
-                                    .height(48.dp)
+                                    .heightIn(min = 48.dp)
                                     .testTag("person_action_different")
                             ) {
                                 Icon(Icons.Filled.PersonOff, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Not same person")
+                                Text("Not same person", maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -652,12 +671,12 @@ fun PersonDetailScreen(
                                 onBack()
                             },
                             modifier = Modifier
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("person_action_hide")
                         ) {
                             Icon(Icons.Filled.VisibilityOff, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Hide")
+                            Text("Hide", maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -830,18 +849,24 @@ private fun LinkToExistingPersonDialog(
                             .clickable { onSelect(pwc.person.id) }
                     ) {
                         Row(
-                            modifier = Modifier.padding(12.dp),
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
                                 text = pwc.person.displayName ?: "Unnamed",
-                                style = MaterialTheme.typography.bodyLarge
+                                style = MaterialTheme.typography.bodyLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
+                            Spacer(Modifier.width(8.dp))
                             Text(
                                 text = "${pwc.mediaCount} items",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                     }

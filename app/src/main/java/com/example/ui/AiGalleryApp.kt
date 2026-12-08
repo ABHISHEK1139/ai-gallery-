@@ -12,6 +12,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.media.MediaAccessLevel
 import com.example.media.MediaLibrarySyncManager
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -25,10 +27,12 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -68,6 +72,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -378,7 +383,14 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                                 contentDescription = tab.label
                                             )
                                         },
-                                        label = { Text(tab.label) },
+                                        label = {
+                                            Text(
+                                                text = tab.label,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
                                         modifier = Modifier.testTag(tab.testTag)
                                     )
                                 }
@@ -394,6 +406,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                     title = activeTab.label,
                                     pcUiState = pcSyncUi.uiState,
                                     waitingCount = syncCounts.waitingCount,
+                                    reducedMotion = prefs.reducedMotionEnabled,
                                     onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
                                     onOpenSettings = { navigateTo(AppDestination.Settings) }
                                 )
@@ -415,7 +428,14 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                                         contentDescription = tab.label
                                                     )
                                                 },
-                                                label = { Text(tab.label) },
+                                                label = {
+                                                    Text(
+                                                        text = tab.label,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                },
                                                 modifier = Modifier.testTag(tab.testTag)
                                             )
                                         }
@@ -488,10 +508,12 @@ private fun GalleryTopHeader(
     title: String,
     pcUiState: PcConnectionUiState,
     waitingCount: Int,
+    reducedMotion: Boolean = false,
     onOpenPcSync: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
     val semantic = LocalGallerySemanticColors.current
+    val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
     val (pillLabel, dotColor) = when (pcUiState) {
         PcConnectionUiState.NO_PC_CONNECTED -> "Connect PC" to MaterialTheme.colorScheme.outline
         PcConnectionUiState.TRANSFERRING -> "Sending…" to MaterialTheme.colorScheme.primary
@@ -510,34 +532,38 @@ private fun GalleryTopHeader(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 10.dp),
+                .padding(horizontal = if (isCompactWidth) 14.dp else 20.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
                 text = title,
-                style = MaterialTheme.typography.headlineMedium,
+                style = if (isCompactWidth) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
                 color = MaterialTheme.colorScheme.onBackground,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
             )
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp)
             ) {
                 Surface(
                     shape = RoundedCornerShape(24.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     modifier = Modifier
-                        .height(40.dp)
+                        .heightIn(min = 38.dp)
+                        .widthIn(min = if (isCompactWidth) 96.dp else 118.dp, max = if (isCompactWidth) 156.dp else 196.dp)
+                        .let { if (reducedMotion) it else it.animateContentSize(animationSpec = tween(180)) }
                         .clip(RoundedCornerShape(24.dp))
                         .clickable(onClick = onOpenPcSync)
                         .testTag("top_pc_status_button")
                         .semantics { contentDescription = "Open PC and Sync status: $pillLabel" }
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp),
+                        modifier = Modifier.padding(horizontal = if (isCompactWidth) 10.dp else 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
@@ -555,9 +581,14 @@ private fun GalleryTopHeader(
                         )
                         Text(
                             text = pillLabel,
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.Medium,
+                                fontFeatureSettings = "tnum"
+                            ),
                             color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
