@@ -3,7 +3,10 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -73,6 +76,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -106,12 +113,13 @@ fun MediaViewerScreen(
     onOpenPcSync: () -> Unit
 ) {
     if (items.isEmpty()) {
-        onBack()
+        LaunchedEffect(Unit) { onBack() }
         return
     }
     val safeInitial = initialIndex.coerceIn(0, items.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { items.size })
-    val current = items[pagerState.currentPage]
+    val currentPageSafe = pagerState.currentPage.coerceIn(0, items.lastIndex)
+    val current = items[currentPageSafe]
     val mediaItem = current.item
     val mediaId = mediaItem?.id ?: -1L
     val isVideo = mediaItem?.mediaType == "video"
@@ -130,10 +138,10 @@ fun MediaViewerScreen(
     var showDetailsSheet by remember { mutableStateOf(false) }
     var showMomentsSheet by remember { mutableStateOf(false) }
     var captionsEnabled by remember(prefs.captionsEnabledDefault) { mutableStateOf(prefs.captionsEnabledDefault) }
-    var seekRequestSec by remember(pagerState.currentPage) {
-        mutableStateOf(if (pagerState.currentPage == safeInitial) initialTimestampSec else null)
+    var seekRequestSec by remember(currentPageSafe) {
+        mutableStateOf(if (currentPageSafe == safeInitial) initialTimestampSec else null)
     }
-    var currentVideoPosMs by remember(pagerState.currentPage) { mutableLongStateOf(0L) }
+    var currentVideoPosMs by remember(currentPageSafe) { mutableLongStateOf(0L) }
     var reassigningFace by remember { mutableStateOf<FaceEntity?>(null) }
     var showAddCaptionDialog by remember { mutableStateOf(false) }
 
@@ -146,16 +154,16 @@ fun MediaViewerScreen(
             state = pagerState,
             modifier = Modifier.fillMaxSize()
         ) { page ->
-            val pageItem = items[page]
+            val pageItem = items.getOrNull(page) ?: return@HorizontalPager
             val pageIsVideo = pageItem.item?.mediaType == "video"
             if (pageIsVideo) {
                 VideoViewerPage(
                     mobileUri = pageItem.copy.mobileUri,
-                    isActivePage = page == pagerState.currentPage,
-                    seekRequestSec = if (page == pagerState.currentPage) seekRequestSec else null,
+                    isActivePage = page == currentPageSafe,
+                    seekRequestSec = if (page == currentPageSafe) seekRequestSec else null,
                     onSeekConsumed = { seekRequestSec = null },
-                    onPositionChanged = { pos -> if (page == pagerState.currentPage) currentVideoPosMs = pos },
-                    moments = if (page == pagerState.currentPage) moments else emptyList(),
+                    onPositionChanged = { pos -> if (page == currentPageSafe) currentVideoPosMs = pos },
+                    moments = if (page == currentPageSafe) moments else emptyList(),
                     showCaptions = captionsEnabled,
                     onToggleChrome = { chromeVisible = !chromeVisible }
                 )
@@ -268,7 +276,7 @@ fun MediaViewerScreen(
 
     // Details bottom sheet
     if (showDetailsSheet && mediaItem != null) {
-        var noteDraft by remember(note?.body) { mutableStateOf(note?.body.orEmpty()) }
+        var noteDraft by remember(mediaItem.fileHash, note?.body) { mutableStateOf(note?.body.orEmpty()) }
         val peopleById = remember(people) { people.associateBy { it.person.id } }
 
         ModalBottomSheet(
@@ -606,10 +614,34 @@ private fun ZoomablePhotoPage(
             .fillMaxSize()
             .clickable(onClick = onTap)
             .pointerInput(mobileUri) {
-                detectTransformGestures { _, pan, zoom, _ ->
-                    val nextScale = (scale * zoom).coerceIn(1f, 4f)
-                    scale = nextScale
-                    offset = if (nextScale > 1f) offset + pan else Offset.Zero
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val canceled = event.changes.any { it.isConsumed }
+                        if (!canceled) {
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val pointerCount = event.changes.count { it.pressed }
+                            if (pointerCount > 1 || scale > 1.01f) {
+                                val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
+                                val maxX = ((nextScale - 1f) * size.width) / 2f
+                                val maxY = ((nextScale - 1f) * size.height) / 2f
+                                scale = nextScale
+                                offset = if (nextScale > 1.01f) {
+                                    Offset(
+                                        x = (offset.x + panChange.x).coerceIn(-maxX, maxX),
+                                        y = (offset.y + panChange.y).coerceIn(-maxY, maxY)
+                                    )
+                                } else {
+                                    Offset.Zero
+                                }
+                                event.changes.forEach { change ->
+                                    if (change.positionChanged()) change.consume()
+                                }
+                            }
+                        }
+                    } while (event.changes.any { it.pressed })
                 }
             },
         contentAlignment = Alignment.Center
@@ -654,8 +686,19 @@ private fun VideoViewerPage(
     var isPlaying by remember { mutableStateOf(false) }
     var activeCaption by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(player) {
-        onDispose { player.release() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(player, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                player.pause()
+                isPlaying = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            player.release()
+        }
     }
 
     LaunchedEffect(isActivePage) {

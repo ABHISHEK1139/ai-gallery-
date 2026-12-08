@@ -59,6 +59,28 @@ data class ExternalDeletionResult(
     val purgedFileHashes: List<String> = emptyList()
 )
 
+data class SelfHealReport(
+    val staleBatchesCancelled: Int = 0,
+    val orphanedProcessingReset: Int = 0,
+    val ftsRebuiltCount: Int = 0,
+    val failedRequeuedCount: Int = 0,
+    val quarantinedFailedCount: Int = 0,
+    val stalePartsCleaned: Int = 0
+) {
+    val totalRepairs: Int
+        get() = staleBatchesCancelled + orphanedProcessingReset + ftsRebuiltCount + failedRequeuedCount + stalePartsCleaned
+
+    fun summaryMessageOrNull(): String? {
+        val parts = mutableListOf<String>()
+        if (orphanedProcessingReset > 0) parts.add("recovered $orphanedProcessingReset interrupted item(s)")
+        if (staleBatchesCancelled > 0) parts.add("cleared $staleBatchesCancelled stale batch(es)")
+        if (ftsRebuiltCount > 0) parts.add("repaired $ftsRebuiltCount search index entry(s)")
+        if (failedRequeuedCount > 0) parts.add("queued $failedRequeuedCount failed item(s) for retry")
+        if (stalePartsCleaned > 0) parts.add("cleaned $stalePartsCleaned partial download(s)")
+        return if (parts.isEmpty()) null else "Auto-healed: ${parts.joinToString(", ")}"
+    }
+}
+
 /**
  * Single source of truth for the PC-only AI Gallery database, People identity links,
  * album PC-permission exclusions, Memory Notes, protected manual captions, Undo logs,
@@ -399,14 +421,20 @@ class GalleryRepository(val database: GalleryDatabase) {
             for (uri in mobileUris) {
                 dao.getMediaCopyByUri(uri)?.mediaId?.let { touchedMediaIds.add(it) }
             }
-            dao.moveCopiesToAlbum(mobileUris, targetAlbumName, targetBucketId)
+            mobileUris.chunked(400).forEach { chunk ->
+                dao.moveCopiesToAlbum(chunk, targetAlbumName, targetBucketId)
+            }
             for (mediaId in touchedMediaIds) {
                 val item = dao.getMediaItemById(mediaId) ?: continue
                 val eligibleCount = dao.countEligibleCopiesForMedia(mediaId)
                 if (eligibleCount == 0 && item.pcAnalysisState != "excluded") {
                     dao.updateMediaItem(item.copy(pcAnalysisState = "excluded", updatedAt = now))
                 } else if (eligibleCount > 0 && item.pcAnalysisState == "excluded") {
-                    dao.updateMediaItem(item.copy(pcAnalysisState = "pending_pc", updatedAt = now))
+                    val hasExistingPcResults = item.sceneDescription.isNotBlank() ||
+                        item.visualLabels.isNotBlank() ||
+                        item.ocrText.isNotBlank()
+                    val restoredState = if (hasExistingPcResults) "ready" else "pending_pc"
+                    dao.updateMediaItem(item.copy(pcAnalysisState = restoredState, updatedAt = now))
                 }
                 rebuildFtsForMediaInTx(mediaId)
             }
@@ -868,6 +896,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                     dao.updatePerson(prevPerson.copy(syncPending = true, updatedAt = now))
                 }
             }
+            val correctionUuids = JSONArray()
             for (f in groupFaces) {
                 val prevFacePersonUuid = prevLinkUuid ?: f.personId?.let { dao.getPersonById(it)?.personUuid }
                 prevFaces.put(
@@ -917,6 +946,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                             editSequence = seqStart + seqOffset++
                         )
                     )
+                    correctionUuids.put(corrUuid)
                 }
                 touchedMedia.add(f.mediaId)
             }
@@ -944,6 +974,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                 put("prev_link_uuid", prevLinkUuid ?: JSONObject.NULL)
                 put("prev_link_rev", prevLinkRev)
                 put("split_event_uuid", splitEventUuid)
+                put("correction_uuids", correctionUuids)
                 put("faces", prevFaces)
             }
             dao.insertEditLog(
@@ -1344,6 +1375,56 @@ class GalleryRepository(val database: GalleryDatabase) {
                     )
                 )
                 prevPayload.put("split_event_uuid", splitEventUuid)
+            }
+
+            // Keep video person_appearance moments aligned when reassigning or removing a face in a video.
+            if (media.mediaType == "video") {
+                val moments = dao.getMomentsForMedia(media.id)
+                val faceStart = face.startSec
+                val faceEnd = face.endSec
+                val updatedMomentsArr = JSONArray()
+                var matchedAppearance = false
+                if (prevPerson != null) {
+                    for (m in moments) {
+                        if (m.momentType == "person_appearance" &&
+                            m.actorPersonUuid == prevPerson.personUuid &&
+                            kotlin.math.abs(m.startSec - faceStart) <= 1.5
+                        ) {
+                            updatedMomentsArr.put(
+                                JSONObject().apply {
+                                    put("moment_id", m.id)
+                                    put("prev_actor_uuid", m.actorPersonUuid ?: JSONObject.NULL)
+                                }
+                            )
+                            dao.updateVideoMomentActor(m.id, targetPerson?.personUuid)
+                            matchedAppearance = true
+                        }
+                    }
+                }
+                if (updatedMomentsArr.length() > 0) {
+                    prevPayload.put("updated_moments", updatedMomentsArr)
+                }
+                if (!matchedAppearance && targetPerson != null) {
+                    val alreadyHasTarget = moments.any { m ->
+                        m.momentType == "person_appearance" &&
+                            m.actorPersonUuid == targetPerson.personUuid &&
+                            kotlin.math.abs(m.startSec - faceStart) <= 1.5
+                    }
+                    if (!alreadyHasTarget) {
+                        val insertedMomentId = dao.insertVideoMoment(
+                            VideoMomentEntity(
+                                mediaId = media.id,
+                                momentType = "person_appearance",
+                                startSec = faceStart.coerceAtLeast(0.0),
+                                endSec = kotlin.math.max(faceEnd, faceStart + 1.0),
+                                actorPersonUuid = targetPerson.personUuid,
+                                actorConfidence = face.confidence,
+                                source = "manual"
+                            )
+                        )
+                        prevPayload.put("inserted_moment_id", insertedMomentId)
+                    }
+                }
             }
 
             rebuildFtsForMediaInTx(face.mediaId)
@@ -1753,6 +1834,21 @@ class GalleryRepository(val database: GalleryDatabase) {
                     if (splitEventUuid.isNotBlank()) {
                         dao.markSplitEventReverted(splitEventUuid, nextEditSequenceInTx())
                     }
+                    val corrUuidsArr = p.optJSONArray("correction_uuids") ?: JSONArray()
+                    for (i in 0 until corrUuidsArr.length()) {
+                        val corrUuid = corrUuidsArr.optString(i, "")
+                        if (corrUuid.isBlank()) continue
+                        dao.getFaceCorrectionByUuid(corrUuid)?.let { corr ->
+                            dao.upsertFaceCorrection(
+                                corr.copy(
+                                    status = "reverted",
+                                    editRevision = corr.editRevision + 1,
+                                    updatedAt = now,
+                                    editSequence = nextEditSequenceInTx()
+                                )
+                            )
+                        }
+                    }
                     reverted = true
                 }
 
@@ -1798,6 +1894,16 @@ class GalleryRepository(val database: GalleryDatabase) {
                     val rejB = p.optString("added_rejection_b", "")
                     if (rejA.isNotBlank() && rejB.isNotBlank()) {
                         dao.deletePersonRejection(rejA, rejB)
+                    }
+                    val updatedMomentsArr = p.optJSONArray("updated_moments") ?: JSONArray()
+                    for (i in 0 until updatedMomentsArr.length()) {
+                        val mo = updatedMomentsArr.getJSONObject(i)
+                        val mId = mo.getLong("moment_id")
+                        val prevActor = if (mo.isNull("prev_actor_uuid")) null else mo.optString("prev_actor_uuid")
+                        dao.updateVideoMomentActor(mId, prevActor)
+                    }
+                    if (p.has("inserted_moment_id") && !p.isNull("inserted_moment_id")) {
+                        dao.deleteVideoMomentById(p.getLong("inserted_moment_id"))
                     }
                     reverted = true
                 }
@@ -1975,6 +2081,119 @@ class GalleryRepository(val database: GalleryDatabase) {
             dao.resetOrphanedProcessingMediaToState("pending_pc")
         }
         bumpLibraryRevision()
+    }
+
+    /**
+     * Automatic background self-healing pass run on app startup and before scheduled syncs:
+     * 1. Cancels stale `uploading`/`queued`/`processing` sync batches older than [staleBatchMaxAgeMs]
+     *    when no active sync is running and resets orphaned `"processing"` media back to `"pending_pc"`.
+     * 2. Detects and repairs any active media missing from the `media_fts` search index.
+     * 3. Re-queues transient `"failed"` media items with bounded exponential backoff
+     *    (`30s -> 2m -> 10m`, max [maxAutoRetries] attempts) while quarantining persistently
+     *    failing files so background workers never loop infinitely.
+     * 4. Cleans up stale `.part`/`.prev` model download artifacts when no download is active.
+     */
+    suspend fun runSelfHealingPass(
+        isSyncActive: Boolean,
+        prefsRepo: com.example.data.prefs.PreferencesRepository? = null,
+        embeddingEngine: com.example.ai.EmbeddingGemmaEngine? = null,
+        staleBatchMaxAgeMs: Long = 2L * 60 * 60 * 1000L,
+        maxAutoRetries: Int = 3,
+        nowMs: Long = System.currentTimeMillis()
+    ): SelfHealReport {
+        var staleBatchesCancelled = 0
+        var orphanedProcessingReset = 0
+        var ftsRebuiltCount = 0
+        var failedRequeuedCount = 0
+        var quarantinedFailedCount = 0
+        var stalePartsCleaned = 0
+
+        val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val cutoffIso = sdf.format(Date((nowMs - staleBatchMaxAgeMs).coerceAtLeast(0L)))
+
+        // 1. Recover stale batches & orphaned processing media when no sync is actively running
+        if (!isSyncActive) {
+            database.withTransaction {
+                staleBatchesCancelled = dao.cancelStaleOpenSyncBatches(cutoffIso)
+                if (dao.countActiveProcessingBatches() == 0) {
+                    val orphaned = dao.countProcessingMediaItems()
+                    if (orphaned > 0) {
+                        dao.resetOrphanedProcessingMediaToState("pending_pc")
+                        orphanedProcessingReset = orphaned
+                    }
+                }
+            }
+        }
+
+        // 2. Auto-detect & repair FTS search index drift
+        val activeIds = dao.getActiveMediaIds()
+        val missingFtsIds = ftsManager.findMissingMediaIds(activeIds)
+        if (missingFtsIds.isNotEmpty()) {
+            database.withTransaction {
+                for (mid in missingFtsIds) {
+                    rebuildFtsForMediaInTx(mid)
+                    ftsRebuiltCount++
+                }
+            }
+        }
+
+        // 3. Safe bounded auto-retry with exponential backoff for transient failed PC items
+        if (!isSyncActive) {
+            val failedItems = dao.getFailedMediaItems()
+            if (failedItems.isNotEmpty()) {
+                val retryStates = prefsRepo?.getMediaAutoRetryStates().orEmpty()
+                val requeueHashes = mutableListOf<String>()
+                for (item in failedItems) {
+                    val key = item.fileHash.lowercase(Locale.US)
+                    val (attempts, lastRetryMs) = retryStates[key] ?: (0 to 0L)
+                    if (attempts >= maxAutoRetries) {
+                        quarantinedFailedCount++
+                        continue
+                    }
+                    val backoffMs = when (attempts) {
+                        0 -> 0L
+                        1 -> 30_000L
+                        2 -> 120_000L
+                        else -> 600_000L
+                    }
+                    if (attempts == 0 || (nowMs - lastRetryMs) >= backoffMs) {
+                        requeueHashes.add(item.fileHash)
+                    }
+                }
+                if (requeueHashes.isNotEmpty()) {
+                    database.withTransaction {
+                        for (chunk in requeueHashes.chunked(200)) {
+                            dao.resetMediaStateByHashes(chunk, "failed", "pending_pc")
+                            dao.resetFailedTaskHistoryForHashes(chunk)
+                        }
+                    }
+                    prefsRepo?.recordMediaAutoRetryAttempt(requeueHashes, nowMs)
+                    failedRequeuedCount = requeueHashes.size
+                }
+            }
+        }
+
+        // 4. Clean orphaned partial model download files
+        if (embeddingEngine != null) {
+            stalePartsCleaned = runCatching {
+                embeddingEngine.cleanupStalePartialDownloads(maxAgeMs = staleBatchMaxAgeMs, nowMs = nowMs)
+            }.getOrDefault(0)
+        }
+
+        val report = SelfHealReport(
+            staleBatchesCancelled = staleBatchesCancelled,
+            orphanedProcessingReset = orphanedProcessingReset,
+            ftsRebuiltCount = ftsRebuiltCount,
+            failedRequeuedCount = failedRequeuedCount,
+            quarantinedFailedCount = quarantinedFailedCount,
+            stalePartsCleaned = stalePartsCleaned
+        )
+        if (report.totalRepairs > 0) {
+            bumpLibraryRevision()
+        }
+        return report
     }
 
     companion object {

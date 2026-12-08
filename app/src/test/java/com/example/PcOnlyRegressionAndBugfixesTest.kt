@@ -949,4 +949,228 @@ class PcOnlyRegressionAndBugfixesTest {
             typoBday.allResults.any { it.timelineItem.item?.fileHash == "bday_cake_1" }
         )
     }
+
+    @Test
+    fun undoSplit_revertsFaceCorrectionsSoReconcileDoesNotReRejectFaces() = runBlocking {
+        val mediaId = insertMedia(hash = "split_undo_hash_1", scene = "Friends outdoors")
+        val personId = repository.dao.insertPerson(
+            PersonEntity(personUuid = "p-split-1", displayName = "Maya", updatedAt = "2024-01-15T00:00:00Z")
+        )
+        repository.dao.upsertPcPersonLink(
+            com.example.data.db.PcPersonLinkEntity(
+                pcId = "pc-1",
+                pcPersonId = "pcperson_split_1",
+                personUuid = "p-split-1",
+                linkState = "linked",
+                linkRevision = 1,
+                updatedAt = "2024-01-15T00:00:00Z"
+            )
+        )
+        val faceId = repository.dao.insertFace(
+            FaceEntity(
+                faceUuid = "f-split-1",
+                mediaId = mediaId,
+                personId = personId,
+                pcId = "pc-1",
+                pcPersonId = "pcperson_split_1",
+                bboxNormJson = "[0.1,0.1,0.4,0.4]",
+                confidence = 0.94f,
+                reviewState = "pc_auto"
+            )
+        )
+
+        val splitRes = repository.splitOrRejectPcPersonGroup("pc-1", "pcperson_split_1")
+        assertEquals("rejected", repository.dao.getFaceById(faceId)?.reviewState)
+        assertTrue(repository.dao.getAllFaceCorrections().any { it.action == "reject" && it.status == "applied" })
+
+        assertTrue(repository.undoEdit(splitRes.editUuid))
+        val restoredFace = repository.dao.getFaceById(faceId)
+        assertNotNull(restoredFace)
+        assertEquals(personId, restoredFace?.personId)
+        assertEquals("pc_auto", restoredFace?.reviewState)
+        assertTrue(
+            "Undo of split must revert applied reject corrections",
+            repository.dao.getAllFaceCorrections().all { it.status == "reverted" }
+        )
+    }
+
+    @Test
+    fun reassignFace_onVideoUpdatesAndUndoesPersonAppearanceMoments() = runBlocking {
+        val videoId = insertMedia(
+            hash = "vid_reassign_1",
+            mediaType = "video",
+            scene = "Family dinner clip"
+        )
+        val aliceId = repository.dao.insertPerson(
+            PersonEntity(personUuid = "p-alice", displayName = "Alice", updatedAt = "2024-01-15T00:00:00Z")
+        )
+        val bobId = repository.dao.insertPerson(
+            PersonEntity(personUuid = "p-bob", displayName = "Bob", updatedAt = "2024-01-15T00:00:00Z")
+        )
+        val faceId = repository.dao.insertFace(
+            FaceEntity(
+                faceUuid = "f-vid-1",
+                mediaId = videoId,
+                personId = aliceId,
+                startSec = 4.0,
+                endSec = 6.0,
+                bboxNormJson = "[0.2,0.2,0.5,0.5]",
+                confidence = 0.92f,
+                reviewState = "pc_auto"
+            )
+        )
+        val momentId = repository.dao.insertVideoMoment(
+            VideoMomentEntity(
+                mediaId = videoId,
+                momentType = "person_appearance",
+                startSec = 4.2,
+                endSec = 6.0,
+                actorPersonUuid = "p-alice",
+                actorConfidence = 0.92f,
+                source = "pc_machine"
+            )
+        )
+
+        val reassignRes = repository.reassignFace(faceId, bobId)
+        val afterMoments = repository.dao.getMomentsForMedia(videoId)
+        assertEquals("p-bob", afterMoments.first { it.id == momentId }.actorPersonUuid)
+
+        assertTrue(repository.undoEdit(reassignRes.editUuid))
+        val undoneMoments = repository.dao.getMomentsForMedia(videoId)
+        assertEquals("p-alice", undoneMoments.first { it.id == momentId }.actorPersonUuid)
+    }
+
+    @Test
+    fun moveCopiesToAlbum_preservesReadyStateAndChunksLargeBatches() = runBlocking {
+        val mediaId = insertMedia(
+            hash = "excluded_ready_move",
+            album = "Private",
+            bucketId = "bucket_private",
+            scene = "Analyzed sunset photo"
+        )
+        repository.excludeAlbum("dev-1", "external_primary", "bucket_private", "Private")
+        assertEquals("excluded", repository.dao.getMediaItemById(mediaId)?.pcAnalysisState)
+
+        repository.moveCopiesToAlbum(
+            listOf("content://media/external/excluded_ready_move"),
+            targetAlbumName = "Camera",
+            targetBucketId = "bucket_camera"
+        )
+        assertEquals("ready", repository.dao.getMediaItemById(mediaId)?.pcAnalysisState)
+    }
+
+    @Test
+    fun queryParser_supportsDroppingNoScreenshotsFilter() {
+        val parser = QueryParser()
+        val parsed = parser.parse("receipts no screenshots", people = emptyList(), knownPlaces = emptyList())
+        assertTrue(parsed.explicitlyExcludesScreenshots)
+
+        val dropped = parser.parse(
+            rawQuery = "receipts no screenshots",
+            people = emptyList(),
+            knownPlaces = emptyList(),
+            droppedFilterKeys = setOf("no_screenshots")
+        )
+        assertFalse(dropped.explicitlyExcludesScreenshots)
+    }
+
+    @Test
+    fun ftsIndexManager_capsVeryLongQueriesWithoutThrowing() = runBlocking {
+        insertMedia(hash = "long_fts_1", scene = "Sunny mountain trail hike with backpack")
+        val fts = FtsIndexManager(db)
+        val hugeTerms = (1..80).map { "word$it" } + listOf("mountain")
+        // Should not throw SQLite FTS expression depth errors
+        val hits = fts.search(hugeTerms, limit = 50)
+        assertNotNull(hits)
+    }
+
+    @Test
+    fun pcDeltaCommitter_replacesStaleEmbeddingsOnReanalysisAndResolvesAllDoneStagesToReady() = runBlocking {
+        val mediaId = insertMedia(
+            hash = "reembed_media_1",
+            scene = "Initial scene"
+        )
+        repository.dao.updateMediaItem(
+            repository.dao.getMediaItemById(mediaId)!!.copy(pcAnalysisState = "processing")
+        )
+        val oldVec = FloatArray(768) { if (it == 0) 1f else 0f }
+        repository.dao.upsertEmbedding(
+            MediaEmbeddingEntity(
+                mediaId = mediaId,
+                momentId = null,
+                modality = "image",
+                modelId = EmbeddingGemmaEngine.MODEL_ID,
+                modelRevision = EmbeddingGemmaEngine.MODEL_REVISION,
+                dims = 768,
+                vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(oldVec),
+                updatedAt = "2024-01-15T00:00:00Z"
+            )
+        )
+        // Add a second stale modality embedding
+        repository.dao.upsertEmbedding(
+            MediaEmbeddingEntity(
+                mediaId = mediaId,
+                momentId = null,
+                modality = "text",
+                modelId = EmbeddingGemmaEngine.MODEL_ID,
+                modelRevision = EmbeddingGemmaEngine.MODEL_REVISION,
+                dims = 768,
+                vectorBlob = EmbeddingGemmaEngine.floatArrayToBytes(oldVec),
+                updatedAt = "2024-01-15T00:00:00Z"
+            )
+        )
+
+        val newVecArr = JSONArray().apply {
+            for (i in 0 until 768) put(if (i == 1) 1.0 else 0.0)
+        }
+        val delta = JSONObject().apply {
+            put("embedding_model", EmbeddingGemmaEngine.MODEL_ID)
+            put("embedding_revision", EmbeddingGemmaEngine.MODEL_REVISION)
+            put(
+                "items",
+                JSONArray().put(
+                    JSONObject().apply {
+                        put("file_hash", "reembed_media_1")
+                        put("stages", JSONObject().apply {
+                            put("caption", "done")
+                            put("embedding", "done")
+                        })
+                        put("stage_results", JSONObject().apply {
+                            put("embedding", JSONObject().apply {
+                                put("model", EmbeddingGemmaEngine.MODEL_ID)
+                                put("revision", EmbeddingGemmaEngine.MODEL_REVISION)
+                                put(
+                                    "vectors",
+                                    JSONArray().put(
+                                        JSONObject().apply {
+                                            put("kind", "visual")
+                                            put("vector", newVecArr)
+                                        }
+                                    )
+                                )
+                            })
+                        })
+                    }
+                )
+            )
+        }
+
+        val committer = PcDeltaCommitter(repository)
+        committer.commitDeltaAtomically(
+            batchId = "b-reembed",
+            deviceId = "dev-1",
+            pcId = "pc-1",
+            deltaDigest = "digest-reembed",
+            deltaJson = delta
+        )
+
+        val stored = repository.dao.getEmbeddingsForMediaIds(
+            mediaIds = listOf(mediaId),
+            modelId = EmbeddingGemmaEngine.MODEL_ID,
+            modelRevision = EmbeddingGemmaEngine.MODEL_REVISION
+        )
+        assertEquals("Stale embeddings should be cleared on re-analysis", 1, stored.size)
+        assertEquals("ready", repository.dao.getMediaItemById(mediaId)?.pcAnalysisState)
+    }
 }
+

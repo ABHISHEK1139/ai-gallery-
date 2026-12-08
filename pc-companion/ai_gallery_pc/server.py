@@ -301,8 +301,20 @@ def ensure_self_signed_cert(lan_ip: str) -> str:
         if not CERT_FILE.exists() or not KEY_FILE.exists():
             return False
         try:
-            x509.load_pem_x509_certificate(CERT_FILE.read_bytes())
+            cert_loaded = x509.load_pem_x509_certificate(CERT_FILE.read_bytes())
             serialization.load_pem_private_key(KEY_FILE.read_bytes(), password=None)
+            now_check = datetime.datetime.now(datetime.timezone.utc)
+            not_after = getattr(cert_loaded, "not_valid_after_utc", None)
+            if not_after is None:
+                not_after = cert_loaded.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+            if not_after <= now_check:
+                ts = int(time.time())
+                for p in (CERT_FILE, KEY_FILE):
+                    try:
+                        shutil.copy2(str(p), str(p.with_name(f"{p.name}.expired.{ts}")))
+                    except Exception:
+                        pass
+                return False
             return True
         except Exception:
             ts = int(time.time())
@@ -339,7 +351,7 @@ def ensure_self_signed_cert(lan_ip: str) -> str:
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(now_utc - datetime.timedelta(minutes=5))
-            .not_valid_after(now_utc + datetime.timedelta(days=365))
+            .not_valid_after(now_utc + datetime.timedelta(days=3650))
             .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
             .add_extension(
@@ -1061,6 +1073,7 @@ class FamilyMemberStore:
                 cleaned, error = (False, "Waiting for active upload") if batch.get("active_uploads") else _wipe_batch_temp_files(member_id, bid)
                 if cleaned:
                     BATCHES.pop(bid, None)
+                    DELTA_BYTES_CACHE.pop(bid, None)
                     _clear_batch_upload_locks_locked(bid)
                 else:
                     batch["cleanup_error"] = error
@@ -1676,6 +1689,32 @@ def _save_batches_ledger_locked() -> None:
     _atomic_write_json(BATCHES_LEDGER_FILE, BATCHES)
 
 
+SELF_HEAL_STATS = {
+    "db_health": "ok",
+    "wal_checkpointed": False,
+    "recovered_tasks": 0,
+    "recovered_batches": 0,
+    "reaped_batches": 0,
+    "last_reap_at": None,
+}
+
+
+def _self_healing_snapshot() -> dict:
+    gpu_fallbacks = 0
+    worker_respawns = 0
+    try:
+        runner = _pc_engine().runner
+        gpu_fallbacks = int(getattr(runner, "gpu_fallback_count", 0))
+        worker_respawns = int(getattr(runner, "worker_respawn_count", 0))
+    except Exception:
+        pass
+    return {
+        **SELF_HEAL_STATS,
+        "gpu_fallbacks": gpu_fallbacks,
+        "worker_respawns": worker_respawns,
+    }
+
+
 def _load_batches_ledger() -> None:
     if not BATCHES_LEDGER_FILE.exists():
         return
@@ -1694,12 +1733,14 @@ def _load_batches_ledger() -> None:
                 if entry.get("state") == "processing":
                     entry["state"] = "queued"
                     entry["updated_at"] = time.time()
+                    SELF_HEAL_STATS["recovered_batches"] += 1
                     dirty = True
                 if entry.get("state") == "ready" and (not isinstance(entry.get("result_delta"), dict) or not entry.get("delta_sha256")):
                     mid = entry.get("member_id", "")
                     cleaned, clean_err = _wipe_batch_temp_files(mid, bid)
                     _wipe_batch_staged_edits(mid, bid)
                     entry["error"] = entry.get("error") or "Missing result delta after restart"
+                    SELF_HEAL_STATS["recovered_batches"] += 1
                     entry["result_delta"] = None
                     entry["delta_sha256"] = None
                     if cleaned:
@@ -1918,6 +1959,7 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
                     if ok:
                         cleaned += 1
                         BATCHES.pop(bid, None)
+                        DELTA_BYTES_CACHE.pop(bid, None)
                         _clear_batch_upload_locks_locked(bid)
                         ledger_dirty = True
                     else:
@@ -1926,6 +1968,7 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
                         ledger_dirty = True
                 else:
                     BATCHES.pop(bid, None)
+                    DELTA_BYTES_CACHE.pop(bid, None)
                     _clear_batch_upload_locks_locked(bid)
                     ledger_dirty = True
         if ledger_dirty:
@@ -1960,7 +2003,9 @@ def reap_expired_batches(max_age_sec: float = BATCH_TTL_SECONDS) -> int:
 def _reaper_loop() -> None:
     while True:
         try:
-            reap_expired_batches()
+            reaped = reap_expired_batches()
+            SELF_HEAL_STATS["reaped_batches"] += int(reaped or 0)
+            SELF_HEAL_STATS["last_reap_at"] = time.time()
         except Exception:
             pass
         time.sleep(900)
@@ -2300,6 +2345,7 @@ def api_dashboard(_: None = Depends(verify_dashboard_request)):
         "active_batches": active_batches,
         "processing_location": "pc_only",
         "task_history": PC_STORE.summary(),
+        "self_healing": _self_healing_snapshot(),
         "data_directory": str(WORK_DIR),
     }
 
@@ -2432,10 +2478,13 @@ async def api_save_settings(request: Request, _: None = Depends(verify_dashboard
         "caption_runtime", "embedding_device", "ocr_text_gate", "ocr_device", "ocr_gpu_python",
         "gpu_co_residency", *bool_settings, *integer_settings, *float_settings}
     simple = {k: v for k, v in body.items()
-        if k not in ("stage_python", "cuda_dll_directories", *bool_settings, *integer_settings, *float_settings)}
+        if k not in ("stage_python", "cuda_dll_directories", "ocr_gpu_python", *bool_settings, *integer_settings, *float_settings)}
     interpreters = body.get("stage_python", {})
     dll_paths = body.get("cuda_dll_directories", [])
     ocr_gpu_py = body.get("ocr_gpu_python")
+    if isinstance(ocr_gpu_py, str) and not ocr_gpu_py.strip():
+        ocr_gpu_py = None
+        body = {**body, "ocr_gpu_python": None}
     if (set(body) - allowed or any(not isinstance(v, str) or len(v) > 512 for v in simple.values())
             or not isinstance(interpreters, dict) or set(interpreters) - {"prepare", "faces", "captions", "ocr", "speech", "embedding"}
             or any(not isinstance(p, str) or len(p) > 1024 or not Path(p).is_file() for p in interpreters.values())
@@ -2771,6 +2820,7 @@ async def sync_handshake(request: Request, member: dict = Depends(authenticate_m
             "reference_photos_per_person": 15, "reference_target_is_required_minimum": False,
             "metadata_before_media": True, "raw_face_vectors_accepted": False},
         "capabilities": ["stage_history_v1", "people_observations_v1", "identity_decisions_v1", "timestamped_visual_v1", "durable_receipts_v1", "upload_buffer_v1", "pipelined_batches_v1", "media_groups_v1", "video_segments_v1", "identity_state_v1", "observation_identity_v1"],
+        "self_healing": _self_healing_snapshot(),
     }
 
 
@@ -3027,19 +3077,22 @@ def _store_upload_chunk(batch, member, x_batch_id, clean_hash, clean_input_kind,
                 batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - reserved_delta + actual_size - current_size)
                 if clean_hash in batch.get("files", {}):
                     batch["files"][clean_hash]["bytes_received"] = actual_size
+                _sweep_batch_cleanup_files_locked(batch)
                 _save_batches_ledger_locked()
             raise
 
         with BATCHES_LOCK:
             batch["active_uploads"] = max(0, int(batch.get("active_uploads", 1)) - 1)
-            if batch.get("state") != "uploading" or clean_hash in set(batch.get("revoked_hashes") or []):
+            if batch.get("state") != "uploading" or ({clean_hash, source_hash} & set(batch.get("revoked_hashes") or [])):
                 _discard_upload_locked(batch, clean_hash, target, new_size)
+                _sweep_batch_cleanup_files_locked(batch)
                 batch["updated_at"] = time.time()
                 _save_batches_ledger_locked()
                 raise HTTPException(status_code=409, detail="Batch upload aborted or file revoked during transfer")
 
             if complete and not sha_verified:
                 _discard_upload_locked(batch, clean_hash, target, new_size)
+                _sweep_batch_cleanup_files_locked(batch)
                 batch["updated_at"] = time.time()
                 _save_batches_ledger_locked()
                 raise HTTPException(status_code=422, detail="Uploaded file SHA-256 mismatch")
@@ -3054,8 +3107,9 @@ def _store_upload_chunk(batch, member, x_batch_id, clean_hash, clean_input_kind,
                 "complete": complete,
                 "sha256_verified": sha_verified,
             }
+            swept_cleanup = _sweep_batch_cleanup_files_locked(batch)
             batch["updated_at"] = time.time()
-            if complete or is_new_reservation:
+            if complete or is_new_reservation or swept_cleanup:
                 _save_batches_ledger_locked()
 
     return {
@@ -3079,6 +3133,30 @@ def _discard_upload_locked(batch, file_hash, target, received):
     else:
         batch.get("cleanup_files", {}).pop(file_hash, None)
         batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - received)
+
+
+def _sweep_batch_cleanup_files_locked(batch: dict) -> int:
+    """Reclaim deferred revoked upload files as soon as no upload write is in flight."""
+    if int(batch.get("active_uploads", 0)) > 0:
+        return 0
+    cleanup_map = batch.get("cleanup_files")
+    if not isinstance(cleanup_map, dict) or not cleanup_map:
+        return 0
+    swept = 0
+    for fhash, fmeta in list(cleanup_map.items()):
+        raw_path = fmeta.get("path") if isinstance(fmeta, dict) else None
+        unlinked = True
+        if raw_path:
+            try:
+                _ensure_within_dir(TEMP_UPLOADS_DIR, Path(raw_path)).unlink(missing_ok=True)
+            except Exception:
+                unlinked = False
+        if unlinked:
+            cleanup_map.pop(fhash, None)
+            received = int(fmeta.get("bytes_received", 0)) if isinstance(fmeta, dict) else 0
+            batch["total_batch_bytes"] = max(0, int(batch.get("total_batch_bytes", 0)) - received)
+            swept += 1
+    return swept
 
 
 def _revoke_hashes_from_batch_locked(batch: dict, hashes: List[str]) -> int:
@@ -3263,6 +3341,7 @@ async def sync_trigger_upgrade(request: Request, member: dict = Depends(authenti
                 batch["updated_at"] = time.time()
                 _save_batches_ledger_locked()
             raise HTTPException(status_code=409, detail="File upload still in progress; retry trigger-upgrade")
+        _sweep_batch_cleanup_files_locked(batch)
 
         revoked_hashes = set(batch.get("revoked_hashes") or [])
         has_explicit_media_items = "media_items" in body and body.get("media_items") is not None
@@ -3557,8 +3636,10 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="Print backend diagnostics and exit")
     args = parser.parse_args()
     if args.check:
+        db_check = PC_STORE.check_and_repair_database()
         print(json.dumps({"service": "ai-gallery-pc-backend", "protocol_version": PROTOCOL_VERSION,
             "data_directory": str(WORK_DIR), "hardware": detect_hardware(), "task_history": PC_STORE.summary(),
+            "self_healing": {**_self_healing_snapshot(), **db_check},
             "stage_worker_bundled": Path(__file__).with_name("stage_worker.py").exists()}, indent=2))
         return
     _atomic_write_json(WORK_DIR / "admin_credentials.json", {"url": f"http://127.0.0.1:{UI_PORT}", "token": DASHBOARD_TOKEN})
@@ -3566,10 +3647,14 @@ def main() -> None:
         os.chmod(WORK_DIR / "admin_credentials.json", 0o600)
     except OSError:
         pass
-    PC_STORE.recover_interrupted_tasks()
+    db_check = PC_STORE.check_and_repair_database()
+    SELF_HEAL_STATS["db_health"] = db_check.get("db_health", "ok")
+    SELF_HEAL_STATS["wal_checkpointed"] = bool(db_check.get("wal_checkpointed", False))
+    SELF_HEAL_STATS["recovered_tasks"] += int(PC_STORE.recover_interrupted_tasks() or 0)
     threading.Thread(target=family_worker_loop, daemon=True).start()
     threading.Thread(target=_reaper_loop, daemon=True).start()
-    reap_expired_batches()
+    SELF_HEAL_STATS["reaped_batches"] += int(reap_expired_batches() or 0)
+    SELF_HEAL_STATS["last_reap_at"] = time.time()
     zc = register_mdns()
 
     def _run_ui() -> None:

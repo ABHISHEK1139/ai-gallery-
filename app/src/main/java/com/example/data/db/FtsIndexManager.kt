@@ -120,6 +120,7 @@ class FtsIndexManager(private val database: GalleryDatabase) {
             .map { sanitizeFtsToken(it) }
             .filter { it.isNotBlank() }
             .distinct()
+            .take(24)
         if (sanitizedTokens.isEmpty()) return emptyList()
 
         val matchExpression = sanitizedTokens.joinToString(" OR ") { "$it*" }
@@ -256,6 +257,34 @@ class FtsIndexManager(private val database: GalleryDatabase) {
                 if (c.moveToFirst()) c.getInt(0) else 0
             }
         }
+    }
+
+    /**
+     * Detects active media items missing from `media_fts` (e.g., after an interrupted migration
+     * or crash) so background self-healing can rebuild only the missing rows cleanly.
+     */
+    fun findMissingMediaIds(expectedMediaIds: Collection<Long>): List<Long> {
+        if (expectedMediaIds.isEmpty()) return emptyList()
+        val indexedIds = HashSet<Long>()
+        val db = database.openHelper.readableDatabase
+        fun loadIndexed() {
+            db.query("SELECT DISTINCT media_id FROM media_fts", emptyArray()).use { c ->
+                while (c.moveToNext()) {
+                    indexedIds.add(c.getLong(0))
+                }
+            }
+        }
+        try {
+            loadIndexed()
+        } catch (e: Exception) {
+            if (!isMissingFtsTableError(e)) {
+                Log.w("FtsIndexManager", "Unable to inspect FTS drift", e)
+                return emptyList()
+            }
+            GalleryDatabase.ensureFtsTable(database.openHelper.writableDatabase, database)
+            runCatching { loadIndexed() }
+        }
+        return expectedMediaIds.filter { it !in indexedIds }
     }
 
     companion object {

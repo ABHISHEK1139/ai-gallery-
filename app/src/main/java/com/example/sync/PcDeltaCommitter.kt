@@ -285,12 +285,19 @@ internal class PcDeltaCommitter(
                     val compatible = EmbeddingGemmaEngine.isCompatibleModel(vecModel, vecRev) ||
                         EmbeddingGemmaEngine.isCompatibleModel(vecModel, deltaEmbeddingHubRev)
                     if (compatible) {
-                        var storedPrimaryVisual = false
+                        val decodedVectors = mutableListOf<Pair<JSONObject, FloatArray>>()
                         for (vIdx in 0 until embedVectorsArr.length()) {
                             val vObj = embedVectorsArr.optJSONObject(vIdx) ?: continue
                             val floats = decodeFloatArray(vObj.optJSONArray("vector"), vObj.optString("vector_b64", ""))
                                 ?: continue
                             if (!isValidEmbeddingVector(floats)) continue
+                            decodedVectors.add(vObj to floats)
+                        }
+                        if (decodedVectors.isNotEmpty()) {
+                            repository.dao.deleteEmbeddingsForMedia(existing.id)
+                        }
+                        var storedPrimaryVisual = false
+                        for ((vObj, floats) in decodedVectors) {
                             val kind = vObj.optString("kind", "visual").lowercase(Locale.US)
                             val startSec = if (vObj.isNull("start_sec")) null else vObj.optDouble("start_sec", 0.0)
                             val linkedMomentId: Long? = when {
@@ -326,10 +333,7 @@ internal class PcDeltaCommitter(
                         }
                         // Ensure item-level embedding exists for videos if all vectors were moment-linked
                         if (!storedPrimaryVisual && storedAnyEmbedding) {
-                            val firstObj = embedVectorsArr.optJSONObject(0)
-                            val firstFloats = firstObj?.let {
-                                decodeFloatArray(it.optJSONArray("vector"), it.optString("vector_b64", ""))
-                            }
+                            val firstFloats = decodedVectors.firstOrNull()?.second
                             if (firstFloats != null && isValidEmbeddingVector(firstFloats)) {
                                 repository.dao.upsertEmbedding(
                                     MediaEmbeddingEntity(
@@ -506,8 +510,12 @@ internal class PcDeltaCommitter(
                             suggestedPersonUuid = if (isUncertain) resolvedPerson?.personUuid ?: hintedUuid else null
                         )
                         val insertedId = repository.dao.insertFace(faceEntity)
+                        val savedFace = faceEntity.copy(id = insertedId)
                         if (matchingFace == null) {
-                            existingFaces.add(faceEntity.copy(id = insertedId))
+                            existingFaces.add(savedFace)
+                        } else {
+                            val existingIdx = existingFaces.indexOfFirst { it.id == matchingFace.id }
+                            if (existingIdx >= 0) existingFaces[existingIdx] = savedFace else existingFaces.add(savedFace)
                         }
                         importedItemFaces++
                     }
@@ -547,7 +555,12 @@ internal class PcDeltaCommitter(
                     visualMomentsToInsert.isNotEmpty() || (utterancesArr?.length() ?: 0) > 0 ||
                     transcriptStatus == "silent"
 
-                val allRequiredOk = obj.optBoolean("all_required_stages_ok", !anyStageFailed && hasOutput)
+                val allStagesTerminalOk = stageEntries.isNotEmpty() &&
+                    stageEntries.all { it.state.lowercase(Locale.US) in setOf("done", "skipped", "cached", "not_applicable") }
+                val allRequiredOk = obj.optBoolean(
+                    "all_required_stages_ok",
+                    !anyStageFailed && (hasOutput || allStagesTerminalOk)
+                )
                 val nextState = when {
                     anyStageFailed && hasOutput -> "partial"
                     anyStageFailed -> "failed"

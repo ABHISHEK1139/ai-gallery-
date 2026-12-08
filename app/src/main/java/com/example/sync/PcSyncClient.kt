@@ -147,7 +147,8 @@ data class SyncProgressUpdate(
     val totalItems: Int = 0,
     val disconnectedWhileProcessing: Boolean = false,
     val currentStage: String? = null,
-    val activeBatches: Int = 0
+    val activeBatches: Int = 0,
+    val pcSelfHealingSummary: String? = null
 )
 
 sealed interface SyncRunOutcome {
@@ -155,7 +156,8 @@ sealed interface SyncRunOutcome {
         val batchId: String,
         val committedCount: Int,
         val message: String,
-        val skippedOversizedCount: Int = 0
+        val skippedOversizedCount: Int = 0,
+        val pcSelfHealingSummary: String? = null
     ) : SyncRunOutcome
     data class IncompatibleVersion(val message: String) : SyncRunOutcome
     data class CertificateMismatch(val expectedSha256: String, val actualSha256: String) : SyncRunOutcome
@@ -597,6 +599,7 @@ class PcSyncClient(
         val ocrAvailable = availableModels?.get("ocr") ?: availableModels?.get("text") ?: true
         val speechAvailable = availableModels?.get("speech") ?: availableModels?.get("subtitles") ?: true
         val peopleAvailable = availableModels?.get("people") ?: availableModels?.get("faces") ?: false
+        val captionsAvailable = availableModels?.get("captions") ?: availableModels?.get("scenes") ?: false
         val expectedEmbedRev = EmbeddingGemmaEngine.MODEL_REVISION
 
         fun stageDone(name: String): Boolean {
@@ -613,15 +616,16 @@ class PcSyncClient(
                     !EmbeddingGemmaEngine.isCompatibleModel(EmbeddingGemmaEngine.MODEL_ID, embHistory.modelRevision))
             )
         val needsPeople = peopleAvailable && !stageDone("people")
+        val needsScenes = captionsAvailable && !stageDone("scenes")
 
         return if (item.mediaType == "image") {
             val needsText = ocrAvailable && !stageDone("text")
-            needsEmbeddings || needsText || needsPeople || item.pcAnalysisState in setOf("pending_pc", "failed")
+            needsEmbeddings || needsText || needsScenes || needsPeople || item.pcAnalysisState in setOf("pending_pc", "failed")
         } else {
             val subHist = stageHistory["subtitles"]
             val upgradedFromProxy = pc.videoUploadMode == "original" && subHist?.inputKind == "proxy_720p"
             val needsSubtitles = speechAvailable && (!stageDone("subtitles") || upgradedFromProxy)
-            needsSubtitles || needsEmbeddings || needsPeople || item.pcAnalysisState in setOf("pending_pc", "failed")
+            needsSubtitles || needsEmbeddings || needsScenes || needsPeople || item.pcAnalysisState in setOf("pending_pc", "failed")
         }
     }
 
@@ -911,29 +915,33 @@ class PcSyncClient(
         pc: PairedPcEntity,
         fileHashes: List<String>,
         volumeName: String,
-        bucketId: String
+        bucketId: String,
+        markCleanedOnSuccess: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
-        if (fileHashes.isEmpty() || pc.certMismatchBlocked || !isAllowedLocalLanHost(pc.hostHint)) {
+        val uniqueHashes = fileHashes.distinct()
+        if (uniqueHashes.isEmpty() || pc.certMismatchBlocked || !isAllowedLocalLanHost(pc.hostHint)) {
             return@withContext false
         }
         try {
             val client = clientForPc(pc.tlsSha256)
             val baseUrl = baseUrlFor(pc.hostHint, pc.port)
-            val body = JSONObject().apply {
-                put("reason", "album_excluded")
-                put("file_hashes", JSONArray(fileHashes.distinct()))
-            }.toString()
-            val req = Request.Builder()
-                .url("$baseUrl/sync/revoke-items")
-                .header("Authorization", "Bearer ${pc.sessionToken}")
-                .post(body.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeCancellable(client, req).use { resp ->
-                if (resp.isSuccessful) {
-                    repository.updateExcludedAlbumCleanupState(volumeName, bucketId, "cleaned")
-                    true
-                } else false
+            for (chunk in uniqueHashes.chunked(500)) {
+                val body = JSONObject().apply {
+                    put("reason", "album_excluded")
+                    put("file_hashes", JSONArray(chunk))
+                }.toString()
+                val req = Request.Builder()
+                    .url("$baseUrl/sync/revoke-items")
+                    .header("Authorization", "Bearer ${pc.sessionToken}")
+                    .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                val ok = executeCancellable(client, req).use { resp -> resp.isSuccessful }
+                if (!ok) return@withContext false
             }
+            if (markCleanedOnSuccess) {
+                repository.updateExcludedAlbumCleanupState(volumeName, bucketId, "cleaned")
+            }
+            true
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
@@ -949,22 +957,27 @@ class PcSyncClient(
         pc: PairedPcEntity,
         fileHashes: List<String>
     ): Boolean = withContext(Dispatchers.IO) {
-        if (fileHashes.isEmpty() || pc.certMismatchBlocked || !isAllowedLocalLanHost(pc.hostHint)) {
+        val uniqueHashes = fileHashes.distinct()
+        if (uniqueHashes.isEmpty() || pc.certMismatchBlocked || !isAllowedLocalLanHost(pc.hostHint)) {
             return@withContext false
         }
         try {
             val client = clientForPc(pc.tlsSha256)
             val baseUrl = baseUrlFor(pc.hostHint, pc.port)
-            val body = JSONObject().apply {
-                put("reason", "deleted_on_phone")
-                put("file_hashes", JSONArray(fileHashes.distinct()))
-            }.toString()
-            val req = Request.Builder()
-                .url("$baseUrl/sync/revoke-items")
-                .header("Authorization", "Bearer ${pc.sessionToken}")
-                .post(body.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeCancellable(client, req).use { resp -> resp.isSuccessful }
+            for (chunk in uniqueHashes.chunked(500)) {
+                val body = JSONObject().apply {
+                    put("reason", "deleted_on_phone")
+                    put("file_hashes", JSONArray(chunk))
+                }.toString()
+                val req = Request.Builder()
+                    .url("$baseUrl/sync/revoke-items")
+                    .header("Authorization", "Bearer ${pc.sessionToken}")
+                    .post(body.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                val ok = executeCancellable(client, req).use { resp -> resp.isSuccessful }
+                if (!ok) return@withContext false
+            }
+            true
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
@@ -1030,15 +1043,71 @@ class PcSyncClient(
                     )
                 )
 
-                val initialHandshake = performHandshake(
-                    client = client,
-                    baseUrl = baseUrl,
-                    sessionToken = pc.sessionToken,
-                    deviceId = deviceId,
-                    batchId = probeBatchId,
-                    pc = pc
-                )
-                val caps = when (initialHandshake) {
+                var handshakeResult: HandshakeOutcome = HandshakeOutcome.Error("Could not connect to ${pc.pcName}.")
+                for (attempt in 1..3) {
+                    currentCoroutineContext().ensureActive()
+                    handshakeResult = try {
+                        performHandshake(
+                            client = client,
+                            baseUrl = baseUrl,
+                            sessionToken = pc.sessionToken,
+                            deviceId = deviceId,
+                            batchId = probeBatchId,
+                            pc = pc
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: CertificatePinMismatchException) {
+                        throw e
+                    } catch (ioe: IOException) {
+                        unwrapCertificateMismatch(ioe)?.let { throw it }
+                        if (attempt < 3) {
+                            onProgress(
+                                SyncProgressUpdate(
+                                    uiState = PcConnectionUiState.PC_AVAILABLE,
+                                    phaseLabel = "Reconnecting to ${pc.pcName} — retry ${attempt + 1} of 3...",
+                                    transferFraction = 0f,
+                                    analysisFraction = 0f
+                                )
+                            )
+                            delay(600L * (1L shl (attempt - 1)))
+                            continue
+                        }
+                        throw ioe
+                    }
+                    when (val hs = handshakeResult) {
+                        is HandshakeOutcome.RetryLater -> {
+                            if (attempt < 3) {
+                                onProgress(
+                                    SyncProgressUpdate(
+                                        uiState = PcConnectionUiState.PC_AVAILABLE,
+                                        phaseLabel = "PC busy — retry ${attempt + 1} of 3...",
+                                        transferFraction = 0f,
+                                        analysisFraction = 0f
+                                    )
+                                )
+                                delay(hs.retryAfterSec.coerceIn(1, 4) * 1000L)
+                                continue
+                            }
+                        }
+                        is HandshakeOutcome.TransientServerError -> {
+                            if (attempt < 3) {
+                                onProgress(
+                                    SyncProgressUpdate(
+                                        uiState = PcConnectionUiState.PC_AVAILABLE,
+                                        phaseLabel = "Reconnecting to ${pc.pcName} — retry ${attempt + 1} of 3...",
+                                        transferFraction = 0f,
+                                        analysisFraction = 0f
+                                    )
+                                )
+                                delay(600L * (1L shl (attempt - 1)))
+                                continue
+                            }
+                        }
+                        else -> break
+                    }
+                }
+                val caps = when (val initialHandshake = handshakeResult) {
                     is HandshakeOutcome.Ok -> {
                         createdProbeOnPc = true
                         initialHandshake.capabilities
@@ -1046,6 +1115,7 @@ class PcSyncClient(
                     is HandshakeOutcome.RetryLater -> return@withLock SyncRunOutcome.Error(
                         "PC is busy with active batches. Try again in ${initialHandshake.retryAfterSec}s."
                     )
+                    is HandshakeOutcome.TransientServerError -> return@withLock SyncRunOutcome.Error(initialHandshake.message)
                     is HandshakeOutcome.Incompatible -> return@withLock SyncRunOutcome.IncompatibleVersion(initialHandshake.message)
                     is HandshakeOutcome.Error -> return@withLock SyncRunOutcome.Error(initialHandshake.message)
                 }
@@ -1065,13 +1135,20 @@ class PcSyncClient(
                 )
 
                 // Retry any pending excluded-album revocations (only hashes with zero remaining eligible copies)
+                val pairedPcCountForRevocation = repository.dao.getAllPairedPcs().size
                 val pendingRevocations = repository.dao.getAllExcludedAlbums().filter { it.cleanupState == "revoking" }
                 for (ex in pendingRevocations) {
                     val hashes = repository.dao.getExcludedFileHashesInAlbum(ex.volumeName, ex.bucketId)
                     if (hashes.isEmpty()) {
                         repository.updateExcludedAlbumCleanupState(ex.volumeName, ex.bucketId, "cleaned")
                     } else {
-                        revokeExcludedItemsOnPc(pc.copy(hostHint = targetHost), hashes, ex.volumeName, ex.bucketId)
+                        revokeExcludedItemsOnPc(
+                            pc = pc.copy(hostHint = targetHost),
+                            fileHashes = hashes,
+                            volumeName = ex.volumeName,
+                            bucketId = ex.bucketId,
+                            markCleanedOnSuccess = pairedPcCountForRevocation <= 1
+                        )
                     }
                 }
 
@@ -1079,7 +1156,9 @@ class PcSyncClient(
                 val prefsRepo = runCatching { PreferencesRepository(context) }.getOrNull()
                 val pendingDeleted = prefsRepo?.getPendingDeletedHashes().orEmpty()
                 if (pendingDeleted.isNotEmpty()) {
-                    if (revokeDeletedItemsOnPc(pc.copy(hostHint = targetHost), pendingDeleted.toList())) {
+                    if (revokeDeletedItemsOnPc(pc.copy(hostHint = targetHost), pendingDeleted.toList()) &&
+                        pairedPcCountForRevocation <= 1
+                    ) {
                         prefsRepo?.removePendingDeletedHashes(pendingDeleted)
                     }
                 }
@@ -1248,13 +1327,16 @@ class PcSyncClient(
                 }
 
                 val isBootstrapSync = pc.lastSyncUtc == null || caps.needsPeopleBootstrap || pc.lastSyncedIdentityVersion == 0
-                val pairedPcCount = repository.dao.getAllPairedPcs().size
+                val allPairedPcs = repository.dao.getAllPairedPcs()
+                val activePairedPcs = allPairedPcs.filter { !it.certMismatchBlocked }
                 val allPeopleSnapshots = repository.dao.getAllPeople()
-                val peopleToPush = if (isBootstrapSync || (pairedPcCount > 1 && (inventoryFetched || allPeopleSnapshots.any { it.syncPending }))) {
-                    allPeopleSnapshots
-                } else {
-                    allPeopleSnapshots.filter { it.syncPending }
-                }
+                val peopleToPush = selectPeopleToPushForPc(
+                    pc = pc,
+                    allPeople = allPeopleSnapshots,
+                    isBootstrapSync = isBootstrapSync,
+                    inventoryFetched = inventoryFetched,
+                    activePairedPcCount = activePairedPcs.size
+                )
                 val correctionsToPush = if (pc.lastSyncUtc == null || pc.lastSyncedIdentityVersion == 0) {
                     repository.dao.getAllFaceCorrections().filter { it.fileHash in scope.authorizedFileHashes }
                 } else {
@@ -1286,25 +1368,55 @@ class PcSyncClient(
                 var latestPeopleUpdatesFromDecisions: JSONArray? = null
                 if (caps.supportsV3IdentityState && decisionRequests.isNotEmpty()) {
                     for (reqPayload in decisionRequests) {
-                        currentCoroutineContext().ensureActive()
-                        val req = Request.Builder()
-                            .url("$baseUrl/sync/identity-decisions")
-                            .header("Authorization", "Bearer ${pc.sessionToken}")
-                            .post(reqPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                            .build()
-                        executeCancellable(client, req).use { resp ->
-                            if (!resp.isSuccessful) {
-                                return@withLock SyncRunOutcome.Error("Failed to sync People identity updates (HTTP ${resp.code}).")
+                        var pushed = false
+                        var lastDecisionErr = "Failed to sync People identity updates."
+                        for (decAttempt in 1..3) {
+                            currentCoroutineContext().ensureActive()
+                            val req = Request.Builder()
+                                .url("$baseUrl/sync/identity-decisions")
+                                .header("Authorization", "Bearer ${pc.sessionToken}")
+                                .post(reqPayload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                                .build()
+                            try {
+                                val retryable = executeCancellable(client, req).use { resp ->
+                                    if (resp.isSuccessful) {
+                                        val body = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                                        val applied = body.optJSONObject("applied")
+                                        val newVer = applied?.optInt("identity_version", latestIdentityVersion) ?: latestIdentityVersion
+                                        if (newVer > latestIdentityVersion) latestIdentityVersion = newVer
+                                        body.optJSONArray("people_updates")?.let { latestPeopleUpdatesFromDecisions = it }
+                                        pushed = true
+                                        false
+                                    } else if (resp.code in setOf(429, 500, 502, 503, 504) && decAttempt < 3) {
+                                        lastDecisionErr = "Failed to sync People identity updates (HTTP ${resp.code})."
+                                        true
+                                    } else {
+                                        lastDecisionErr = "Failed to sync People identity updates (HTTP ${resp.code})."
+                                        false
+                                    }
+                                }
+                                if (pushed || !retryable) break
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (e: CertificatePinMismatchException) {
+                                throw e
+                            } catch (ioe: IOException) {
+                                unwrapCertificateMismatch(ioe)?.let { throw it }
+                                lastDecisionErr = ioe.localizedMessage ?: lastDecisionErr
+                                if (decAttempt >= 3) throw ioe
                             }
-                            val body = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
-                            val applied = body.optJSONObject("applied")
-                            val newVer = applied?.optInt("identity_version", latestIdentityVersion) ?: latestIdentityVersion
-                            if (newVer > latestIdentityVersion) latestIdentityVersion = newVer
-                            body.optJSONArray("people_updates")?.let { latestPeopleUpdatesFromDecisions = it }
+                            delay(500L * (1L shl (decAttempt - 1)))
+                        }
+                        if (!pushed) {
+                            return@withLock SyncRunOutcome.Error(lastDecisionErr)
                         }
                     }
-                    if (peopleToPush.isNotEmpty() && pairedPcCount <= 1) {
-                        repository.dao.clearPeopleSyncPending(peopleToPush.map { it.personUuid })
+                    if (peopleToPush.isNotEmpty()) {
+                        clearSyncedPeopleIfAllPcsCaughtUp(
+                            currentPcId = pc.pcId,
+                            pushedPeople = peopleToPush,
+                            activePairedPcs = activePairedPcs
+                        )
                     }
                 }
                 latestPeopleUpdatesFromDecisions?.let { updatesArr ->
@@ -1421,7 +1533,8 @@ class PcSyncClient(
                             analysisFraction = 1f,
                             stageProgress = PcStageProgress(1f, 1f, 1f, 1f, 1f),
                             completedItems = totalProcessedAll,
-                            totalItems = totalProcessedAll
+                            totalItems = totalProcessedAll,
+                            pcSelfHealingSummary = caps.pcSelfHealingSummary
                         )
                     )
                     val msg = if (totalReady > 0) {
@@ -1429,7 +1542,13 @@ class PcSyncClient(
                     } else {
                         "Everything is already up to date."
                     }
-                    return@withLock SyncRunOutcome.Success(lastBatchId, totalReady, msg, 0)
+                    return@withLock SyncRunOutcome.Success(
+                        batchId = lastBatchId,
+                        committedCount = totalReady,
+                        message = msg,
+                        skippedOversizedCount = 0,
+                        pcSelfHealingSummary = caps.pcSelfHealingSummary
+                    )
                 }
 
                 // 5. Concurrent Upload-Ahead & Result-Draining Pipeline
@@ -1498,6 +1617,7 @@ class PcSyncClient(
                     val uploaderJob = launch {
                         val pendingQueue = ArrayDeque(plannedBatches)
                         var splitSeq = 0
+                        var notesSyncedThisRun = false
                         try {
                             while (pendingQueue.isNotEmpty() && pipelineErrorRef.get() == null) {
                                 currentCoroutineContext().ensureActive()
@@ -1537,6 +1657,18 @@ class PcSyncClient(
                                                     onProgress(upd)
                                                     delay(h.retryAfterSec.coerceIn(1, 5) * 1000L)
                                                 }
+                                                is HandshakeOutcome.TransientServerError -> {
+                                                    if (attempts <= 3) {
+                                                        val upd = synchronized(progressLock) {
+                                                            tracker.recordWait("Reconnecting to ${pc.pcName} — retry $attempts of 3...")
+                                                        }
+                                                        onProgress(upd)
+                                                        delay(600L * (1L shl (attempts - 1)))
+                                                    } else {
+                                                        pipelineErrorRef.compareAndSet(null, SyncRunOutcome.Error(h.message))
+                                                        break
+                                                    }
+                                                }
                                                 is HandshakeOutcome.Incompatible -> {
                                                     pipelineErrorRef.compareAndSet(null, SyncRunOutcome.Error(h.message))
                                                     break
@@ -1574,10 +1706,23 @@ class PcSyncClient(
                                     if (planned.cacheOnly) {
                                         for (pair in planned.items) {
                                             if (isCopyStillAuthorizedForPc(pc.pcId, pair.second)) {
-                                                uploadedForBatch.add(pair)
-                                                inputKindByHash[pair.first.fileHash] =
+                                                val cacheInputKind =
                                                     if (pair.first.mediaType == "video" && pc.videoUploadMode == "proxy_720p") "proxy_720p"
                                                     else "original"
+                                                uploadedForBatch.add(pair)
+                                                inputKindByHash[pair.first.fileHash] = cacheInputKind
+                                                repository.dao.upsertSyncUpload(
+                                                    SyncUploadEntity(
+                                                        deviceId = deviceId,
+                                                        pcId = pc.pcId,
+                                                        batchId = batchId,
+                                                        originalSha256 = pair.first.fileHash,
+                                                        payloadSha256 = pair.first.fileHash,
+                                                        payloadBytes = 0L,
+                                                        durableOffset = 0L,
+                                                        inputKind = cacheInputKind
+                                                    )
+                                                )
                                                 uploadedItemsSoFar++
                                             }
                                         }
@@ -1627,6 +1772,11 @@ class PcSyncClient(
                                                 continue
                                             }
                                             val (payloadBytes, payloadSha) = sizeAndSha
+                                            if (payloadBytes <= 0L) {
+                                                proxyFile?.delete()
+                                                idx++
+                                                continue
+                                            }
                                             if (payloadBytes > caps.maxFileBytes) {
                                                 skippedOversized++
                                                 proxyFile?.delete()
@@ -1721,6 +1871,7 @@ class PcSyncClient(
                                                     is ChunkUploadResult.Failed -> {
                                                         val isResettableMismatch = (chunkRes.code == 409 && "offset" in chunkRes.detail.lowercase()) ||
                                                             chunkRes.code == 422
+                                                        val isTransientServerError = chunkRes.code in setOf(500, 502, 503, 504)
                                                         if (isResettableMismatch && !offsetResetRetried) {
                                                             offsetResetRetried = true
                                                             repository.dao.upsertSyncUpload(
@@ -1735,6 +1886,17 @@ class PcSyncClient(
                                                                     inputKind = uploadInputKind
                                                                 )
                                                             )
+                                                        } else if (isTransientServerError && transientIoRetries < 3) {
+                                                            transientIoRetries++
+                                                            val waitUpd = synchronized(progressLock) {
+                                                                tracker.recordWait("Reconnecting to ${pc.pcName} — retry $transientIoRetries of 3...")
+                                                            }
+                                                            onProgress(waitUpd)
+                                                            delay(700L * (1L shl (transientIoRetries - 1)))
+                                                            val remoteState = fetchRemoteBatchState(client, baseUrl, pc.sessionToken, batchId)
+                                                            if (remoteState is RemoteBatchState.Found) {
+                                                                reconcileBatchUploadOffsets(deviceId, pc.pcId, batchId, remoteState.files)
+                                                            }
                                                         } else {
                                                             pipelineErrorRef.compareAndSet(
                                                                 null,
@@ -1784,6 +1946,19 @@ class PcSyncClient(
                                         put("batch_id", batchId)
                                         put("video_upload_mode", pc.videoUploadMode)
                                         put("edits_preuploaded", true)
+                                        if (!notesSyncedThisRun && scope.noteEdits.isNotEmpty()) {
+                                            notesSyncedThisRun = true
+                                            put("note_edits", JSONArray().apply {
+                                                scope.noteEdits.take(500).forEach { n ->
+                                                    put(JSONObject().apply {
+                                                        put("file_hash", n.fileHash)
+                                                        put("note_revision", n.revision)
+                                                        put("body", n.body)
+                                                        put("updated_at", n.updatedAt)
+                                                    })
+                                                }
+                                            })
+                                        }
                                         put("media_items", JSONArray().apply {
                                             uploadedForBatch.forEach { (item, copy) ->
                                                 put(JSONObject().apply {
@@ -1812,7 +1987,9 @@ class PcSyncClient(
                                                     true
                                                 } else {
                                                     val errBody = resp.body?.string().orEmpty()
-                                                    if (resp.code == 409 && "in progress" in errBody.lowercase() && trigAttempt < 4) {
+                                                    val retryableTrigger = (resp.code == 409 && "in progress" in errBody.lowercase()) ||
+                                                        resp.code in setOf(429, 500, 502, 503, 504)
+                                                    if (retryableTrigger && trigAttempt < 4) {
                                                         shouldRetry = true
                                                         false
                                                     } else {
@@ -1836,7 +2013,7 @@ class PcSyncClient(
                                             false
                                         }
                                         if (triggerOk || !shouldRetry) break
-                                        delay(500L)
+                                        delay(500L * (1L shl trigAttempt.coerceAtMost(3)))
                                     }
                                     if (!triggerOk) break
 
@@ -1914,7 +2091,8 @@ class PcSyncClient(
                         analysisFraction = 1f,
                         stageProgress = PcStageProgress(1f, 1f, 1f, 1f, 1f),
                         completedItems = totalProcessedAll,
-                        totalItems = totalProcessedAll
+                        totalItems = totalProcessedAll,
+                        pcSelfHealingSummary = caps.pcSelfHealingSummary
                     )
                 )
 
@@ -1927,7 +2105,13 @@ class PcSyncClient(
                         append(" · $skippedOversized oversized items skipped")
                     }
                 }
-                SyncRunOutcome.Success(lastBatchId, totalReady, summaryMsg, skippedOversized)
+                SyncRunOutcome.Success(
+                    batchId = lastBatchId,
+                    committedCount = totalReady,
+                    message = summaryMsg,
+                    skippedOversizedCount = skippedOversized,
+                    pcSelfHealingSummary = caps.pcSelfHealingSummary
+                )
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: CertificatePinMismatchException) {
@@ -1951,9 +2135,179 @@ class PcSyncClient(
         }
     }
 
+    /**
+     * Lightweight background identity-only sync triggered automatically after naming, renaming,
+     * merging, splitting, reassigning, or reviewing faces on the phone. Pushes pending
+     * `POST /sync/identity-decisions` cleanly with zero media uploads, and pulls back any
+     * updated PC cluster link states.
+     */
+    suspend fun syncIdentityEditsOnly(
+        deviceId: String,
+        pc: PairedPcEntity,
+        resolvedHostOverride: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val mutex = mutexForPair(deviceId, pc.pcId)
+        if (!mutex.tryLock()) return@withContext false
+        try {
+            val targetHost = resolvedHostOverride?.trim()?.takeIf { it.isNotBlank() } ?: pc.hostHint.trim()
+            if (pc.certMismatchBlocked || pc.sessionToken.startsWith("pin_")) return@withContext false
+            if (!isAllowedLocalLanHost(targetHost) || !isValidSha256Hex(pc.tlsSha256)) return@withContext false
+
+            val allPairedPcs = repository.dao.getAllPairedPcs()
+            val activePairedPcs = allPairedPcs.filter { !it.certMismatchBlocked }
+            val allPeople = repository.dao.getAllPeople()
+            val peopleToPush = selectPeopleToPushForPc(
+                pc = pc,
+                allPeople = allPeople,
+                isBootstrapSync = pc.lastSyncUtc == null || pc.lastSyncedIdentityVersion == 0,
+                inventoryFetched = false,
+                activePairedPcCount = activePairedPcs.size
+            )
+            val correctionsAfter = repository.dao.getFaceCorrectionsAfterSeq(pc.lastSyncedEditSeq)
+            val mergesAfter = repository.dao.getPersonMergeEventsAfterSeq(pc.lastSyncedEditSeq)
+            val splitsAfter = repository.dao.getPersonSplitEventsAfterSeq(pc.lastSyncedEditSeq)
+            if (peopleToPush.isEmpty() && correctionsAfter.isEmpty() && mergesAfter.isEmpty() && splitsAfter.isEmpty()) {
+                return@withContext true
+            }
+
+            val client = clientForPc(pc.tlsSha256)
+            val baseUrl = baseUrlFor(targetHost, pc.port)
+            val probeBatchId = "id_${UUID.randomUUID().toString().take(12)}"
+            var createdProbe = false
+            try {
+                val hs = performHandshake(client, baseUrl, pc.sessionToken, deviceId, probeBatchId, pc)
+                val caps = when (hs) {
+                    is HandshakeOutcome.Ok -> {
+                        createdProbe = true
+                        hs.capabilities
+                    }
+                    else -> return@withContext false
+                }
+                if (!caps.supportsV3IdentityState) return@withContext false
+
+                val inventoryFetched = caps.identityVersion != pc.lastSyncedIdentityVersion || pc.lastSyncUtc == null
+                val pcObservationsByHash = if (inventoryFetched) {
+                    syncIdentityStateInventory(client, baseUrl, pc.sessionToken, pc.pcId)
+                } else emptyMap()
+
+                val finalPeople = selectPeopleToPushForPc(
+                    pc = pc,
+                    allPeople = allPeople,
+                    isBootstrapSync = pc.lastSyncUtc == null || caps.needsPeopleBootstrap || pc.lastSyncedIdentityVersion == 0,
+                    inventoryFetched = inventoryFetched,
+                    activePairedPcCount = activePairedPcs.size
+                )
+                val scope = buildAuthorizedScope(pc, caps.availableModels, caps.referencePhotosPerPerson)
+                val mediaTypeByHash = scope.authorizedItemsByHash.mapValues { it.value.first.mediaType }
+                val correctionsToPush = if (pc.lastSyncUtc == null || pc.lastSyncedIdentityVersion == 0) {
+                    repository.dao.getAllFaceCorrections().filter { it.fileHash in scope.authorizedFileHashes }
+                } else scope.correctionEdits
+
+                val pushedUuids = finalPeople.mapTo(HashSet()) { it.personUuid }
+                val refsToPush = scope.referenceFacesByPersonUuid.filterKeys { it in pushedUuids }
+                val requests = PcSyncV3Protocol.buildIdentityDecisionRequests(
+                    peopleToSync = finalPeople,
+                    corrections = correctionsToPush,
+                    referenceFacesByPersonUuid = refsToPush,
+                    mediaTypeByHash = mediaTypeByHash,
+                    pcObservationsByHashAndBox = pcObservationsByHash
+                )
+
+                var latestIdentityVersion = caps.identityVersion
+                var latestPeopleUpdates: JSONArray? = null
+                for (payload in requests) {
+                    currentCoroutineContext().ensureActive()
+                    val req = Request.Builder()
+                        .url("$baseUrl/sync/identity-decisions")
+                        .header("Authorization", "Bearer ${pc.sessionToken}")
+                        .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                        .build()
+                    executeCancellable(client, req).use { resp ->
+                        if (!resp.isSuccessful) return@withContext false
+                        val body = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                        val newVer = body.optJSONObject("applied")?.optInt("identity_version", latestIdentityVersion) ?: latestIdentityVersion
+                        if (newVer > latestIdentityVersion) latestIdentityVersion = newVer
+                        body.optJSONArray("people_updates")?.let { latestPeopleUpdates = it }
+                    }
+                }
+                latestPeopleUpdates?.let { deltaCommitter.applyPeopleUpdates(pc.pcId, it) }
+                if (latestIdentityVersion > 0) {
+                    repository.dao.updatePairedPcIdentityVersion(pc.pcId, pc.sessionToken, latestIdentityVersion)
+                }
+                val syncNowIso = repository.nowUtcIso()
+                repository.updatePairedPcSyncStatsIfUnchanged(
+                    pcId = pc.pcId,
+                    expectedSessionToken = pc.sessionToken,
+                    hostHint = targetHost,
+                    lastSyncUtc = syncNowIso,
+                    lastSyncedCount = pc.lastSyncedCount,
+                    lastSyncedEditSeq = scope.maxCorrectionSeqIncluded
+                )
+                if (finalPeople.isNotEmpty()) {
+                    clearSyncedPeopleIfAllPcsCaughtUp(
+                        currentPcId = pc.pcId,
+                        pushedPeople = finalPeople,
+                        activePairedPcs = activePairedPcs
+                    )
+                }
+                true
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                false
+            } finally {
+                if (createdProbe) {
+                    withContext(NonCancellable) {
+                        sendBatchAck(client, baseUrl, pc.sessionToken, probeBatchId, "", cancel = true)
+                    }
+                }
+            }
+        } finally {
+            mutex.unlock()
+        }
+    }
+
+    internal fun selectPeopleToPushForPc(
+        pc: PairedPcEntity,
+        allPeople: List<PersonEntity>,
+        isBootstrapSync: Boolean,
+        inventoryFetched: Boolean,
+        activePairedPcCount: Int
+    ): List<PersonEntity> {
+        if (isBootstrapSync) return allPeople
+        val lastSyncUtc = pc.lastSyncUtc
+        return allPeople.filter { person ->
+            person.syncPending ||
+                (activePairedPcCount > 1 && (inventoryFetched || (lastSyncUtc != null && person.updatedAt > lastSyncUtc)))
+        }
+    }
+
+    internal suspend fun clearSyncedPeopleIfAllPcsCaughtUp(
+        currentPcId: String,
+        pushedPeople: List<PersonEntity>,
+        activePairedPcs: List<PairedPcEntity>
+    ) {
+        if (pushedPeople.isEmpty()) return
+        val otherActivePcs = activePairedPcs.filter { it.pcId != currentPcId }
+        if (otherActivePcs.isEmpty()) {
+            repository.dao.clearPeopleSyncPending(pushedPeople.map { it.personUuid })
+            return
+        }
+        // Clear syncPending only for people whose latest edit has already been synced by all other active PCs
+        val earliestOtherSyncUtc = otherActivePcs.map { it.lastSyncUtc }.minWithOrNull(compareBy { it ?: "" })
+        if (earliestOtherSyncUtc.isNullOrBlank()) return
+        val caughtUpUuids = pushedPeople
+            .filter { it.updatedAt <= earliestOtherSyncUtc }
+            .map { it.personUuid }
+        if (caughtUpUuids.isNotEmpty()) {
+            repository.dao.clearPeopleSyncPending(caughtUpUuids)
+        }
+    }
+
     private sealed interface HandshakeOutcome {
         data class Ok(val capabilities: PcHandshakeCapabilities) : HandshakeOutcome
         data class RetryLater(val retryAfterSec: Int) : HandshakeOutcome
+        data class TransientServerError(val message: String) : HandshakeOutcome
         data class Incompatible(val message: String) : HandshakeOutcome
         data class Error(val message: String) : HandshakeOutcome
     }
@@ -1997,6 +2351,9 @@ class PcSyncClient(
                 429 -> {
                     val retryAfter = resp.header("Retry-After")?.toIntOrNull()?.coerceIn(1, 10) ?: 2
                     HandshakeOutcome.RetryLater(retryAfter)
+                }
+                500, 502, 503, 504 -> {
+                    HandshakeOutcome.TransientServerError("Temporary PC error (HTTP ${resp.code}).")
                 }
                 else -> {
                     if (!resp.isSuccessful) {
@@ -2647,13 +3004,14 @@ class PcSyncClient(
                 m
             }
             is JSONArray -> {
-                val m = mutableMapOf("embeddings" to false, "ocr" to false, "speech" to false, "people" to false)
+                val m = mutableMapOf("embeddings" to false, "ocr" to false, "speech" to false, "people" to false, "captions" to false)
                 for (i in 0 until raw.length()) {
                     val entry = raw.optString(i, "").trim().lowercase(Locale.US)
                     if ("embedding" in entry) m["embeddings"] = true
                     if ("ocr" in entry || "text" in entry) m["ocr"] = true
                     if ("whisper" in entry || "speech" in entry) m["speech"] = true
                     if ("face" in entry || "insightface" in entry || "people" in entry) m["people"] = true
+                    if ("caption" in entry || "qwen" in entry || "scene" in entry) m["captions"] = true
                 }
                 m
             }

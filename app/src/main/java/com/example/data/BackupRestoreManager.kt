@@ -46,7 +46,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
 
     companion object {
         const val FORMAT_VERSION = 1
-        private val ALLOWED_ACTIONS = setOf("assign", "unassign", "reject", "ignore")
+        private val ALLOWED_ACTIONS = setOf("assign", "reassign", "link", "unassign", "reject", "ignore")
         private val ALLOWED_STATUSES = setOf("applied", "needs_review", "reverted", "superseded")
 
         internal fun parseUtcIsoToEpochMillis(iso: String?): Long? {
@@ -95,6 +95,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         val isSelf: Boolean,
         val aliasesJson: String,
         val isIgnored: Boolean,
+        val mergedIntoUuid: String?,
+        val deleted: Boolean,
         val updatedAt: String
     )
 
@@ -112,8 +114,10 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         val bboxNormJson: String,
         val personUuid: String?,
         val pcPersonId: String?,
+        val observationId: String?,
         val action: String,
         val status: String,
+        val editRevision: Int,
         val updatedAt: String,
         val updatedAtEpochMs: Long,
         val editSequence: Long
@@ -198,6 +202,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         put("is_self", p.isSelf)
                         put("aliases_json", p.aliasesJson)
                         put("is_ignored", p.isIgnored)
+                        put("merged_into_uuid", p.mergedIntoUuid ?: JSONObject.NULL)
+                        put("deleted", p.deleted)
                         put("updated_at", p.updatedAt)
                     })
                 }
@@ -223,8 +229,10 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         put("bbox_norm_json", c.bboxNormJson)
                         put("person_uuid", c.personUuid ?: JSONObject.NULL)
                         put("pc_person_id", c.pcPersonId ?: JSONObject.NULL)
+                        put("observation_id", c.observationId ?: JSONObject.NULL)
                         put("action", c.action)
                         put("status", c.status)
+                        put("edit_revision", c.editRevision)
                         put("edit_sequence", c.editSequence)
                         put("updated_at", c.updatedAt)
                     })
@@ -283,6 +291,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             val aliasesRaw = optNullableStringStrict(obj, "aliases_json")?.takeIf { it.isNotBlank() } ?: "[]"
             JSONArray(aliasesRaw)
             val updatedAt = optNullableStringStrict(obj, "updated_at")?.takeIf { it.isNotBlank() } ?: fallbackNow
+            val mergedIntoUuid = optNullableStringStrict(obj, "merged_into_uuid")?.takeIf { it.isNotBlank() }
             people.add(
                 ValidatedPerson(
                     personUuid = uuid,
@@ -292,6 +301,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     isSelf = obj.optBoolean("is_self", false),
                     aliasesJson = aliasesRaw,
                     isIgnored = obj.optBoolean("is_ignored", false),
+                    mergedIntoUuid = mergedIntoUuid,
+                    deleted = obj.optBoolean("deleted", false),
                     updatedAt = updatedAt
                 )
             )
@@ -336,6 +347,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             }
             val editSequence = obj.optLong("edit_sequence", 0L)
             require(editSequence >= 0L) { "Negative edit_sequence at correction index $i." }
+            val editRevision = obj.optInt("edit_revision", 1)
+            require(editRevision >= 0) { "Negative edit_revision at correction index $i." }
             corrections.add(
                 ValidatedCorrection(
                     correctionUuid = corrUuid,
@@ -344,8 +357,10 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     bboxNormJson = bbox,
                     personUuid = optNullableStringStrict(obj, "person_uuid")?.takeIf { it.isNotBlank() },
                     pcPersonId = optNullableStringStrict(obj, "pc_person_id")?.takeIf { it.isNotBlank() },
+                    observationId = optNullableStringStrict(obj, "observation_id")?.takeIf { it.isNotBlank() },
                     action = action,
                     status = rawStatus,
+                    editRevision = editRevision,
                     updatedAt = rawUpdatedAt ?: "1970-01-01T00:00:00Z",
                     updatedAtEpochMs = parsedEpoch,
                     editSequence = editSequence
@@ -455,6 +470,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 isSelf = p.isSelf,
                                 aliasesJson = p.aliasesJson,
                                 isIgnored = p.isIgnored,
+                                mergedIntoUuid = p.mergedIntoUuid,
+                                deleted = p.deleted,
                                 syncPending = true,
                                 updatedAt = p.updatedAt
                             )
@@ -469,6 +486,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 isSelf = p.isSelf,
                                 aliasesJson = p.aliasesJson,
                                 isIgnored = p.isIgnored,
+                                mergedIntoUuid = p.mergedIntoUuid,
+                                deleted = p.deleted,
                                 syncPending = true,
                                 updatedAt = p.updatedAt
                             )
@@ -530,8 +549,10 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                                 bboxNormJson = c.bboxNormJson,
                                 personUuid = c.personUuid,
                                 pcPersonId = c.pcPersonId,
+                                observationId = c.observationId,
                                 action = c.action,
                                 status = preservedStatus,
+                                editRevision = c.editRevision,
                                 updatedAt = c.updatedAt,
                                 editSequence = c.editSequence
                             )

@@ -154,7 +154,11 @@ def _prepare(req):
             for frame, timestamp in decoded:
                 if frame is None or getattr(frame, "size", 0) == 0:
                     continue
-                if not math.isfinite(timestamp) or timestamp < last_time:
+                if not math.isfinite(timestamp):
+                    raise TimestampError("Decoder returned nonmonotonic presentation timestamps")
+                if -1.0 <= timestamp < 0.0:
+                    timestamp = 0.0
+                if timestamp < last_time:
                     raise TimestampError("Decoder returned nonmonotonic presentation timestamps")
                 last_time = timestamp
                 old_shot = shot
@@ -176,7 +180,7 @@ def _prepare(req):
             if last is None:
                 raise empty_exc("Video has no decoded frames")
             frame, duration, shot = last
-            if duration > frames[-1]["timestamp_sec"] + 0.05:
+            if not frames or duration > frames[-1]["timestamp_sec"] + 0.05:
                 target = scratch / f"frame_{index:07d}.jpg"
                 if not cv2.imwrite(str(target), resize(frame, 768)):
                     raise RuntimeError(f"Failed to write final video frame: {target}")

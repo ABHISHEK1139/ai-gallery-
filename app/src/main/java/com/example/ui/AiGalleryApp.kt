@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -96,7 +98,9 @@ import com.example.ui.screens.SearchScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.AiGalleryTheme
 import com.example.ui.theme.LocalGallerySemanticColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class PrimaryTab(
     val label: String,
@@ -213,8 +217,13 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                 scope.launch {
                     runCatching {
                         val json = viewModel.buildBackupJson()
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(json.toByteArray(Charsets.UTF_8))
+                        withContext(Dispatchers.IO) {
+                            val out = context.contentResolver.openOutputStream(uri)
+                                ?: error("Could not open destination file for writing")
+                            out.use { stream ->
+                                stream.write(json.toByteArray(Charsets.UTF_8))
+                                stream.flush()
+                            }
                         }
                     }.onSuccess {
                         viewModel.showMessage("Backup saved")
@@ -231,8 +240,10 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
             if (uri != null) {
                 scope.launch {
                     runCatching {
-                        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                            ?: error("Empty file")
+                        withContext(Dispatchers.IO) {
+                            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                                ?: error("Could not open backup file")
+                        }
                     }.onSuccess { raw ->
                         viewModel.previewRestoreJson(raw)
                     }.onFailure {
@@ -284,79 +295,6 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
         }
 
         when (val dest = currentDestination) {
-            is AppDestination.MediaViewer -> {
-                MediaViewerScreen(
-                    items = dest.items,
-                    initialIndex = dest.initialIndex,
-                    initialTimestampSec = dest.initialTimestampSec,
-                    viewModel = viewModel,
-                    onBack = ::navigateBack,
-                    onShare = { uri -> shareUris(listOf(uri)) },
-                    onOpenPerson = { pid -> navigateTo(AppDestination.PersonDetail(pid)) },
-                    onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) }
-                )
-            }
-
-            is AppDestination.AlbumDetail -> {
-                AlbumDetailScreen(
-                    volumeName = dest.volumeName,
-                    bucketId = dest.bucketId,
-                    albumName = dest.albumName,
-                    viewModel = viewModel,
-                    onBack = ::navigateBack,
-                    onOpenViewer = { list, idx ->
-                        navigateTo(AppDestination.MediaViewer(list, idx))
-                    },
-                    onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) }
-                )
-            }
-
-            is AppDestination.PersonDetail -> {
-                PersonDetailScreen(
-                    personId = dest.personId,
-                    viewModel = viewModel,
-                    onBack = ::navigateBack,
-                    onOpenViewer = { list, idx, ts ->
-                        navigateTo(AppDestination.MediaViewer(list, idx, ts))
-                    }
-                )
-            }
-
-            AppDestination.PcSyncCenter -> {
-                PcSyncControlCenterScreen(
-                    viewModel = viewModel,
-                    onBack = ::navigateBack,
-                    onChooseAlbums = {
-                        backStack = listOf(AppDestination.RootTabs)
-                        activeTab = PrimaryTab.ALBUMS
-                    }
-                )
-            }
-
-            AppDestination.Settings -> {
-                SettingsScreen(
-                    viewModel = viewModel,
-                    onBack = ::navigateBack,
-                    onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
-                    onOpenAlbums = {
-                        backStack = listOf(AppDestination.RootTabs)
-                        activeTab = PrimaryTab.ALBUMS
-                    },
-                    onOpenRecentlyRemoved = { navigateTo(AppDestination.RecentlyRemoved) },
-                    onExportBackup = { exportBackupLauncher.launch("ai_gallery_backup.json") },
-                    onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
-                    onManageMediaAccess = requestMediaAccess,
-                    onConnectFolder = openConnectFolder
-                )
-            }
-
-            AppDestination.RecentlyRemoved -> {
-                RecentlyRemovedScreen(
-                    viewModel = viewModel,
-                    onBack = ::navigateBack
-                )
-            }
-
             AppDestination.RootTabs -> {
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val useNavRail = maxWidth >= 600.dp
@@ -493,6 +431,95 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             }
                         }
                     }
+                }
+            }
+
+            else -> {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    when (dest) {
+                        is AppDestination.MediaViewer -> {
+                            MediaViewerScreen(
+                                items = dest.items,
+                                initialIndex = dest.initialIndex,
+                                initialTimestampSec = dest.initialTimestampSec,
+                                viewModel = viewModel,
+                                onBack = ::navigateBack,
+                                onShare = { uri -> shareUris(listOf(uri)) },
+                                onOpenPerson = { pid -> navigateTo(AppDestination.PersonDetail(pid)) },
+                                onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) }
+                            )
+                        }
+
+                        is AppDestination.AlbumDetail -> {
+                            AlbumDetailScreen(
+                                volumeName = dest.volumeName,
+                                bucketId = dest.bucketId,
+                                albumName = dest.albumName,
+                                viewModel = viewModel,
+                                onBack = ::navigateBack,
+                                onOpenViewer = { list, idx ->
+                                    navigateTo(AppDestination.MediaViewer(list, idx))
+                                },
+                                onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) }
+                            )
+                        }
+
+                        is AppDestination.PersonDetail -> {
+                            PersonDetailScreen(
+                                personId = dest.personId,
+                                viewModel = viewModel,
+                                onBack = ::navigateBack,
+                                onOpenViewer = { list, idx, ts ->
+                                    navigateTo(AppDestination.MediaViewer(list, idx, ts))
+                                }
+                            )
+                        }
+
+                        AppDestination.PcSyncCenter -> {
+                            PcSyncControlCenterScreen(
+                                viewModel = viewModel,
+                                onBack = ::navigateBack,
+                                onChooseAlbums = {
+                                    backStack = listOf(AppDestination.RootTabs)
+                                    activeTab = PrimaryTab.ALBUMS
+                                }
+                            )
+                        }
+
+                        AppDestination.Settings -> {
+                            SettingsScreen(
+                                viewModel = viewModel,
+                                onBack = ::navigateBack,
+                                onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
+                                onOpenAlbums = {
+                                    backStack = listOf(AppDestination.RootTabs)
+                                    activeTab = PrimaryTab.ALBUMS
+                                },
+                                onOpenRecentlyRemoved = { navigateTo(AppDestination.RecentlyRemoved) },
+                                onExportBackup = { exportBackupLauncher.launch("ai_gallery_backup.json") },
+                                onImportBackup = { importBackupLauncher.launch(arrayOf("application/json", "*/*")) },
+                                onManageMediaAccess = requestMediaAccess,
+                                onConnectFolder = openConnectFolder
+                            )
+                        }
+
+                        AppDestination.RecentlyRemoved -> {
+                            RecentlyRemovedScreen(
+                                viewModel = viewModel,
+                                onBack = ::navigateBack
+                            )
+                        }
+
+                        AppDestination.RootTabs -> Unit
+                    }
+
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .imePadding()
+                    )
                 }
             }
         }

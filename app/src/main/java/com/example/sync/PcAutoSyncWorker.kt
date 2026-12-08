@@ -29,6 +29,13 @@ class PcAutoSyncWorker(
         val prefsRepo = PreferencesRepository(applicationContext)
         val db = GalleryDatabase.create(applicationContext)
         val repo = GalleryRepository(db)
+        runCatching {
+            repo.runSelfHealingPass(
+                isSyncActive = false,
+                prefsRepo = prefsRepo,
+                embeddingEngine = com.example.ai.EmbeddingGemmaEngine(applicationContext)
+            )
+        }
         val pcs = repo.dao.getAllPairedPcs().filter {
             it.autoSyncWhileCharging && !it.certMismatchBlocked && !it.sessionToken.startsWith("pin_")
         }

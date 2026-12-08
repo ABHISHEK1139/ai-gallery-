@@ -78,6 +78,7 @@ import java.util.Locale
 
 private val EXAMPLE_QUERIES = listOf(
     "Mom at the beach",
+    "Wo thand mai chicken",
     "Videos mentioning birthday",
     "Me with my sister on bike",
     "Screenshots",
@@ -123,7 +124,8 @@ fun SearchScreen(
         val firstPerson = people.firstOrNull()?.person?.displayName
         if (!firstPerson.isNullOrBlank()) {
             listOf(
-                "$firstPerson at the beach",
+                "$firstPerson ka shaadi wala photo",
+                "Wo thand mai chicken",
                 "Videos mentioning birthday",
                 "$firstPerson in 2024",
                 "Screenshots"
@@ -375,7 +377,15 @@ fun SearchScreen(
                                     FilterChip(
                                         selected = false,
                                         onClick = {
-                                            val replaced = query.replace(s.originalToken, s.suggestedText, ignoreCase = true)
+                                            val tokenRegex = Regex(
+                                                "\\b${Regex.escape(s.originalToken)}\\b",
+                                                RegexOption.IGNORE_CASE
+                                            )
+                                            val replaced = if (tokenRegex.containsMatchIn(query)) {
+                                                query.replace(tokenRegex, Regex.escapeReplacement(s.suggestedText))
+                                            } else {
+                                                query.replace(s.originalToken, s.suggestedText, ignoreCase = true)
+                                            }
                                             viewModel.submitSearchQuery(replaced)
                                         },
                                         label = {
@@ -385,7 +395,10 @@ fun SearchScreen(
                                                 softWrap = false,
                                                 overflow = TextOverflow.Ellipsis
                                             )
-                                        }
+                                        },
+                                        modifier = Modifier.testTag(
+                                            "search_suggestion_${s.suggestedText.lowercase(Locale.US).replace(" ", "_")}"
+                                        )
                                     )
                                 }
                             }
@@ -532,6 +545,9 @@ private fun ParsedFilterChipsRow(
     if (parsed.explicitlyRequestsScreenshots) {
         chips.add("screenshots" to "Screenshots")
     }
+    if (parsed.explicitlyExcludesScreenshots) {
+        chips.add("no_screenshots" to "No screenshots")
+    }
     val visualSummary = (
         parsed.semanticEmbeddingQuery
             ?: parsed.rewrittenVisualQuery
@@ -564,6 +580,38 @@ private fun ParsedFilterChipsRow(
                 modifier = Modifier.testTag("search_filter_chip_$key")
             )
         }
+        if (parsed.isStrictExactMode) {
+            item {
+                FilterChip(
+                    selected = true,
+                    onClick = {},
+                    label = {
+                        Text(
+                            text = "Exact only",
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    modifier = Modifier.testTag("search_exact_mode_chip")
+                )
+            }
+        }
+        items(parsed.extractedIdentifiers) { code ->
+            FilterChip(
+                selected = true,
+                onClick = {},
+                label = {
+                    Text(
+                        text = "ID: $code",
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                modifier = Modifier.testTag("search_id_chip_${code.lowercase(Locale.US).replace(" ", "_")}")
+            )
+        }
         if (visualSummary.isNotEmpty()) {
             item {
                 FilterChip(
@@ -581,7 +629,7 @@ private fun ParsedFilterChipsRow(
                 )
             }
         }
-        if (!parsed.explicitlyRequestsScreenshots) {
+        if (!parsed.explicitlyRequestsScreenshots && !parsed.explicitlyExcludesScreenshots) {
             item {
                 FilterChip(
                     selected = includeScreenshots,

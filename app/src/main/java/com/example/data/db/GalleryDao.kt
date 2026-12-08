@@ -519,6 +519,9 @@ interface GalleryDao {
     @Query("UPDATE video_moments SET actor_person_uuid = :actorPersonUuid WHERE id = :momentId")
     suspend fun updateVideoMomentActor(momentId: Long, actorPersonUuid: String?)
 
+    @Query("DELETE FROM video_moments WHERE id = :momentId")
+    suspend fun deleteVideoMomentById(momentId: Long)
+
     @Query(
         """
         SELECT vm.* FROM video_moments vm
@@ -1103,8 +1106,29 @@ interface GalleryDao {
     @Query("UPDATE sync_batches SET status = 'cancelled' WHERE pc_id = :pcId AND status IN ('uploading', 'queued', 'processing', 'ready', 'cleanup_pending')")
     suspend fun cancelOpenBatchesForPc(pcId: String)
 
+    @Query("UPDATE sync_batches SET status = 'cancelled' WHERE status IN ('uploading', 'queued', 'processing') AND created_at < :cutoffIso")
+    suspend fun cancelStaleOpenSyncBatches(cutoffIso: String): Int
+
     @Query("SELECT COUNT(*) FROM sync_batches WHERE status IN ('queued', 'processing')")
     suspend fun countActiveProcessingBatches(): Int
+
+    @Query("SELECT COUNT(*) FROM media_items WHERE pc_analysis_state = 'processing'")
+    suspend fun countProcessingMediaItems(): Int
+
+    @Query("SELECT * FROM media_items WHERE pc_analysis_state = 'failed'")
+    suspend fun getFailedMediaItems(): List<MediaItemEntity>
+
+    @Query("UPDATE pc_task_history SET state = 'pending', error_message = NULL WHERE file_hash IN (:hashes) AND state = 'failed'")
+    suspend fun resetFailedTaskHistoryForHashes(hashes: List<String>)
+
+    @Query(
+        """
+        SELECT DISTINCT mi.id FROM media_items mi
+        INNER JOIN media_copies mc ON mc.media_id = mi.id
+        WHERE mc.accessible = 1 AND mc.copy_removal_state = 'active'
+        """
+    )
+    suspend fun getActiveMediaIds(): List<Long>
 
     @Query("UPDATE sync_batches SET status = 'cancelled' WHERE pc_id = :pcId AND status = 'uploading'")
     suspend fun cancelUploadingBatchesForPc(pcId: String)

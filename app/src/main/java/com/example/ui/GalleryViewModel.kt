@@ -57,6 +57,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class SnackbarNotification(
     val id: Long = System.nanoTime(),
@@ -78,7 +80,8 @@ data class PcSyncUiModel(
     val activePinProbe: PinCertificateProbe? = null,
     val activePinPcName: String = "Home PC",
     val currentStage: String? = null,
-    val activeBatches: Int = 0
+    val activeBatches: Int = 0,
+    val pcSelfHealingSummary: String? = null
 )
 
 class GalleryViewModel(application: Application) : AndroidViewModel(application) {
@@ -149,8 +152,13 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _droppedFilters = MutableStateFlow<Set<String>>(emptySet())
     val droppedFilters: StateFlow<Set<String>> = _droppedFilters.asStateFlow()
 
-    private val _includeScreenshotsInSearch = MutableStateFlow(false)
-    val includeScreenshotsInSearch: StateFlow<Boolean> = _includeScreenshotsInSearch.asStateFlow()
+    private val _includeScreenshotsOverride = MutableStateFlow<Boolean?>(null)
+    val includeScreenshotsInSearch: StateFlow<Boolean> = combine(
+        _includeScreenshotsOverride,
+        preferences
+    ) { override, prefs ->
+        override ?: !prefs.hideScreenshotsDefault
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     private val _isSearching = MutableStateFlow(false)
     val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
@@ -164,6 +172,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private val _discoveredPcs = MutableStateFlow<List<DiscoveredPcHost>>(emptyList())
     private val _activePinProbe = MutableStateFlow<PinCertificateProbe?>(null)
     private val _activePinPcName = MutableStateFlow("Home PC")
+    private val _selfHealStatus = MutableStateFlow<String?>(null)
+    val selfHealStatus: StateFlow<String?> = _selfHealStatus.asStateFlow()
+    private val _pcSelfHealingSummary = MutableStateFlow<String?>(null)
 
     val pcSyncUi: StateFlow<PcSyncUiModel> = combine(
         combine(
@@ -202,13 +213,19 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                 disconnectedWhileProcessing = progress?.disconnectedWhileProcessing ?: false,
                 discoveredPcs = discovered,
                 currentStage = progress?.currentStage,
-                activeBatches = progress?.activeBatches ?: 0
+                activeBatches = progress?.activeBatches ?: 0,
+                pcSelfHealingSummary = progress?.pcSelfHealingSummary
             )
         },
         _activePinProbe,
-        _activePinPcName
-    ) { base, pinProbe, pinPcName ->
-        base.copy(activePinProbe = pinProbe, activePinPcName = pinPcName)
+        _activePinPcName,
+        _pcSelfHealingSummary
+    ) { base, pinProbe, pinPcName, pcHeal ->
+        base.copy(
+            activePinProbe = pinProbe,
+            activePinPcName = pinPcName,
+            pcSelfHealingSummary = base.pcSelfHealingSummary ?: pcHeal
+        )
     }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PcSyncUiModel())
 
     // Expose PIN probe reactively alongside pcSyncUi
@@ -224,16 +241,26 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     private var searchJob: Job? = null
     private var syncJob: Job? = null
+    private var identitySyncJob: Job? = null
     private var pendingPairJob: Job? = null
     private var discoveryJob: Job? = null
     private var mediaReconcileJob: Job? = null
     private var mediaObserver: ContentObserver? = null
+    private val mediaSyncMutex = Mutex()
 
     init {
         viewModelScope.launch {
             preferencesRepository.ensureDeviceId()
             embeddingEngine.refreshStatus()
             embeddingEngine.prewarmIfReady()
+            runCatching {
+                val report = repository.runSelfHealingPass(
+                    isSyncActive = _isSyncing.value,
+                    prefsRepo = preferencesRepository,
+                    embeddingEngine = embeddingEngine
+                )
+                report.summaryMessageOrNull()?.let { _selfHealStatus.value = it }
+            }
         }
         viewModelScope.launch {
             pairedPcs.collect { pcs ->
@@ -244,8 +271,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         // Re-run active search immediately whenever libraryRevision changes (exclusion, People edit, PC sync, external delete)
         viewModelScope.launch {
             repository.libraryRevision.collect {
-                if (_searchQuery.value.isNotBlank()) {
-                    executeSearchImmediate(_searchQuery.value)
+                val activeQuery = _searchQuery.value
+                if (activeQuery.isNotBlank()) {
+                    searchJob?.cancel()
+                    searchJob = viewModelScope.launch {
+                        executeSearchImmediate(activeQuery)
+                    }
                 }
             }
         }
@@ -306,49 +337,51 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun syncDeviceMediaLibrary(silent: Boolean = false) {
         viewModelScope.launch {
-            val level = MediaLibrarySyncManager.evaluateMediaAccessLevel(appContext)
-            _mediaAccessLevel.value = level
-            if (level == MediaAccessLevel.DENIED && repository.dao.getAllMediaCopies().isEmpty()) {
-                return@launch
-            }
-            if (!silent) {
-                _isIngesting.value = true
-                _ingestionLabel.value = "Checking library..."
-            }
             var purgedHashes = emptyList<String>()
-            try {
-                val summary = mediaLibrarySyncManager.syncAndReconcile { label ->
-                    if (!silent) _ingestionLabel.value = label
+            mediaSyncMutex.withLock {
+                val level = MediaLibrarySyncManager.evaluateMediaAccessLevel(appContext)
+                _mediaAccessLevel.value = level
+                if (level == MediaAccessLevel.DENIED && repository.dao.getAllMediaCopies().isEmpty()) {
+                    return@launch
                 }
-                _mediaAccessLevel.value = summary.accessLevel
-                if (summary.addedOrUpdatedCount > 0) {
-                    preferencesRepository.resetDismissedPendingBanner()
+                if (!silent) {
+                    _isIngesting.value = true
+                    _ingestionLabel.value = "Checking library..."
                 }
-                purgedHashes = summary.deletionResult.purgedFileHashes
+                try {
+                    val summary = mediaLibrarySyncManager.syncAndReconcile { label ->
+                        if (!silent) _ingestionLabel.value = label
+                    }
+                    _mediaAccessLevel.value = summary.accessLevel
+                    if (summary.addedOrUpdatedCount > 0) {
+                        preferencesRepository.resetDismissedPendingBanner()
+                    }
+                    purgedHashes = summary.deletionResult.purgedFileHashes
 
-                if (!silent) {
-                    val parts = mutableListOf<String>()
-                    if (summary.addedOrUpdatedCount > 0) parts.add("${summary.addedOrUpdatedCount} added")
-                    if (summary.deletionResult.removedCopyCount > 0) {
-                        parts.add("${summary.deletionResult.removedCopyCount} deleted items cleaned up")
+                    if (!silent) {
+                        val parts = mutableListOf<String>()
+                        if (summary.addedOrUpdatedCount > 0) parts.add("${summary.addedOrUpdatedCount} added")
+                        if (summary.deletionResult.removedCopyCount > 0) {
+                            parts.add("${summary.deletionResult.removedCopyCount} deleted items cleaned up")
+                        }
+                        when {
+                            parts.isNotEmpty() -> showMessage("Library updated: ${parts.joinToString(", ")}.")
+                            summary.accessLevel == MediaAccessLevel.LIMITED -> showMessage("Showing your selected photos and videos.")
+                            summary.accessLevel == MediaAccessLevel.FULL -> showMessage("Your library is up to date.")
+                        }
+                    } else if (summary.deletionResult.removedCopyCount > 0) {
+                        val count = summary.deletionResult.removedCopyCount
+                        showMessage("Cleaned up data for $count deleted ${if (count == 1) "item" else "items"}.")
                     }
-                    when {
-                        parts.isNotEmpty() -> showMessage("Library updated: ${parts.joinToString(", ")}.")
-                        summary.accessLevel == MediaAccessLevel.LIMITED -> showMessage("Showing your selected photos and videos.")
-                        summary.accessLevel == MediaAccessLevel.FULL -> showMessage("Your library is up to date.")
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    if (!silent) showMessage("Could not refresh library: ${e.localizedMessage ?: "error"}")
+                } finally {
+                    if (!silent) {
+                        _isIngesting.value = false
+                        _ingestionLabel.value = ""
                     }
-                } else if (summary.deletionResult.removedCopyCount > 0) {
-                    val count = summary.deletionResult.removedCopyCount
-                    showMessage("Cleaned up data for $count deleted ${if (count == 1) "item" else "items"}.")
-                }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                if (!silent) showMessage("Could not refresh library: ${e.localizedMessage ?: "error"}")
-            } finally {
-                if (!silent) {
-                    _isIngesting.value = false
-                    _ingestionLabel.value = ""
                 }
             }
 
@@ -474,16 +507,22 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _selectedUris.value = emptySet()
     }
 
-    fun moveSelectedToAlbum(albumName: String) {
+    fun moveSelectedToAlbum(albumName: String, targetBucketId: String? = null) {
         val uris = _selectedUris.value.toList()
         val cleanName = albumName.trim()
         if (uris.isEmpty() || cleanName.isEmpty()) return
-        val bucketId = "custom_${cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
+        val matchedAlbum = targetBucketId?.takeIf { it.isNotBlank() }?.let { bid ->
+            albums.value.firstOrNull { it.bucketId == bid }
+        } ?: albums.value.firstOrNull { it.albumName.equals(cleanName, ignoreCase = true) }
+        val resolvedName = matchedAlbum?.albumName ?: cleanName
+        val bucketId = matchedAlbum?.bucketId
+            ?: targetBucketId?.takeIf { it.isNotBlank() }
+            ?: "custom_${cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
         viewModelScope.launch {
-            runCatching { repository.moveCopiesToAlbum(uris, cleanName, bucketId) }
+            runCatching { repository.moveCopiesToAlbum(uris, resolvedName, bucketId) }
                 .onSuccess {
                     clearSelection()
-                    showMessage("Moved ${uris.size} items to $cleanName")
+                    showMessage("Moved ${uris.size} items to $resolvedName")
                 }
                 .onFailure {
                     if (it is CancellationException) throw it
@@ -564,7 +603,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setIncludeScreenshotsInSearch(include: Boolean) {
-        _includeScreenshotsInSearch.value = include
+        _includeScreenshotsOverride.value = include
         if (_searchQuery.value.isNotBlank()) {
             searchJob?.cancel()
             searchJob = viewModelScope.launch { executeSearchImmediate(_searchQuery.value) }
@@ -583,26 +622,62 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         _isSearching.value = true
         try {
             val prefs = preferencesRepository.preferences.first()
-            val includeShots = _includeScreenshotsInSearch.value || !prefs.hideScreenshotsDefault
+            val includeShots = _includeScreenshotsOverride.value ?: !prefs.hideScreenshotsDefault
             val resp = hybridRanker.search(
                 rawQuery = query,
                 includeScreenshots = includeShots,
                 droppedFilterKeys = _droppedFilters.value,
                 allowSmartRewrite = allowSmartRewrite
             )
-            _searchResponse.value = resp
+            if (_searchQuery.value == query) {
+                _searchResponse.value = resp
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            showMessage("Search error: ${e.localizedMessage ?: "try again"}")
+            if (_searchQuery.value == query) {
+                showMessage("Search error: ${e.localizedMessage ?: "try again"}")
+            }
         } finally {
-            _isSearching.value = false
+            if (_searchQuery.value == query || _searchQuery.value.isBlank()) {
+                _isSearching.value = false
+            }
         }
     }
 
-    // --- People & PC Identity Link Actions (with Undo) ---
+    // --- People & PC Identity Link Actions (with Undo & automatic Phone→PC background sync) ---
     private fun handleEditResult(res: EditActionResult) {
         showMessage(res.message, undoEditUuid = res.editUuid.takeIf { it.isNotBlank() })
+        scheduleBackgroundIdentitySync()
+    }
+
+    /**
+     * Debounces rapid naming/merge/split/review edits and quietly pushes them to paired PCs
+     * over LAN (even when 0 new photos need uploading). Silent on offline PCs so edits stay
+     * marked `syncPending` and sync automatically on next connection.
+     */
+    private fun scheduleBackgroundIdentitySync() {
+        identitySyncJob?.cancel()
+        identitySyncJob = viewModelScope.launch {
+            delay(1_200L)
+            if (_isSyncing.value) return@launch
+            val pcs = runCatching { repository.dao.getAllPairedPcs() }.getOrDefault(emptyList())
+                .filter { !it.certMismatchBlocked && !it.sessionToken.startsWith("pin_") }
+            if (pcs.isEmpty()) return@launch
+            val deviceId = runCatching { preferencesRepository.ensureDeviceId() }.getOrNull() ?: return@launch
+            for (pc in pcs) {
+                val matchedHost = _discoveredPcs.value.firstOrNull {
+                    it.pcId == pc.pcId || it.tlsSha256.equals(pc.tlsSha256, ignoreCase = true)
+                }?.host
+                runCatching {
+                    pcSyncClient.syncIdentityEditsOnly(
+                        deviceId = deviceId,
+                        pc = pc,
+                        resolvedHostOverride = matchedHost
+                    )
+                }
+            }
+        }
     }
 
     fun namePcPersonGroup(
@@ -713,7 +788,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     fun undoLastEdit(editUuid: String) {
         viewModelScope.launch {
             runCatching { repository.undoEdit(editUuid) }
-                .onSuccess { ok -> if (ok) showMessage("Change undone") }
+                .onSuccess { ok ->
+                    if (ok) {
+                        showMessage("Change undone")
+                        scheduleBackgroundIdentitySync()
+                    }
+                }
                 .onFailure {
                     if (it is CancellationException) throw it
                     showMessage(it.localizedMessage ?: "Could not undo change")
@@ -776,16 +856,26 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     "PC analysis enabled for $albumName"
                 } else {
                     val revokedHashes = repository.excludeAlbum(deviceId, volumeName, bucketId, albumName)
-                    val pcs = repository.dao.getAllPairedPcs().filter { !it.certMismatchBlocked }
-                    if (pcs.isNotEmpty() && revokedHashes.isNotEmpty()) {
-                        var cleaned = false
-                        for (pc in pcs) {
-                            if (pcSyncClient.revokeExcludedItemsOnPc(pc, revokedHashes, volumeName, bucketId)) {
-                                cleaned = true
-                            }
+                    val allPcs = repository.dao.getAllPairedPcs()
+                    if (allPcs.isNotEmpty() && revokedHashes.isNotEmpty()) {
+                        var allCleaned = true
+                        for (pc in allPcs) {
+                            val ok = !pc.certMismatchBlocked &&
+                                pcSyncClient.revokeExcludedItemsOnPc(
+                                    pc = pc,
+                                    fileHashes = revokedHashes,
+                                    volumeName = volumeName,
+                                    bucketId = bucketId,
+                                    markCleanedOnSuccess = false
+                                )
+                            if (!ok) allCleaned = false
                         }
-                        if (cleaned) "$albumName excluded and cleaned up on your PC."
-                        else "$albumName excluded. PC cleanup will finish next time you connect."
+                        if (allCleaned) {
+                            repository.updateExcludedAlbumCleanupState(volumeName, bucketId, "cleaned")
+                            "$albumName excluded and cleaned up on your PC."
+                        } else {
+                            "$albumName excluded. PC cleanup will finish next time you connect."
+                        }
                     } else {
                         "$albumName excluded from PC analysis and search. Still browsable here."
                     }
@@ -916,7 +1006,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     onProgress = { upd -> _liveSyncProgress.value = upd }
                 )
                 when (outcome) {
-                    is SyncRunOutcome.Success -> showMessage(outcome.message)
+                    is SyncRunOutcome.Success -> {
+                        outcome.pcSelfHealingSummary?.let { _pcSelfHealingSummary.value = it }
+                        showMessage(outcome.message)
+                    }
                     is SyncRunOutcome.CertificateMismatch -> {
                         _liveSyncProgress.value = null
                         showMessage(
@@ -980,6 +1073,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             runCatching {
                 val primaryPc = repository.dao.getAllPairedPcs().firstOrNull()
                     ?: pairedPcs.value.firstOrNull()
+                preferencesRepository.clearMediaAutoRetryStates()
                 repository.retryFailedPcItems(primaryPc?.pcId)
                 primaryPc
             }.onSuccess { primaryPc ->
@@ -1121,6 +1215,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         mediaReconcileJob?.cancel()
         searchJob?.cancel()
         syncJob?.cancel()
+        identitySyncJob?.cancel()
         discoveryJob?.cancel()
     }
 }

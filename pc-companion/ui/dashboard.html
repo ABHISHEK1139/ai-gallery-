@@ -350,9 +350,33 @@ function renderMembers(members) {
       btnRow.style.marginTop = '10px';
       const copyBtn = el('button', 'ghost', 'Copy QR Payload');
       copyBtn.type = 'button';
-      copyBtn.addEventListener('click', () => {
-        navigator.clipboard.writeText(pairing.qr_payload || '');
-        showToast('Copied pairing code for ' + m.name);
+      copyBtn.addEventListener('click', async () => {
+        const text = pairing.qr_payload || '';
+        let copied = false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          } catch (_) {
+            copied = false;
+          }
+        }
+        if (!copied) {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            copied = document.execCommand('copy');
+            document.body.removeChild(ta);
+          } catch (_) {
+            copied = false;
+          }
+        }
+        showToast(copied ? ('Copied pairing code for ' + m.name) : 'Copy failed — select pairing code manually');
       });
       const newPinBtn = el('button', 'ghost', 'New PIN');
       newPinBtn.type = 'button';

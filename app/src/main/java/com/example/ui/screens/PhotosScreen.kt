@@ -1,6 +1,7 @@
 package com.example.ui.screens
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -87,7 +88,7 @@ import java.text.SimpleDateFormat
 import java.util.Locale
 
 private sealed interface PhotoGridEntry {
-    data class DateHeader(val key: String, val label: String, val count: Int) : PhotoGridEntry
+    data class DateHeader(val uniqueKey: String, val key: String, val label: String, val count: Int) : PhotoGridEntry
     data class MediaCell(val timelineItem: TimelineMediaItem, val flatIndex: Int) : PhotoGridEntry
 }
 
@@ -114,10 +115,14 @@ fun PhotosScreen(
     val scope = rememberCoroutineScope()
     var showMoveAlbumDialog by remember { mutableStateOf(false) }
     var customAlbumName by remember { mutableStateOf("") }
+    var selectedTargetBucketId by remember { mutableStateOf<String?>(null) }
 
     val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
     val effectiveColumns = if (prefs.largeThumbnailsEnabled) 2 else prefs.gridColumns.coerceIn(2, 4)
     val inSelectionMode = selectedUris.isNotEmpty()
+    BackHandler(enabled = inSelectionMode) {
+        viewModel.clearSelection()
+    }
     val pendingCount = syncCounts.waitingCount + syncCounts.failedCount
     val showPendingBanner = pendingCount > 0 && pendingCount != prefs.dismissedPendingBannerCount
 
@@ -413,7 +418,7 @@ fun PhotosScreen(
                     },
                     key = { entry ->
                         when (entry) {
-                            is PhotoGridEntry.DateHeader -> "hdr_${entry.key}"
+                            is PhotoGridEntry.DateHeader -> "hdr_${entry.uniqueKey}"
                             is PhotoGridEntry.MediaCell -> entry.timelineItem.copy.mobileUri
                         }
                     }
@@ -478,7 +483,12 @@ fun PhotosScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = customAlbumName,
-                        onValueChange = { customAlbumName = it },
+                        onValueChange = {
+                            customAlbumName = it
+                            selectedTargetBucketId = albums.firstOrNull { album ->
+                                album.albumName.equals(it.trim(), ignoreCase = true)
+                            }?.bucketId
+                        },
                         label = { Text("New or existing album name") },
                         singleLine = true,
                         modifier = Modifier
@@ -494,8 +504,12 @@ fun PhotosScreen(
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             items(albums.take(8)) { album ->
                                 FilterChip(
-                                    selected = customAlbumName.equals(album.albumName, ignoreCase = true),
-                                    onClick = { customAlbumName = album.albumName },
+                                    selected = selectedTargetBucketId == album.bucketId ||
+                                        customAlbumName.equals(album.albumName, ignoreCase = true),
+                                    onClick = {
+                                        customAlbumName = album.albumName
+                                        selectedTargetBucketId = album.bucketId
+                                    },
                                     label = { Text(album.albumName, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                                 )
                             }
@@ -506,8 +520,9 @@ fun PhotosScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.moveSelectedToAlbum(customAlbumName)
+                        viewModel.moveSelectedToAlbum(customAlbumName, selectedTargetBucketId)
                         customAlbumName = ""
+                        selectedTargetBucketId = null
                         showMoveAlbumDialog = false
                     },
                     enabled = customAlbumName.isNotBlank(),
@@ -517,7 +532,10 @@ fun PhotosScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showMoveAlbumDialog = false }) {
+                TextButton(onClick = {
+                    selectedTargetBucketId = null
+                    showMoveAlbumDialog = false
+                }) {
                     Text("Cancel")
                 }
             }
@@ -830,6 +848,7 @@ private fun buildDateGroupedGrid(items: List<TimelineMediaItem>): GroupedGridRes
 
     var currentKey: String? = null
     var headerIndex = -1
+    var headerSeq = 0
     var countInGroup = 0
 
     items.forEachIndexed { idx, item ->
@@ -846,7 +865,7 @@ private fun buildDateGroupedGrid(items: List<TimelineMediaItem>): GroupedGridRes
                 runCatching { parseFmt.parse(key)?.let { monthFmt.format(it) } }.getOrNull() ?: key
             }
             headerIndex = entries.size
-            entries.add(PhotoGridEntry.DateHeader(key, label, 0))
+            entries.add(PhotoGridEntry.DateHeader("${key}_${headerSeq++}", key, label, 0))
             currentKey = key
             countInGroup = 0
         }

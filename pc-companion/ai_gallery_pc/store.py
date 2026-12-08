@@ -134,7 +134,11 @@ class PcStore:
             rows = db.execute("SELECT hash,metadata FROM media WHERE library=?", (library,)).fetchall()
         matches = set()
         for row in rows:
-            part = json.loads(row["metadata"]).get("video_segment")
+            try:
+                meta = json.loads(row["metadata"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            part = meta.get("video_segment") if isinstance(meta, dict) else None
             if isinstance(part, dict) and part.get("source_file_hash") in source_hashes:
                 matches.add(row["hash"])
         return matches
@@ -184,6 +188,35 @@ class PcStore:
             )
             return cur.rowcount
 
+    def check_and_repair_database(self):
+        """Runs SQLite quick_check and truncates WAL on startup for self-healing health telemetry."""
+        db_health = "ok"
+        quick_check_msg = "ok"
+        wal_checkpointed = False
+        try:
+            with self.connection() as db:
+                row = db.execute("PRAGMA quick_check").fetchone()
+                quick_check_msg = str(row[0]) if row else "ok"
+                if quick_check_msg.lower() != "ok":
+                    db_health = "degraded"
+                try:
+                    db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                    wal_checkpointed = True
+                except sqlite3.DatabaseError:
+                    wal_checkpointed = False
+                try:
+                    db.execute("PRAGMA optimize")
+                except sqlite3.DatabaseError:
+                    pass
+        except sqlite3.DatabaseError as exc:
+            db_health = "degraded"
+            quick_check_msg = str(exc)[:200]
+        return {
+            "db_health": db_health,
+            "quick_check": quick_check_msg,
+            "wal_checkpointed": wal_checkpointed,
+        }
+
     def completed_keys(self, library):
         with self.connection() as db:
             return {(r[0], r[1], r[2]) for r in db.execute("""SELECT t.hash,t.stage,t.signature FROM tasks t
@@ -213,7 +246,10 @@ class PcStore:
                         raise ValueError(f"Missing {key}")
                     value = dict(value)
                     if table == "decisions" and "bbox_norm_json" in value:
-                        value["bbox_norm"] = json.loads(value["bbox_norm_json"])
+                        try:
+                            value["bbox_norm"] = json.loads(value["bbox_norm_json"])
+                        except (TypeError, json.JSONDecodeError):
+                            raise ValueError("Invalid bbox_norm_json")
                         action = value.get("action")
                         status = value.get("status", "active")
                         value["confirmed"] = action in ("assign", "reassign", "link", "reject") and status in ("active", "applied")
@@ -454,12 +490,13 @@ class PcStore:
                 output.append(obs)
             # Replace observations only for this model. Keep previous model results usable until a successful rebuild.
             keep = {o["observation_id"] for o in output}
-            filtered_refs = []
+            deduped_refs = {}
             for pc_id, vec, rid, rhash in refs:
                 if rhash == file_hash and rid not in keep:
                     db.execute("DELETE FROM observations WHERE library=? AND id=?", (library, rid))
                 else:
-                    filtered_refs.append((pc_id, vec, rid, rhash))
+                    deduped_refs[rid] = (pc_id, vec, rid, rhash)
+            filtered_refs = list(deduped_refs.values())
             self._bump_identity(db, library)
         with self._face_cache_lock:
             self._face_ref_cache[cache_key] = filtered_refs
@@ -510,10 +547,15 @@ class PcStore:
                 FROM tasks WHERE library=? ORDER BY updated DESC LIMIT ?""", (library, limit))]
 
     def search(self, library, query, limit=50):
-        terms = ' AND '.join('"' + term.replace('"', '""') + '"' for term in query.split())
+        cleaned = str(query or "").replace("\x00", " ")
+        tokens = [term for term in cleaned.split() if term][:24]
+        terms = ' AND '.join('"' + term.replace('"', '""') + '"' for term in tokens)
         if not terms:
             return []
-        with self.connection() as db:
-            return [dict(r) for r in db.execute("""SELECT media_fts.hash,snippet(media_fts,2,'[',']','…',30) AS evidence
-                FROM media_fts JOIN media m ON m.library=media_fts.library AND m.hash=media_fts.hash
-                WHERE media_fts MATCH ? AND media_fts.library=? AND m.authorized=1 ORDER BY bm25(media_fts) LIMIT ?""", (terms, library, limit))]
+        try:
+            with self.connection() as db:
+                return [dict(r) for r in db.execute("""SELECT media_fts.hash,snippet(media_fts,2,'[',']','…',30) AS evidence
+                    FROM media_fts JOIN media m ON m.library=media_fts.library AND m.hash=media_fts.hash
+                    WHERE media_fts MATCH ? AND media_fts.library=? AND m.authorized=1 ORDER BY bm25(media_fts) LIMIT ?""", (terms, library, limit))]
+        except sqlite3.OperationalError:
+            return []

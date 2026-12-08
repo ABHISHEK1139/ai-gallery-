@@ -97,6 +97,7 @@ import com.example.ui.theme.LocalGallerySemanticColors
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -111,6 +112,7 @@ fun PcSyncControlCenterScreen(
     val syncCounts by viewModel.syncCounts.collectAsStateWithLifecycle()
     val pinProbe by viewModel.activePinProbe.collectAsStateWithLifecycle()
     val pinPcName by viewModel.activePinPcName.collectAsStateWithLifecycle()
+    val selfHealStatus by viewModel.selfHealStatus.collectAsStateWithLifecycle()
     val semantic = LocalGallerySemanticColors.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -245,6 +247,39 @@ fun PcSyncControlCenterScreen(
                             }
                         }
 
+                        // Subtle inline self-healing status (only when Android or PC recovered items)
+                        val combinedHealNote = listOfNotNull(
+                            selfHealStatus,
+                            pcSyncUi.pcSelfHealingSummary?.takeIf { it != "PC healthy" }
+                        ).joinToString(" · ")
+                        if (combinedHealNote.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = semantic.readyContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("pc_sync_self_heal_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Filled.CheckCircle,
+                                        contentDescription = "Auto-recovery status",
+                                        tint = semantic.ready,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = combinedHealNote,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+
                         // Contextual Primary Actions
                         if (primaryPc == null) {
                             Row(
@@ -280,6 +315,71 @@ fun PcSyncControlCenterScreen(
                                     Icon(Icons.Filled.Pin, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
                                     Text("Use PIN", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        } else if (primaryPc.certMismatchBlocked) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Warning,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Text(
+                                        text = "This PC's security certificate changed. Sync is paused for safety — re-pair with the PC to continue.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                            }
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    onClick = {
+                                        viewModel.forgetPc(primaryPc.pcId)
+                                        val hasCam = ContextCompat.checkSelfPermission(
+                                            context, Manifest.permission.CAMERA
+                                        ) == PackageManager.PERMISSION_GRANTED
+                                        if (hasCam) showQrScanner = true
+                                        else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("pc_sync_repair_qr_button")
+                                ) {
+                                    Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Re-pair QR", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        pinHost = primaryPc.hostHint
+                                        pinPort = primaryPc.port.toString()
+                                        pinName = primaryPc.pcName
+                                        viewModel.forgetPc(primaryPc.pcId)
+                                        showPinDialog = true
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("pc_sync_repair_pin_button")
+                                ) {
+                                    Icon(Icons.Filled.Pin, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Re-pair PIN", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         } else {
@@ -668,14 +768,14 @@ fun PcSyncControlCenterScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = pinPort,
-                            onValueChange = { pinPort = it.filter(Char::isDigit) },
+                            onValueChange = { pinPort = it.filter(Char::isDigit).take(5) },
                             label = { Text("Port") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
                         OutlinedTextField(
                             value = pinCode,
-                            onValueChange = { pinCode = it },
+                            onValueChange = { pinCode = it.filter(Char::isDigit).take(6) },
                             label = { Text("6-digit PIN") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
@@ -684,13 +784,15 @@ fun PcSyncControlCenterScreen(
                 }
             },
             confirmButton = {
+                val parsedPort = pinPort.toIntOrNull()
+                val validPort = parsedPort != null && parsedPort in 1..65535
                 Button(
                     onClick = {
-                        val port = pinPort.toIntOrNull() ?: 8765
-                        viewModel.probePinPairing(pinHost, port, pinCode, pinName)
+                        val port = parsedPort ?: 8765
+                        viewModel.probePinPairing(pinHost.trim(), port, pinCode.trim(), pinName.trim())
                         showPinDialog = false
                     },
-                    enabled = pinHost.isNotBlank() && pinCode.isNotBlank()
+                    enabled = pinHost.isNotBlank() && pinCode.length == 6 && validPort
                 ) {
                     Text("Verify PC")
                 }
@@ -1225,23 +1327,25 @@ private fun QrCameraScannerPreview(
 ) {
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val scanner = remember { BarcodeScanning.getClient() }
-    var handled by remember { mutableStateOf(false) }
-    var disposed by remember { mutableStateOf(false) }
+    val handled = remember { AtomicBoolean(false) }
+    val disposed = remember { AtomicBoolean(false) }
     var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     DisposableEffect(Unit) {
         onDispose {
-            disposed = true
+            disposed.set(true)
             try {
                 boundProvider?.unbindAll()
             } catch (_: Exception) {
             }
             boundProvider = null
-            cameraExecutor.shutdown()
-            try {
-                scanner.close()
-            } catch (_: Exception) {
+            cameraExecutor.execute {
+                try {
+                    scanner.close()
+                } catch (_: Exception) {
+                }
             }
+            cameraExecutor.shutdown()
         }
     }
 
@@ -1250,10 +1354,10 @@ private fun QrCameraScannerPreview(
             val previewView = PreviewView(ctx)
             val future = ProcessCameraProvider.getInstance(ctx)
             future.addListener({
-                if (disposed) return@addListener
+                if (disposed.get()) return@addListener
                 try {
                     val provider = future.get()
-                    if (disposed) return@addListener
+                    if (disposed.get()) return@addListener
                     val preview = Preview.Builder().build().also {
                         it.surfaceProvider = previewView.surfaceProvider
                     }
@@ -1262,14 +1366,16 @@ private fun QrCameraScannerPreview(
                         .build()
                     analysis.setAnalyzer(cameraExecutor) { imageProxy ->
                         val mediaImage = imageProxy.image
-                        if (mediaImage != null && !handled && !disposed) {
+                        if (mediaImage != null && !handled.get() && !disposed.get()) {
                             try {
                                 val input = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
                                 scanner.process(input)
                                     .addOnSuccessListener { barcodes ->
                                         val raw = barcodes.firstOrNull()?.rawValue
-                                        if (!raw.isNullOrBlank() && !handled && !disposed) {
-                                            handled = onQrScanned(raw)
+                                        if (!raw.isNullOrBlank() && !disposed.get() && handled.compareAndSet(false, true)) {
+                                            if (!onQrScanned(raw)) {
+                                                handled.set(false)
+                                            }
                                         }
                                     }
                                     .addOnCompleteListener { imageProxy.close() }

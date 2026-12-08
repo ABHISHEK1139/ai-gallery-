@@ -12,6 +12,7 @@ import numpy as np
 
 def nms(boxes, scores, threshold=0.4):
     order = np.argsort(scores)[::-1]
+    areas = np.prod(np.maximum(0, boxes[:, 2:] - boxes[:, :2]), axis=1)
     keep = []
     while order.size:
         i = int(order[0])
@@ -22,7 +23,6 @@ def nms(boxes, scores, threshold=0.4):
         tl = np.maximum(boxes[i, :2], boxes[rest, :2])
         br = np.minimum(boxes[i, 2:], boxes[rest, 2:])
         intersection = np.prod(np.maximum(0, br - tl), axis=1)
-        areas = np.prod(np.maximum(0, boxes[:, 2:] - boxes[:, :2]), axis=1)
         overlaps = intersection / np.maximum(1e-9, areas[i] + areas[rest] - intersection)
         order = rest[overlaps <= threshold]
     return keep

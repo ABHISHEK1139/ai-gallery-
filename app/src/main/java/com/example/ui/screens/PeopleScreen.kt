@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PersonOff
 import androidx.compose.material.icons.filled.QuestionMark
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -188,7 +189,7 @@ fun PeopleScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Confirm or reject to improve future PC recognition",
+                                    text = "Confirm, reassign, or reject to improve future PC recognition",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -331,8 +332,9 @@ fun PeopleScreen(
     if (showReviewDialog) {
         ReviewUncertainFacesDialog(
             items = uncertainFaces,
-            people = confirmedPeople.map { it.person },
+            confirmedPeople = confirmedPeople,
             onApprove = { faceId -> viewModel.reviewUncertainFace(faceId, approve = true) },
+            onReassign = { faceId, targetPersonId -> viewModel.reassignFace(faceId, targetPersonId) },
             onReject = { faceId -> viewModel.reviewUncertainFace(faceId, approve = false) },
             onDismiss = { showReviewDialog = false }
         )
@@ -763,7 +765,7 @@ private fun NameOrEditPersonDialog(
     onConfirm: (name: String, relationship: String?, isSelf: Boolean, aliases: List<String>) -> Unit
 ) {
     var name by remember { mutableStateOf(initialName) }
-    var selectedRel by remember { mutableStateOf(initialRelationship) }
+    var selectedRel by remember { mutableStateOf(initialRelationship ?: if (initialIsSelf) "me" else null) }
     var aliasInput by remember { mutableStateOf(initialAliases.joinToString(", ")) }
 
     AlertDialog(
@@ -809,7 +811,7 @@ private fun NameOrEditPersonDialog(
             Button(
                 onClick = {
                     val aliases = aliasInput.split(",").map { it.trim() }.filter { it.isNotBlank() }
-                    val isSelf = initialIsSelf || selectedRel.equals("me", ignoreCase = true)
+                    val isSelf = selectedRel.equals("me", ignoreCase = true)
                     onConfirm(name.trim(), selectedRel, isSelf, aliases)
                 },
                 enabled = name.isNotBlank(),
@@ -883,17 +885,31 @@ private fun LinkToExistingPersonDialog(
 @Composable
 private fun ReviewUncertainFacesDialog(
     items: List<UncertainFaceReviewItem>,
-    people: List<PersonEntity>,
+    confirmedPeople: List<PersonWithCount>,
     onApprove: (Long) -> Unit,
+    onReassign: (Long, Long) -> Unit,
     onReject: (Long) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val current = items.firstOrNull()
+    var showReassignPicker by remember(current?.face?.id) { mutableStateOf(false) }
     val suggestedPerson = current?.let { item ->
-        people.firstOrNull {
+        confirmedPeople.map { it.person }.firstOrNull {
             it.personUuid == item.face.suggestedPersonUuid || it.id == item.face.personId
         }
+    }
+
+    if (showReassignPicker && current != null) {
+        LinkToExistingPersonDialog(
+            people = confirmedPeople,
+            onDismiss = { showReassignPicker = false },
+            onSelect = { targetId ->
+                showReassignPicker = false
+                onReassign(current.face.id, targetId)
+            },
+            title = "Assign face to person"
+        )
     }
 
     AlertDialog(
@@ -927,10 +943,23 @@ private fun ReviewUncertainFacesDialog(
                             .clip(RoundedCornerShape(14.dp))
                     )
                     Text(
-                        text = "${items.size} remaining · Your answer locks this match",
+                        text = "${items.size} remaining · Your answer locks this match and syncs to PC",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (confirmedPeople.isNotEmpty()) {
+                        OutlinedButton(
+                            onClick = { showReassignPicker = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("review_reassign_button")
+                        ) {
+                            Icon(Icons.Filled.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Someone else")
+                        }
+                    }
                 }
             }
         },
@@ -939,7 +968,9 @@ private fun ReviewUncertainFacesDialog(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { onReject(current.face.id) },
-                        modifier = Modifier.testTag("review_reject_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("review_reject_button")
                     ) {
                         Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
@@ -947,7 +978,9 @@ private fun ReviewUncertainFacesDialog(
                     }
                     Button(
                         onClick = { onApprove(current.face.id) },
-                        modifier = Modifier.testTag("review_approve_button")
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("review_approve_button")
                     ) {
                         Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))

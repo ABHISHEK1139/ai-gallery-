@@ -198,7 +198,7 @@ class MediaMetadataIngestor(
                 } catch (_: Throwable) {
                 }
             }
-        } else if (durationSec <= 0.0 || width <= 0 || height <= 0 || dateTakenMs <= 946684800000L) {
+        } else if (lat == null || lon == null || durationSec <= 0.0 || width <= 0 || height <= 0 || dateTakenMs <= 946684800000L) {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(context, uri)
@@ -342,6 +342,11 @@ class MediaMetadataIngestor(
             // Reconcile any restored pending manual captions or face corrections waiting on this file_hash
             repository.reconcilePendingManualCaptionsForMediaInTx(mediaId, fileHash)
             repository.rebuildFtsForMediaInTx(mediaId)
+            existingCopy?.mediaId?.let { oldMediaId ->
+                if (oldMediaId != mediaId) {
+                    repository.rebuildFtsForMediaInTx(oldMediaId)
+                }
+            }
         }
         repository.bumpLibraryRevision()
         return true

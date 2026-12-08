@@ -42,7 +42,11 @@ def ffmpeg_frames(path, scratch, executable, width, height):
             if len(raw) != width * height * 3:
                 raise RuntimeError("FFmpeg returned a truncated video frame")
             timestamp = timestamps.get(timeout=30)
-            if timestamp is None or not math.isfinite(timestamp) or timestamp < previous:
+            if timestamp is None or not math.isfinite(timestamp):
+                raise RuntimeError("FFmpeg cannot recover monotonic presentation timestamps")
+            if -1.0 <= timestamp < 0.0:
+                timestamp = 0.0
+            if timestamp < previous:
                 raise RuntimeError("FFmpeg cannot recover monotonic presentation timestamps")
             previous = timestamp
             yield np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3), timestamp

@@ -231,8 +231,12 @@ class MediaLibrarySyncManager(
                             item.copy(pcAnalysisState = "excluded", updatedAt = repository.nowUtcIso())
                         )
                     } else if (eligible > 0 && item.pcAnalysisState == "excluded") {
+                        val hasExistingPcResults = item.sceneDescription.isNotBlank() ||
+                            item.visualLabels.isNotBlank() ||
+                            item.ocrText.isNotBlank()
+                        val restoredState = if (hasExistingPcResults) "ready" else "pending_pc"
                         repository.dao.updateMediaItem(
-                            item.copy(pcAnalysisState = "pending_pc", updatedAt = repository.nowUtcIso())
+                            item.copy(pcAnalysisState = restoredState, updatedAt = repository.nowUtcIso())
                         )
                     }
                 }

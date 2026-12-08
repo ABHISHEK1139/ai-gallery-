@@ -57,7 +57,10 @@ data class ParsedQuery(
     val dayDateLabel: String? = null,
     val explicitlyExcludesScreenshots: Boolean = false,
     val softYearBoost: Int? = null,
-    val semanticEmbeddingQuery: String? = null
+    val semanticEmbeddingQuery: String? = null,
+    val exactQuotedPhrases: List<String> = emptyList(),
+    val isStrictExactMode: Boolean = false,
+    val extractedIdentifiers: List<String> = emptyList()
 ) {
     val hasStructuredFilters: Boolean
         get() = personSlots.isNotEmpty() ||
@@ -67,7 +70,9 @@ data class ParsedQuery(
             mediaTypeHint != null ||
             yearFilter != null ||
             monthFilter != null ||
-            explicitlyRequestsScreenshots
+            dayDateFilter != null ||
+            explicitlyRequestsScreenshots ||
+            explicitlyExcludesScreenshots
 
     val hasSemanticTerms: Boolean
         get() = semanticTerms.isNotEmpty()
@@ -103,10 +108,45 @@ class QueryParser {
             )
         }
 
+        val exactQuotedPhrases = QUOTED_PHRASE_RE.findAll(trimmed)
+            .mapNotNull { m -> m.groupValues.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() } }
+            .distinct()
+            .toList()
+        val isStrictExactMode = exactQuotedPhrases.isNotEmpty()
+
         val tokens = tokenize(trimmed)
         val lowerTokens = tokens.map { it.lowercase() }
         val consumedIndices = mutableSetOf<Int>()
-        val activePeople = people.filter { !it.isIgnored }
+        val quotedTokenIndices = mutableSetOf<Int>()
+        for (phrase in exactQuotedPhrases) {
+            val pToks = tokenize(phrase).map { it.lowercase() }
+            if (pToks.isNotEmpty()) {
+                val start = findTokenSpan(lowerTokens, pToks, emptySet())
+                if (start >= 0) {
+                    for (k in start until start + pToks.size) quotedTokenIndices.add(k)
+                }
+            }
+        }
+
+        // Pre-extract structured single/multi-token identifiers (Aadhaar, PAN, Vehicle Plate, Phone, Invoice IDs)
+        // so embedded 4-digit chunks like "2024 5678 9012" are NEVER misparsed as yearFilter or dropped.
+        val idPreAnalysis = IdentifierQueryClassifier.analyze(trimmed)
+        val extractedIdentifiers = idPreAnalysis.identifierTokens
+        val protectedIdIndices = mutableSetOf<Int>()
+        for (spanText in idPreAnalysis.matchedSpans) {
+            val spanToks = tokenize(spanText).map { it.lowercase() }
+            if (spanToks.isNotEmpty()) {
+                val start = findTokenSpan(lowerTokens, spanToks, protectedIdIndices)
+                if (start >= 0) {
+                    for (k in start until start + spanToks.size) {
+                        protectedIdIndices.add(k)
+                        consumedIndices.add(k)
+                    }
+                }
+            }
+        }
+
+        val activePeople = people.filter { !it.isIgnored && !it.deleted && it.mergedIntoUuid == null }
 
         // Build normalized token-sequence alias -> list of matching PersonEntity (supports multi-word names like "Abhishek Kumar")
         val aliasTokensToPeople = mutableMapOf<List<String>, MutableList<PersonEntity>>()
@@ -166,14 +206,16 @@ class QueryParser {
                 if (i + spanLen > tokens.size) continue
                 if ((i until i + spanLen).any { it in consumedIndices }) continue
                 val spanLower = lowerTokens.subList(i, i + spanLen)
-                // Special care for single-token Hinglish "me" ("diwali me", "2024 me", "ayodhya me" = "in/during ...")
-                // Only treat "me" as Self at query start, after English prepositions/conjunctions, or right after another person.
-                if (spanLen == 1 && spanLower[0] == "me") {
+                // Positional disambiguation for Hinglish "me" / "mai" / "main":
+                // "wo thand mai chicken" or "diwali me" means "in/during", NOT Self!
+                // Only treat as Self at query start, after English/Hinglish self preceders ("with", "and", "aur"),
+                // or right after another person.
+                if (spanLen == 1 && spanLower[0] in POSITIONAL_SELF_AMBIGUOUS_WORDS) {
                     val prev = lowerTokens.getOrNull(i - 1)
-                    val isEnglishSelfContext = i == 0 ||
-                        prev in ENGLISH_ME_PRECEDERS ||
+                    val isSelfContext = i == 0 ||
+                        prev in SELF_CONTEXT_PRECEDERS ||
                         (i - 1) in personConsumedIndices
-                    if (!isEnglishSelfContext) continue
+                    if (!isSelfContext) continue
                 }
                 val matched = aliasTokensToPeople[spanLower]
                 if (!matched.isNullOrEmpty()) {
@@ -223,16 +265,65 @@ class QueryParser {
             i += if (matchedSpanLen > 0) matchedSpanLen else 1
         }
 
-        // 1b. Dynamic single-token fuzzy Person lookup against saved People DB (no hardcoded name lists)
+        val fuzzyPersonSuggestions = mutableListOf<QuerySuggestion>()
+
+        // 1b. Dynamic multi-word (2-token) fuzzy Person lookup (e.g. "Bharat Shrma" -> "Bharat Sharma")
+        // Skipped for tokens wrapped in strict quotes ("...").
+        for (idx in 0 until tokens.size - 1) {
+            if (idx in consumedIndices || (idx + 1) in consumedIndices) continue
+            if (idx in quotedTokenIndices || (idx + 1) in quotedTokenIndices) continue
+            val t0 = lowerTokens[idx]
+            val t1 = lowerTokens[idx + 1]
+            if (t0.length < 3 || t1.length < 3) continue
+            if (isReservedKeywordOrStopWord(t0) || isReservedKeywordOrStopWord(t1)) continue
+            val fuzzyMultiMatched = aliasTokensToPeople.entries
+                .filter { (seq, _) ->
+                    seq.size == 2 &&
+                        isFuzzyPersonTokenMatch(t0, seq[0]) &&
+                        isFuzzyPersonTokenMatch(t1, seq[1]) &&
+                        (t0 != seq[0] || t1 != seq[1])
+                }
+                .flatMap { it.value }
+                .distinctBy { it.id }
+            if (fuzzyMultiMatched.size == 1) {
+                val matched = fuzzyMultiMatched.first()
+                val isNegated = isNegatedPersonSpan(idx, 2)
+                val slotKey = if (isNegated) "exclude_person:${matched.id}" else "person:${matched.id}"
+                val label = matched.displayName ?: "${tokens[idx]} ${tokens[idx + 1]}"
+                val labelKey = if (isNegated) "exclude_person:${label.lowercase()}" else "person:${label.lowercase()}"
+                val categoryDropped = if (isNegated) "exclude_person" in droppedFilterKeys else "person" in droppedFilterKeys
+                if (slotKey !in droppedFilterKeys && labelKey !in droppedFilterKeys && !categoryDropped) {
+                    val targetList = if (isNegated) excludedPersonSlots else personSlots
+                    val seenKeys = if (isNegated) excludedSlotKeys else matchedSlotKeys
+                    if (slotKey !in seenKeys) {
+                        targetList.add(
+                            PersonSlot(
+                                label = label,
+                                matchedPersonIds = setOf(matched.id),
+                                isAmbiguousGroup = false,
+                                filterKey = slotKey,
+                                isFuzzyMatch = true
+                            )
+                        )
+                        seenKeys.add(slotKey)
+                    }
+                    consumedIndices.add(idx)
+                    consumedIndices.add(idx + 1)
+                    personConsumedIndices.add(idx)
+                    personConsumedIndices.add(idx + 1)
+                    fuzzyPersonSuggestions.add(QuerySuggestion("${tokens[idx]} ${tokens[idx + 1]}", label, "person"))
+                }
+            }
+        }
+
+        // 1c. Dynamic single-token fuzzy & Indian phonetic Person lookup against saved People DB
         for (idx in tokens.indices) {
-            if (idx in consumedIndices) continue
+            if (idx in consumedIndices || idx in quotedTokenIndices) continue
             val tok = lowerTokens[idx]
             if (tok.length < 4 || isReservedKeywordOrStopWord(tok)) continue
             val fuzzyMatchedPeople = aliasTokensToPeople.entries
                 .filter { (seq, _) ->
-                    seq.size == 1 && seq[0].length >= 4 &&
-                        kotlin.math.abs(seq[0].length - tok.length) <= 1 &&
-                        levenshtein(tok, seq[0]) == 1
+                    seq.size == 1 && seq[0].length >= 4 && isFuzzyPersonTokenMatch(tok, seq[0])
                 }
                 .flatMap { it.value }
                 .distinctBy { it.id }
@@ -260,6 +351,7 @@ class QueryParser {
                     }
                     consumedIndices.add(idx)
                     personConsumedIndices.add(idx)
+                    fuzzyPersonSuggestions.add(QuerySuggestion(tokens[idx], label, "person"))
                 }
             }
         }
@@ -392,7 +484,9 @@ class QueryParser {
                     val prevNeg = lowerTokens.getOrNull(idx - 1) in NEGATION_PREFIX_WORDS ||
                         lowerTokens.getOrNull(idx - 1) == "no"
                     if (prevNeg) {
-                        explicitlyExcludesScreenshots = true
+                        if ("no_screenshots" !in droppedFilterKeys) {
+                            explicitlyExcludesScreenshots = true
+                        }
                         consumedIndices.add(idx)
                         consumedIndices.add(idx - 1)
                     } else if ("screenshots" !in droppedFilterKeys) {
@@ -422,34 +516,34 @@ class QueryParser {
                     consumedIndices.add(idx + 1)
                     consumedIndices.add(idx + 2)
                 }
-                (tok == "last" && nextTok == "year") || ((tok == "pichle" || tok == "pichhle") && (nextTok == "saal" || nextTok == "sal")) -> {
+                (tok == "last" && nextTok == "year") || ((tok == "pichle" || tok == "pichhle" || tok == "पिछले") && (nextTok == "saal" || nextTok == "sal" || nextTok == "साल")) -> {
                     if ("year" !in droppedFilterKeys && yearFilter == null) {
                         yearFilter = refCal.get(Calendar.YEAR) - 1
                     }
                     consumedIndices.add(idx)
                     consumedIndices.add(idx + 1)
                 }
-                ((tok == "this" && nextTok == "year") || ((tok == "is" || tok == "iss") && (nextTok == "saal" || nextTok == "sal"))) -> {
+                ((tok == "this" && nextTok == "year") || ((tok == "is" || tok == "iss" || tok == "इस") && (nextTok == "saal" || nextTok == "sal" || nextTok == "साल"))) -> {
                     if ("year" !in droppedFilterKeys && yearFilter == null) {
                         yearFilter = refCal.get(Calendar.YEAR)
                     }
                     consumedIndices.add(idx)
                     consumedIndices.add(idx + 1)
                 }
-                (tok == "last" && nextTok == "month") || ((tok == "pichle" || tok == "pichhle") && (nextTok == "mahine" || nextTok == "mahina")) -> {
+                (tok == "last" && nextTok == "month") || ((tok == "pichle" || tok == "pichhle" || tok == "पिछले") && (nextTok == "mahine" || nextTok == "mahina" || nextTok == "महीने")) -> {
                     val cal = (refCal.clone() as Calendar).apply { add(Calendar.MONTH, -1) }
                     if ("year" !in droppedFilterKeys && yearFilter == null) yearFilter = cal.get(Calendar.YEAR)
                     if ("month" !in droppedFilterKeys && monthFilter == null) monthFilter = cal.get(Calendar.MONTH) + 1
                     consumedIndices.add(idx)
                     consumedIndices.add(idx + 1)
                 }
-                ((tok == "this" && nextTok == "month") || ((tok == "is" || tok == "iss") && (nextTok == "mahine" || nextTok == "mahina"))) -> {
+                ((tok == "this" && nextTok == "month") || ((tok == "is" || tok == "iss" || tok == "इस") && (nextTok == "mahine" || nextTok == "mahina" || nextTok == "महीने"))) -> {
                     if ("year" !in droppedFilterKeys && yearFilter == null) yearFilter = refCal.get(Calendar.YEAR)
                     if ("month" !in droppedFilterKeys && monthFilter == null) monthFilter = refCal.get(Calendar.MONTH) + 1
                     consumedIndices.add(idx)
                     consumedIndices.add(idx + 1)
                 }
-                tok in setOf("last", "pichli", "pichle", "pichhle") && nextTok in setOf("night", "raat") -> {
+                tok in setOf("last", "pichli", "pichle", "pichhle", "पिछली", "पिछले") && nextTok in setOf("night", "raat", "रात") -> {
                     val cal = (refCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
                     if ("day_date" !in droppedFilterKeys && dayDateFilter == null) {
                         dayDateFilter = formatCalendarYmd(cal)
@@ -457,20 +551,20 @@ class QueryParser {
                     }
                     consumedIndices.add(idx)
                 }
-                tok in setOf("last", "pichli", "pichle", "pichhle") && nextTok != null -> {
+                tok in setOf("last", "pichli", "pichle", "pichhle", "पिछली", "पिछले") && nextTok != null -> {
                     if ("year" !in droppedFilterKeys && softYearBoost == null) {
                         softYearBoost = refCal.get(Calendar.YEAR) - 1
                     }
                     consumedIndices.add(idx)
                 }
-                tok == "today" || tok == "aaj" -> {
+                tok == "today" || tok == "aaj" || tok == "आज" -> {
                     if ("day_date" !in droppedFilterKeys && dayDateFilter == null) {
                         dayDateFilter = formatCalendarYmd(refCal)
                         dayDateLabel = "Today"
                     }
                     consumedIndices.add(idx)
                 }
-                tok == "yesterday" || tok == "kal" -> {
+                tok == "yesterday" || tok == "kal" || tok == "कल" -> {
                     val cal = (refCal.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
                     if ("day_date" !in droppedFilterKeys && dayDateFilter == null) {
                         dayDateFilter = formatCalendarYmd(cal)
@@ -502,11 +596,21 @@ class QueryParser {
             }
         }
 
-        // 5. Remaining semantic terms + action expansion + non-silent phonetic/edit-distance suggestions
+        // 5. Remaining semantic terms + extracted structured IDs + action expansion + non-silent suggestions
         val semanticTerms = mutableListOf<String>()
         val expandedHints = mutableListOf<String>()
         val suggestions = mutableListOf<QuerySuggestion>()
         val seenSuggestions = mutableSetOf<String>()
+
+        for (sug in fuzzyPersonSuggestions) {
+            if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
+                suggestions.add(sug)
+            }
+        }
+        // Preserve full normalized identifiers cleanly as primary semantic terms
+        for (idCode in extractedIdentifiers) {
+            semanticTerms.add(idCode)
+        }
 
         val placeCandidates = sortedPlaces.map { it to it.lowercase() }
 
@@ -522,34 +626,37 @@ class QueryParser {
             }
 
             semanticTerms.add(rawTok)
-            RelationshipRules.ACTION_SYNONYMS[lowerTok]?.let { expandedHints.addAll(it) }
-
-            suggestFuzzyMatch(rawTok, candidateNamesForFuzzy, "person")?.let { sug ->
-                if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
-                    suggestions.add(sug)
+            if (!isStrictExactMode || idx !in quotedTokenIndices) {
+                RelationshipRules.ACTION_SYNONYMS[lowerTok]?.let { expandedHints.addAll(it) }
+                suggestFuzzyMatch(rawTok, candidateNamesForFuzzy, "person")?.let { sug ->
+                    if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
+                        suggestions.add(sug)
+                    }
                 }
-            }
-            suggestFuzzyMatch(rawTok, placeCandidates, "place")?.let { sug ->
-                if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
-                    suggestions.add(sug)
+                suggestFuzzyMatch(rawTok, placeCandidates, "place")?.let { sug ->
+                    if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
+                        suggestions.add(sug)
+                    }
                 }
             }
         }
 
         // Also check 2-word phonetic splits (e.g. voice mishearing "Cab here" -> "Kabir", "I owe diya" -> "Ayodhya")
-        for (idx in 0 until tokens.size - 1) {
-            if (idx in consumedIndices && (idx + 1) in consumedIndices) continue
-            val combinedRaw = "${tokens[idx]} ${tokens[idx + 1]}"
-            val combinedCompact = "${lowerTokens[idx]}${lowerTokens[idx + 1]}"
-            if (combinedCompact.length >= 4) {
-                suggestFuzzyMatch(combinedRaw, candidateNamesForFuzzy, "person", compactOverride = combinedCompact)?.let { sug ->
-                    if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
-                        suggestions.add(sug)
+        if (!isStrictExactMode) {
+            for (idx in 0 until tokens.size - 1) {
+                if (idx in consumedIndices && (idx + 1) in consumedIndices) continue
+                val combinedRaw = "${tokens[idx]} ${tokens[idx + 1]}"
+                val combinedCompact = "${lowerTokens[idx]}${lowerTokens[idx + 1]}"
+                if (combinedCompact.length >= 4) {
+                    suggestFuzzyMatch(combinedRaw, candidateNamesForFuzzy, "person", compactOverride = combinedCompact)?.let { sug ->
+                        if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
+                            suggestions.add(sug)
+                        }
                     }
-                }
-                suggestFuzzyMatch(combinedRaw, placeCandidates, "place", compactOverride = combinedCompact)?.let { sug ->
-                    if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
-                        suggestions.add(sug)
+                    suggestFuzzyMatch(combinedRaw, placeCandidates, "place", compactOverride = combinedCompact)?.let { sug ->
+                        if (seenSuggestions.add("${sug.originalToken}->${sug.suggestedText.lowercase()}")) {
+                            suggestions.add(sug)
+                        }
                     }
                 }
             }
@@ -584,7 +691,10 @@ class QueryParser {
             dayDateLabel = dayDateLabel,
             explicitlyExcludesScreenshots = explicitlyExcludesScreenshots,
             softYearBoost = softYearBoost,
-            semanticEmbeddingQuery = semanticEmbQuery
+            semanticEmbeddingQuery = semanticEmbQuery,
+            exactQuotedPhrases = exactQuotedPhrases,
+            isStrictExactMode = isStrictExactMode,
+            extractedIdentifiers = extractedIdentifiers
         )
     }
 
@@ -595,7 +705,7 @@ class QueryParser {
         knownPlaces: List<String>,
         droppedFilterKeys: Set<String> = emptySet()
     ): ParsedQuery {
-        val activePeople = people.filter { !it.isIgnored }
+        val activePeople = people.filter { !it.isIgnored && !it.deleted && it.mergedIntoUuid == null }
         val mergedSlots = base.personSlots.toMutableList()
         val existingSlotKeys = mergedSlots.map { it.filterKey }.toMutableSet()
 
@@ -603,7 +713,7 @@ class QueryParser {
             val rawTokensLower = tokenize(base.rawQuery).map { it.lowercase() }
             val hasEnglishSelfToken = rawTokensLower.indices.any { idx ->
                 val t = rawTokensLower[idx]
-                t == "i" || t == "myself" || (t == "me" && (idx == 0 || rawTokensLower.getOrNull(idx - 1) in ENGLISH_ME_PRECEDERS))
+                t == "i" || t == "myself" || (t in POSITIONAL_SELF_AMBIGUOUS_WORDS && (idx == 0 || rawTokensLower.getOrNull(idx - 1) in SELF_CONTEXT_PRECEDERS))
             }
             for (hint in rewrite.peopleHints.map { it.trim() }.filter { it.isNotBlank() }) {
                 val hintLower = hint.lowercase()
@@ -829,9 +939,13 @@ class QueryParser {
     }
 
     companion object {
-        private val ENGLISH_ME_PRECEDERS = setOf(
-            "with", "and", "or", "of", "for", "by", "to", "from", "near", "beside",
-            "only", "just", "featuring", "showing", "about", "like", "plus", "not", "without", "behind", "around"
+        private val QUOTED_PHRASE_RE = Regex(""""([^"]{2,80})"""")
+
+        private val POSITIONAL_SELF_AMBIGUOUS_WORDS = setOf("me", "mai", "main")
+
+        private val SELF_CONTEXT_PRECEDERS = setOf(
+            "with", "and", "aur", "और", "or", "of", "for", "by", "to", "from", "near", "beside",
+            "only", "just", "sirf", "featuring", "showing", "about", "like", "plus", "not", "without", "behind", "around"
         )
 
         private val NEGATION_PREFIX_WORDS = setOf(
@@ -840,16 +954,66 @@ class QueryParser {
 
         private val RELATIVE_TIME_WORDS = setOf(
             "last", "this", "year", "years", "month", "months", "today", "yesterday",
-            "aaj", "kal", "pichle", "pichhle", "pichli", "iss", "saal", "sal", "mahine", "mahina", "ago", "pehle", "pahle"
+            "aaj", "kal", "आज", "कल", "pichle", "pichhle", "pichli", "पिछले", "पिछली",
+            "iss", "इस", "saal", "sal", "साल", "mahine", "mahina", "महीने", "ago", "pehle", "pahle"
         )
 
         private val HINDI_SMALL_NUMBERS = mapOf(
-            "ek" to 1, "one" to 1,
-            "do" to 2, "two" to 2,
-            "teen" to 3, "three" to 3,
-            "chaar" to 4, "char" to 4, "four" to 4,
-            "paanch" to 5, "panch" to 5, "five" to 5
+            "ek" to 1, "one" to 1, "एक" to 1,
+            "do" to 2, "two" to 2, "दो" to 2,
+            "teen" to 3, "three" to 3, "तीन" to 3,
+            "chaar" to 4, "char" to 4, "four" to 4, "चार" to 4,
+            "paanch" to 5, "panch" to 5, "five" to 5, "पांच" to 5
         )
+
+        /**
+         * Indian phonetic canonical key for name matching (handles vowel doubling and aspirated
+         * consonant variants like Bhaarat/Bharat, Sweta/Shweta, Abishek/Abhishek, Puja/Pooja,
+         * Dipak/Deepak, Kabita/Kavita, Prasant/Prashant, Sorabh/Saurabh).
+         */
+        fun indianPhoneticKey(raw: String): String {
+            val s = raw.lowercase(Locale.US)
+                .replace("sh", "s")
+                .replace("bh", "b")
+                .replace("ph", "f")
+                .replace("kh", "k")
+                .replace("gh", "g")
+                .replace("dh", "d")
+                .replace("th", "t")
+                .replace("jh", "j")
+                .replace("ch", "c")
+                .replace("aa", "a")
+                .replace("ee", "i")
+                .replace("oo", "u")
+                .replace("au", "o")
+                .replace("ou", "o")
+                .replace("v", "w")
+                .replace("k", "c")
+                .replace("z", "s")
+            val sb = StringBuilder(s.length)
+            var prev = '\u0000'
+            for (ch in s) {
+                if (ch != prev) {
+                    sb.append(ch)
+                    prev = ch
+                }
+            }
+            return sb.toString()
+        }
+
+        internal fun isFuzzyPersonTokenMatch(queryTok: String, candidateTok: String): Boolean {
+            if (queryTok == candidateTok) return true
+            if (queryTok.length < 3 || candidateTok.length < 3) return false
+            val lenDiff = kotlin.math.abs(queryTok.length - candidateTok.length)
+            if (lenDiff <= 1 && levenshtein(queryTok, candidateTok) <= 1) return true
+            if (queryTok.length >= 4 && candidateTok.length >= 4 && lenDiff <= 2) {
+                val dist = levenshtein(queryTok, candidateTok)
+                if (dist <= 2 && indianPhoneticKey(queryTok) == indianPhoneticKey(candidateTok)) {
+                    return true
+                }
+            }
+            return false
+        }
 
         private val PLACE_PREFIX_TOKENS = setOf(
             "new", "old", "north", "south", "east", "west", "greater", "navi", "san", "los", "las", "st", "saint"

@@ -1,9 +1,12 @@
 package com.example.media
 
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.speech.SpeechRecognizer
 import androidx.annotation.OptIn
 import androidx.core.content.FileProvider
@@ -161,8 +164,10 @@ class MediaClipExporter(private val context: Context) {
 
                 cont.invokeOnCancellation {
                     activeExportPaths.remove(outFile.absolutePath)
-                    transformer.cancel()
-                    outFile.delete()
+                    Handler(Looper.getMainLooper()).post {
+                        runCatching { transformer.cancel() }
+                        runCatching { outFile.delete() }
+                    }
                 }
                 try {
                     transformer.start(editedItem, outFile.absolutePath)
@@ -185,6 +190,7 @@ class MediaClipExporter(private val context: Context) {
         return Intent(Intent.ACTION_SEND).apply {
             type = mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("Shared clip", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

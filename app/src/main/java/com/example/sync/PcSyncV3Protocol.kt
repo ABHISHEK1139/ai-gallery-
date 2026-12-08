@@ -44,7 +44,8 @@ data class PcHandshakeCapabilities(
     val supportsV3Plan: Boolean = true,
     val availableModels: Map<String, Boolean>? = null,
     val batchResumed: Boolean = false,
-    val batchState: String = "uploading"
+    val batchState: String = "uploading",
+    val pcSelfHealingSummary: String? = null
 )
 
 data class PcPlanItemResult(
@@ -104,6 +105,7 @@ object PcSyncV3Protocol {
         val mediaSched = json.optJSONObject("media_scheduling")
         val uploadBuf = json.optJSONObject("upload_buffer")
         val identitySync = json.optJSONObject("identity_sync")
+        val selfHealing = json.optJSONObject("self_healing")
 
         val serverMaxChunk = json.optInt("max_chunk_bytes", DEFAULT_CHUNK_BYTES)
             .coerceIn(MIN_CHUNK_BYTES, 8 * 1024 * 1024)
@@ -130,6 +132,21 @@ object PcSyncV3Protocol {
             "identity_decisions_v1" in capSet ||
             identitySync != null
         val supportsV3Plan = proto >= 3 || "stage_history_v1" in capSet
+
+        val healSummary = selfHealing?.let { sh ->
+            val dbHealth = sh.optString("db_health", "ok")
+            val recoveredTasks = sh.optInt("recovered_tasks", 0)
+            val recoveredBatches = sh.optInt("recovered_batches", 0)
+            val gpuFallbacks = sh.optInt("gpu_fallbacks", 0)
+            val reapedBatches = sh.optInt("reaped_batches", 0)
+            val bits = mutableListOf<String>()
+            if (dbHealth != "ok") bits.add("DB $dbHealth")
+            if (recoveredTasks > 0) bits.add("$recoveredTasks task(s) recovered")
+            if (recoveredBatches > 0) bits.add("$recoveredBatches batch(es) resumed")
+            if (gpuFallbacks > 0) bits.add("$gpuFallbacks CPU fallback(s)")
+            if (reapedBatches > 0) bits.add("$reapedBatches expired batch(es) cleaned")
+            if (bits.isNotEmpty()) "PC self-healed: ${bits.joinToString(" · ")}" else "PC healthy"
+        }
 
         return PcHandshakeCapabilities(
             protocolVersion = proto,
@@ -161,7 +178,8 @@ object PcSyncV3Protocol {
             supportsV3Plan = supportsV3Plan,
             availableModels = availableModels,
             batchResumed = json.optBoolean("resumed", false),
-            batchState = json.optString("state", "uploading")
+            batchState = json.optString("state", "uploading"),
+            pcSelfHealingSummary = healSummary
         )
     }
 

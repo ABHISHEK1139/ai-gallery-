@@ -67,8 +67,10 @@ class StageRunner:
         self._worker = None
         self._pool = {}
         self._pool_lock = threading.Lock()
-        self._gpu_lock = threading.Lock()
+        self._gpu_lock = threading.RLock()
         self._vram_tier_cached = None
+        self.gpu_fallback_count = 0
+        self.worker_respawn_count = 0
 
     def provenance(self, stage, input_kind, dependencies, metadata):
         revisions = {
@@ -268,8 +270,25 @@ class StageRunner:
             time.sleep(0.02)
         return self._response(response_path)
 
+    @staticmethod
+    def _is_gpu_oom_or_driver_error(exc):
+        msg = str(exc or "").lower()
+        return any(
+            marker in msg
+            for marker in (
+                "out of memory",
+                "cuda oom",
+                "cuda error",
+                "cublas",
+                "cudnn",
+                "gpu memory",
+                "hip out of memory",
+            )
+        )
+
     def run_in_pool(self, stage, request, scratch, keep_caption_resident=False, config_overrides=None):
         gpu_ctx = self._gpu_lock if stage in GPU_POOL_STAGES else contextlib.nullcontext()
+        effective_overrides = dict(config_overrides) if config_overrides else None
         with gpu_ctx:
             for attempt in range(2):
                 process, _, stage_lock, _ = self._ensure_pool_worker(stage)
@@ -283,7 +302,7 @@ class StageRunner:
                             request,
                             scratch,
                             keep_caption_resident=keep_caption_resident,
-                            config_overrides=config_overrides,
+                            config_overrides=effective_overrides,
                         )
                         vram_after = query_free_vram_mib() if stage in GPU_POOL_STAGES else None
                         emit_event(
@@ -296,10 +315,30 @@ class StageRunner:
                         )
                         return out
                 except _PooledWorkerDeadError as exc:
+                    self.worker_respawn_count += 1
                     emit_event("worker_dead_retry", pool_stage=stage, attempt=attempt + 1, error=str(exc))
                     self.release_stage(stage)
                     if attempt == 1:
                         raise RuntimeError(str(exc)) from exc
+                except RuntimeError as exc:
+                    if attempt == 0 and stage in GPU_POOL_STAGES and self._is_gpu_oom_or_driver_error(exc):
+                        self.gpu_fallback_count += 1
+                        emit_event(
+                            "gpu_oom_cpu_fallback",
+                            level="WARNING",
+                            pool_stage=stage,
+                            error=str(exc)[:300],
+                        )
+                        self.release_stage(stage)
+                        effective_overrides = dict(effective_overrides or {})
+                        if stage == "embedding":
+                            effective_overrides["embedding_device"] = "cpu"
+                        elif stage == "speech":
+                            effective_overrides["speech_device"] = "cpu"
+                        elif stage == "ocr_gpu":
+                            effective_overrides["ocr_device"] = "cpu"
+                        continue
+                    raise
 
     def run(self, stage, request, scratch):
         if self._worker is not None:

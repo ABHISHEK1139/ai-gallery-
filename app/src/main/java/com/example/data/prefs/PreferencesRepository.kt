@@ -59,6 +59,7 @@ class PreferencesRepository(private val context: Context) {
         val CONNECTED_FOLDER_URIS = stringSetPreferencesKey("connected_folder_uris")
         val RECENT_SEARCHES_JSON = stringPreferencesKey("recent_searches_json")
         val PENDING_DELETED_HASHES = stringSetPreferencesKey("pending_deleted_file_hashes")
+        val MEDIA_AUTO_RETRY_JSON = stringPreferencesKey("media_auto_retry_json")
     }
 
     val preferences: Flow<UserPreferences> = context.galleryDataStore.data.map { prefs ->
@@ -202,6 +203,74 @@ class PreferencesRepository(private val context: Context) {
 
     suspend fun getPendingDeletedHashes(): Set<String> {
         return context.galleryDataStore.data.first()[Keys.PENDING_DELETED_HASHES] ?: emptySet()
+    }
+
+    /**
+     * Reads per-file bounded auto-retry states (`fileHash -> (attempts, lastRetryMs)`) used by
+     * background self-healing to retry transient failed items with safe exponential backoff
+     * while quarantining persistently unreadable files after [MAX_AUTO_RETRIES].
+     */
+    suspend fun getMediaAutoRetryStates(): Map<String, Pair<Int, Long>> {
+        val raw = context.galleryDataStore.data.first()[Keys.MEDIA_AUTO_RETRY_JSON] ?: return emptyMap()
+        return parseAutoRetryMap(raw)
+    }
+
+    suspend fun recordMediaAutoRetryAttempt(hashes: Collection<String>, nowMs: Long = System.currentTimeMillis()) {
+        val clean = hashes.map { it.trim().lowercase() }.filter { it.isNotBlank() }
+        if (clean.isEmpty()) return
+        context.galleryDataStore.edit { prefs ->
+            val map = parseAutoRetryMap(prefs[Keys.MEDIA_AUTO_RETRY_JSON]).toMutableMap()
+            for (h in clean) {
+                val prev = map[h]?.first ?: 0
+                map[h] = (prev + 1) to nowMs
+            }
+            prefs[Keys.MEDIA_AUTO_RETRY_JSON] = encodeAutoRetryMap(map)
+        }
+    }
+
+    suspend fun clearMediaAutoRetryStates(hashes: Collection<String>? = null) {
+        context.galleryDataStore.edit { prefs ->
+            if (hashes == null) {
+                prefs.remove(Keys.MEDIA_AUTO_RETRY_JSON)
+            } else {
+                val removeSet = hashes.map { it.trim().lowercase() }.toSet()
+                val map = parseAutoRetryMap(prefs[Keys.MEDIA_AUTO_RETRY_JSON]).toMutableMap()
+                removeSet.forEach { map.remove(it) }
+                if (map.isEmpty()) prefs.remove(Keys.MEDIA_AUTO_RETRY_JSON)
+                else prefs[Keys.MEDIA_AUTO_RETRY_JSON] = encodeAutoRetryMap(map)
+            }
+        }
+    }
+
+    private fun parseAutoRetryMap(raw: String?): Map<String, Pair<Int, Long>> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return try {
+            val obj = org.json.JSONObject(raw)
+            val out = LinkedHashMap<String, Pair<Int, Long>>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val entry = obj.optJSONObject(k) ?: continue
+                val attempts = entry.optInt("a", 0).coerceAtLeast(0)
+                val lastMs = entry.optLong("t", 0L).coerceAtLeast(0L)
+                if (attempts > 0) out[k] = attempts to lastMs
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    private fun encodeAutoRetryMap(map: Map<String, Pair<Int, Long>>): String {
+        val obj = org.json.JSONObject()
+        // Keep map bounded to the 500 most recent entries so preferences stay compact.
+        map.entries.sortedByDescending { it.value.second }.take(500).forEach { (k, v) ->
+            obj.put(k, org.json.JSONObject().apply {
+                put("a", v.first)
+                put("t", v.second)
+            })
+        }
+        return obj.toString()
     }
 
     private fun parseRecentSearches(raw: String?): List<String> {

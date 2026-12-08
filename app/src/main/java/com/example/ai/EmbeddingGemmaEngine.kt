@@ -11,7 +11,10 @@ import com.google.ai.edge.litertlm.EmbeddingEngineConfig
 import com.google.ai.edge.litertlm.InputData
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -160,6 +163,25 @@ class EmbeddingGemmaEngine(private val context: Context) {
     }
 
     /**
+     * Deletes orphaned `.part` / `.prev` staging files left behind by killed downloads
+     * whenever no download is actively running.
+     */
+    fun cleanupStalePartialDownloads(
+        maxAgeMs: Long = 2L * 60 * 60 * 1000L,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int {
+        if (_status.value.isDownloading || downloadMutex.isLocked) return 0
+        var removed = 0
+        modelDirectory.listFiles()?.forEach { f ->
+            val isStaging = f.name.endsWith(".part") || f.name.endsWith(".prev") || f.name.endsWith(".tmp")
+            if (isStaging && f.isFile && (nowMs - f.lastModified()) >= maxAgeMs) {
+                if (f.delete()) removed++
+            }
+        }
+        return removed
+    }
+
+    /**
      * Downloads `embeddinggemma-2-text-270m.litertlm` (~165 MB, text-only tower in the exact same
      * 768D vector space as the PC's multimodal EmbeddingGemma 2) once strictly from Google's official
      * AI Edge repository into app-private storage (`filesDir/models/`) with exact-host HTTPS redirect
@@ -239,6 +261,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
                         FileOutputStream(partFile).use { output ->
                             var read = input.read(buffer)
                             while (read != -1) {
+                                currentCoroutineContext().ensureActive()
                                 downloaded += read
                                 if (downloaded > MAX_MODEL_BYTES) {
                                     throw SecurityException("Downloaded pack exceeded maximum allowed size.")
@@ -493,15 +516,16 @@ class EmbeddingGemmaEngine(private val context: Context) {
         }
     }
 
-    private fun executeValidatedDownload(
+    private suspend fun executeValidatedDownload(
         initialUrl: String,
-        consume: (response: Response, linkedSha256: String?, linkedSizeBytes: Long?) -> Unit
+        consume: suspend (response: Response, linkedSha256: String?, linkedSizeBytes: Long?) -> Unit
     ) {
         var currentUrl = initialUrl
         var capturedLinkedSha256: String? = null
         var capturedLinkedSize: Long? = null
 
         for (hop in 0..MAX_REDIRECT_HOPS) {
+            currentCoroutineContext().ensureActive()
             val allowed = if (hop == 0) {
                 isOfficialGoogleModelUrl(currentUrl)
             } else {
@@ -517,39 +541,47 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 .header("User-Agent", "AI-Gallery-Android/2.0")
                 .header("Accept", "*/*")
                 .build()
-            downloadHttpClient.newCall(request).execute().use { response ->
-                // Hugging Face exposes the canonical Git-LFS SHA-256 in X-Linked-Etag (on the 302 or 200 from huggingface.co).
-                // Never treat a CDN/XetHub ETag header as SHA-256 because XetHub uses 64-hex Merkle/CAS hashes.
-                if (currentHost == "huggingface.co" || currentHost == "hf.co") {
-                    extractLinkedSha256Header(response.header("X-Linked-Etag"))?.let { sha ->
-                        if (capturedLinkedSha256 == null) capturedLinkedSha256 = sha
+            val call = downloadHttpClient.newCall(request)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) call.cancel()
+            }
+            try {
+                call.execute().use { response ->
+                    // Hugging Face exposes the canonical Git-LFS SHA-256 in X-Linked-Etag (on the 302 or 200 from huggingface.co).
+                    // Never treat a CDN/XetHub ETag header as SHA-256 because XetHub uses 64-hex Merkle/CAS hashes.
+                    if (currentHost == "huggingface.co" || currentHost == "hf.co") {
+                        extractLinkedSha256Header(response.header("X-Linked-Etag"))?.let { sha ->
+                            if (capturedLinkedSha256 == null) capturedLinkedSha256 = sha
+                        }
+                        response.header("X-Linked-Size")?.trim()?.toLongOrNull()?.takeIf { it > 0L }?.let { sz ->
+                            if (capturedLinkedSize == null) capturedLinkedSize = sz
+                        }
                     }
-                    response.header("X-Linked-Size")?.trim()?.toLongOrNull()?.takeIf { it > 0L }?.let { sz ->
-                        if (capturedLinkedSize == null) capturedLinkedSize = sz
+                    if (response.code in 300..399) {
+                        val location = response.header("Location")?.trim()
+                            ?: throw IllegalStateException("Redirect missing Location header.")
+                        currentUrl = try {
+                            URI(currentUrl).resolve(location).toString()
+                        } catch (_: Exception) {
+                            throw SecurityException("Invalid redirect target.")
+                        }
+                        if (hop == MAX_REDIRECT_HOPS) {
+                            throw IllegalStateException("Too many redirects while downloading model pack.")
+                        }
+                    } else if (!response.isSuccessful) {
+                        val hint = when (response.code) {
+                            401, 403 -> "Access denied (HTTP ${response.code}). Check network/proxy or repository access."
+                            404 -> "Model file not found at official source (HTTP 404)."
+                            else -> "Official download failed (HTTP ${response.code}). Check Wi-Fi and try again."
+                        }
+                        throw IllegalStateException(hint)
+                    } else {
+                        consume(response, capturedLinkedSha256, capturedLinkedSize)
+                        return
                     }
                 }
-                if (response.code in 300..399) {
-                    val location = response.header("Location")?.trim()
-                        ?: throw IllegalStateException("Redirect missing Location header.")
-                    currentUrl = try {
-                        URI(currentUrl).resolve(location).toString()
-                    } catch (_: Exception) {
-                        throw SecurityException("Invalid redirect target.")
-                    }
-                    if (hop == MAX_REDIRECT_HOPS) {
-                        throw IllegalStateException("Too many redirects while downloading model pack.")
-                    }
-                } else if (!response.isSuccessful) {
-                    val hint = when (response.code) {
-                        401, 403 -> "Access denied (HTTP ${response.code}). Check network/proxy or repository access."
-                        404 -> "Model file not found at official source (HTTP 404)."
-                        else -> "Official download failed (HTTP ${response.code}). Check Wi-Fi and try again."
-                    }
-                    throw IllegalStateException(hint)
-                } else {
-                    consume(response, capturedLinkedSha256, capturedLinkedSize)
-                    return
-                }
+            } finally {
+                cancelHandle?.dispose()
             }
         }
     }

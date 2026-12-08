@@ -844,3 +844,214 @@ def test_reap_expired_batches_preserves_old_queued_batch_and_stage_worker_guards
     assert out["ocr"] == []
 
 
+def test_stage_runner_gpu_lock_is_reentrant_for_ocr_burst(tmp_path):
+    runner = StageRunner("python", tmp_path, {"ocr_gpu_burst": True})
+    acquired_nested = {"ok": False}
+
+    def run_nested():
+        with runner._gpu_lock:
+            with runner._gpu_lock:
+                acquired_nested["ok"] = True
+
+    t = threading.Thread(target=run_nested, daemon=True)
+    t.start()
+    t.join(timeout=2.0)
+    assert not t.is_alive(), "StageRunner._gpu_lock deadlocked on reentrant acquisition"
+    assert acquired_nested["ok"] is True
+
+
+def test_sweep_batch_cleanup_files_reclaims_revoked_bytes_when_uploads_idle(pc, tmp_path):
+    revoked_file = pc.TEMP_UPLOADS_DIR / "revoked_during_upload.bin"
+    revoked_file.parent.mkdir(parents=True, exist_ok=True)
+    revoked_file.write_bytes(b"x" * 1024)
+
+    batch = {
+        "member_id": "m1",
+        "state": "uploading",
+        "active_uploads": 1,
+        "total_batch_bytes": 1024,
+        "files": {},
+        "cleanup_files": {
+            "a" * 64: {"path": str(revoked_file), "bytes_received": 1024},
+        },
+    }
+
+    # While another upload is still active, sweep must defer deletion
+    assert pc._sweep_batch_cleanup_files_locked(batch) == 0
+    assert revoked_file.exists()
+    assert batch["total_batch_bytes"] == 1024
+
+    # Once active_uploads reaches 0, sweep unlinks and frees reserved bytes immediately
+    batch["active_uploads"] = 0
+    assert pc._sweep_batch_cleanup_files_locked(batch) == 1
+    assert not revoked_file.exists()
+    assert batch["cleanup_files"] == {}
+    assert batch["total_batch_bytes"] == 0
+
+
+def test_ingest_faces_reanalysis_deduplicates_face_ref_cache(store):
+    file_hash = "b" * 64
+    store.authorize("lib1", file_hash, {})
+    gen = store.generation("lib1", file_hash)
+    vec = [1.0, 0.0, 0.0, 0.0]
+
+    first = store.ingest_faces(
+        "lib1",
+        file_hash,
+        "arcface-v1",
+        [{"bbox_norm": [0.1, 0.1, 0.4, 0.4], "signature": list(vec), "confidence": 0.99, "quality_score": 0.9}],
+        gen,
+    )
+    second = store.ingest_faces(
+        "lib1",
+        file_hash,
+        "arcface-v1",
+        [{"bbox_norm": [0.1, 0.1, 0.4, 0.4], "signature": list(vec), "confidence": 0.99, "quality_score": 0.9}],
+        gen,
+    )
+    assert len(first) == 1 and len(second) == 1
+    assert first[0]["observation_id"] == second[0]["observation_id"]
+    cached = store._face_ref_cache[("lib1", "arcface-v1")]
+    obs_ids = [rid for _pc_id, _vec, rid, _h in cached]
+    assert len(obs_ids) == len(set(obs_ids)) == 1
+
+
+def test_store_apply_edits_invalid_bbox_norm_json_raises_value_error(store):
+    with pytest.raises(ValueError, match="Invalid bbox_norm_json"):
+        store.apply_edits(
+            "lib1",
+            decisions=[{
+                "correction_uuid": "corr_bad_json",
+                "bbox_norm_json": "{not valid json",
+                "action": "assign",
+                "edit_revision": 1,
+            }],
+        )
+
+
+def test_store_search_handles_nul_bytes_and_long_queries(store):
+    file_hash = "c" * 64
+    store.authorize("lib1", file_hash, {})
+    gen = store.generation("lib1", file_hash)
+    store.index_text("lib1", file_hash, {"stage_results": {"captions": {"captions": [{"text": "sunny beach vacation"}]}}}, gen)
+
+    assert len(store.search("lib1", "sunny\x00 beach")) == 1
+    long_query = " ".join(f"term{i}" for i in range(60))
+    assert isinstance(store.search("lib1", long_query), list)
+
+
+def test_api_save_settings_accepts_null_ocr_gpu_python(pc):
+    with TestClient(pc.dashboard_app) as client:
+        res = client.post(
+            "/api/settings",
+            headers={"X-Dashboard-Token": pc.DASHBOARD_TOKEN},
+            json={
+                "caption_backend": "llamacpp",
+                "caption_endpoint": "http://127.0.0.1:8080/v1/chat/completions",
+                "ocr_gpu_python": None,
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["ok"] is True
+
+
+def test_reap_expired_batches_evicts_delta_bytes_cache(pc):
+    member = pc.MEMBER_STORE.create_member("Phone")
+    bid = "b_expired_cache_leak"
+    with pc.BATCHES_LOCK:
+        pc.BATCHES[bid] = {
+            "member_id": member["member_id"],
+            "state": "acked",
+            "files": {},
+            "created_at": 1.0,
+            "updated_at": 1.0,
+        }
+        pc.DELTA_BYTES_CACHE[bid] = b"{}"
+
+    pc.reap_expired_batches(max_age_sec=10)
+    assert bid not in pc.BATCHES
+    assert bid not in pc.DELTA_BYTES_CACHE
+
+
+def test_ensure_tls_cert_renews_expired_certificate(pc, tmp_path):
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    expired_cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Expired PC")]))
+        .issuer_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Expired PC")]))
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now_utc - datetime.timedelta(days=400))
+        .not_valid_after(now_utc - datetime.timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    old_fp = expired_cert.fingerprint(hashes.SHA256()).hex().lower()
+    pc.KEY_FILE.write_bytes(
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption())
+    )
+    pc.CERT_FILE.write_bytes(expired_cert.public_bytes(serialization.Encoding.PEM))
+
+    new_fp = pc.ensure_tls_cert("127.0.0.1")
+    assert new_fp != old_fp
+    reloaded = x509.load_pem_x509_certificate(pc.CERT_FILE.read_bytes())
+    not_after = getattr(reloaded, "not_valid_after_utc", reloaded.not_valid_after.replace(tzinfo=datetime.timezone.utc))
+    assert (not_after - now_utc).days > 3000
+
+
+def test_store_check_and_repair_database_runs_quick_check_and_wal(store):
+    health = store.check_and_repair_database()
+    assert health["db_health"] == "ok"
+    assert health["quick_check"] == "ok"
+    assert health["wal_checkpointed"] is True
+
+
+def test_stage_runner_gpu_oom_falls_back_to_cpu_automatically(tmp_path):
+    runner = StageRunner(python="python", models_dir=tmp_path, config={"embedding_device": "cuda"})
+    calls = []
+
+    def fake_ensure(stage):
+        return (SimpleNamespace(), tmp_path, threading.Lock(), None)
+
+    def fake_run_on_process(stage, process, request, scratch, keep_caption_resident=False, config_overrides=None):
+        calls.append(dict(config_overrides or {}))
+        if len(calls) == 1:
+            raise RuntimeError("CUDA out of memory while allocating tensor")
+        return {"vectors": [[0.1, 0.2]], "device": "cpu"}
+
+    with patch.object(runner, "_ensure_pool_worker", side_effect=fake_ensure), \
+            patch.object(runner, "_run_on_process", side_effect=fake_run_on_process), \
+            patch.object(runner, "release_stage") as mock_release:
+        res = runner.run_in_pool("embedding", {"file": "a.jpg"}, tmp_path)
+
+    assert res["device"] == "cpu"
+    assert len(calls) == 2
+    assert calls[1].get("embedding_device") == "cpu"
+    assert runner.gpu_fallback_count == 1
+    mock_release.assert_called_once_with("embedding")
+
+
+def test_handshake_and_dashboard_expose_self_healing_snapshot(pc):
+    member = pc.MEMBER_STORE.create_member("Phone")
+    headers = {"Authorization": "Bearer " + member["token"]}
+    with TestClient(pc.sync_app) as sync_client:
+        hs = sync_client.post("/sync/handshake", headers=headers, json={"batch_id": "probe_heal_1", "protocol_version": 3})
+        assert hs.status_code == 200
+        body = hs.json()
+        assert "self_healing" in body
+        assert body["self_healing"]["db_health"] == "ok"
+        assert "recovered_tasks" in body["self_healing"]
+        assert "gpu_fallbacks" in body["self_healing"]
+
+    with TestClient(pc.ui_app) as ui_client:
+        dash = ui_client.get("/api/dashboard", headers={"X-Admin-Token": pc.DASHBOARD_TOKEN})
+        assert dash.status_code == 200
+        assert "self_healing" in dash.json()
+
+

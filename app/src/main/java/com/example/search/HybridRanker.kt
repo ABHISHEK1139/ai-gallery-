@@ -99,6 +99,20 @@ class HybridRanker(
     internal fun cachedVectorCount(): Int =
         packedVectorCache?.let { it.packedCount + it.nonStandardRows.size } ?: 0
 
+    private fun getCachedResponse(key: SearchCacheKey): SearchResponse? =
+        synchronized(resultCache) { resultCache[key] }
+
+    private fun putCachedResponse(key: SearchCacheKey, response: SearchResponse) {
+        synchronized(resultCache) { resultCache[key] = response }
+    }
+
+    private fun getCachedQueryVector(key: String): FloatArray? =
+        synchronized(queryVectorCache) { queryVectorCache[key] }
+
+    private fun putCachedQueryVector(key: String, vector: FloatArray) {
+        synchronized(queryVectorCache) { queryVectorCache[key] = vector }
+    }
+
     suspend fun search(
         rawQuery: String,
         includeScreenshots: Boolean = false,
@@ -118,10 +132,8 @@ class HybridRanker(
         )
 
         if (trimmed.isNotEmpty()) {
-            synchronized(resultCache) {
-                resultCache[cacheKey]?.let { cached ->
-                    return@withContext cached
-                }
+            getCachedResponse(cacheKey)?.let { cached ->
+                return@withContext cached
             }
         }
 
@@ -196,8 +208,33 @@ class HybridRanker(
             return solarTextHints.any { kw -> txt.contains(kw) }
         }
 
-        val strictSqlCandidates = if (parsed.solarPhases.isNotEmpty()) {
-            sqlCandidates.filter { matchesSolarRow(it) }
+        fun localCaptureDateYmd(row: CandidateMediaRow): String? {
+            val utc = row.capturedAtUtc?.takeIf { it.isNotBlank() }
+            if (utc != null) {
+                val epochMs = com.example.data.BackupRestoreManager.parseUtcIsoToEpochMillis(utc)
+                if (epochMs != null) {
+                    val cal = java.util.Calendar.getInstance()
+                    cal.timeInMillis = epochMs
+                    return "%04d-%02d-%02d".format(
+                        Locale.US,
+                        cal.get(java.util.Calendar.YEAR),
+                        cal.get(java.util.Calendar.MONTH) + 1,
+                        cal.get(java.util.Calendar.DAY_OF_MONTH)
+                    )
+                }
+                if (utc.length >= 10) return utc.take(10)
+            }
+            return row.captureDateOnly?.takeIf { it.length >= 10 }?.take(10)
+        }
+
+        fun matchesDayDateRow(row: CandidateMediaRow): Boolean {
+            val targetDay = parsed.dayDateFilter ?: return true
+            if (row.captureTimeSource in setOf("album_year", "album_year_approx")) return false
+            return localCaptureDateYmd(row) == targetDay
+        }
+
+        val strictSqlCandidates = if (parsed.solarPhases.isNotEmpty() || parsed.dayDateFilter != null) {
+            sqlCandidates.filter { matchesSolarRow(it) && matchesDayDateRow(it) }
         } else sqlCandidates
 
         val strictSqlIds = strictSqlCandidates.mapTo(HashSet(strictSqlCandidates.size)) { it.id }
@@ -300,7 +337,7 @@ class HybridRanker(
                 usedSmartRewrite = usedSmartRewrite,
                 usedRrfFusion = false
             )
-            synchronized(resultCache) { resultCache[cacheKey] = response }
+            putCachedResponse(cacheKey, response)
             return@withContext response
         }
 
@@ -310,15 +347,13 @@ class HybridRanker(
             .filter { it.length >= 2 }
             .distinct()
         val idAnalysis = IdentifierQueryClassifier.analyze(trimmed).let { baseId ->
-            if (rewriteExactCodes.isEmpty()) baseId
-            else {
-                val mergedCodes = (baseId.identifierTokens + rewriteExactCodes.map { IdentifierQueryClassifier.normalizeCode(it) })
-                    .filter { it.isNotBlank() }
-                    .distinct()
-                baseId.copy(identifierTokens = mergedCodes)
-            }
+            val mergedCodes = (baseId.identifierTokens + parsed.extractedIdentifiers + rewriteExactCodes.map { IdentifierQueryClassifier.normalizeCode(it) })
+                .filter { it.isNotBlank() }
+                .distinct()
+            if (mergedCodes == baseId.identifierTokens) baseId
+            else baseId.copy(identifierTokens = mergedCodes)
         }
-        val allowVisualVectorFallback = !idAnalysis.isPureIdentifierQuery
+        val allowVisualVectorFallback = !idAnalysis.isPureIdentifierQuery && !parsed.isStrictExactMode
         val primaryStems = primaryTerms.associateWith { stemSearchTerm(it) }
         val ftsTerms = (parsed.semanticTerms + primaryStems.values + parsed.expandedActionHints)
             .filter { it.length >= 2 }
@@ -451,10 +486,14 @@ class HybridRanker(
         shortlistIds.addAll(ftsHitsByMedia.keys)
         if (idAnalysis.identifierTokens.isNotEmpty()) {
             for (row in searchCandidateMap.values) {
-                val hay = IdentifierQueryClassifier.normalizeCode(
-                    "${row.ocrText} ${row.sceneDescription} ${row.visualLabels} ${row.placeName.orEmpty()} ${row.fileHash}"
-                )
-                if (idAnalysis.identifierTokens.all { hay.contains(it) }) {
+                val rawHay = "${row.ocrText} ${row.sceneDescription} ${row.visualLabels} ${row.placeName.orEmpty()} ${row.fileHash}"
+                val hay = IdentifierQueryClassifier.normalizeCode(rawHay)
+                val exactAll = idAnalysis.identifierTokens.all { hay.contains(it) }
+                val nearAll = !exactAll && !parsed.isStrictExactMode &&
+                    idAnalysis.identifierTokens.all { code ->
+                        hay.contains(code) || IdentifierQueryClassifier.matchesOcrFuzzyCode(rawHay, code)
+                    }
+                if (exactAll || nearAll) {
                     shortlistIds.add(row.id)
                 }
             }
@@ -494,6 +533,8 @@ class HybridRanker(
             val matchedNote: Boolean,
             val matchedScene: Boolean,
             val matchedScreenshot: Boolean,
+            val matchedExactId: Boolean,
+            val matchedNearId: Boolean,
             val peopleSignal: Double,
             val metadataSignal: Double,
             val lexicalSignal: Double,
@@ -527,24 +568,45 @@ class HybridRanker(
             }
             val fullSearchableText = "$sceneLower $labelsLower $ocrLower $moodLower $placeLower $noteLower $allMomentsText"
 
+            var matchedExactId = false
+            var matchedNearId = false
             val matchedPrimaryCount = if (idAnalysis.identifierTokens.isEmpty()) {
                 primaryTerms.count { term ->
                     val stem = primaryStems[term] ?: term
-                    matchesLexicalTermOrSynonym(fullSearchableText, term, stem)
+                    if (parsed.isStrictExactMode) {
+                        matchesLexicalTerm(fullSearchableText, term, term)
+                    } else {
+                        matchesLexicalTermOrSynonym(fullSearchableText, term, stem)
+                    }
                 }
             } else {
-                val fullNorm = IdentifierQueryClassifier.normalizeCode("$fullSearchableText ${row.fileHash}")
-                if (!idAnalysis.identifierTokens.all { fullNorm.contains(it) }) continue
+                val rawWithHash = "$fullSearchableText ${row.fileHash}"
+                val fullNorm = IdentifierQueryClassifier.normalizeCode(rawWithHash)
+                val allExactIds = idAnalysis.identifierTokens.all { fullNorm.contains(it) }
+                val allNearIds = !allExactIds && !parsed.isStrictExactMode &&
+                    idAnalysis.identifierTokens.all { code ->
+                        fullNorm.contains(code) || IdentifierQueryClassifier.matchesOcrFuzzyCode(rawWithHash, code)
+                    }
+                if (!allExactIds && !allNearIds) continue
+                matchedExactId = allExactIds
+                matchedNearId = allNearIds
                 primaryTerms.count { term ->
                     val stem = primaryStems[term] ?: term
+                    val termCode = IdentifierQueryClassifier.normalizeCode(term)
                     matchesLexicalTermOrSynonym(fullSearchableText, term, stem) ||
-                        fullNorm.contains(IdentifierQueryClassifier.normalizeCode(term))
+                        fullNorm.contains(termCode) ||
+                        (matchedNearId && termCode in idAnalysis.identifierTokens)
                 }
             }
-            val matchedSynonymCount = parsed.expandedActionHints.count { hint ->
-                fullSearchableText.contains(hint.lowercase(Locale.US))
+            val matchedSynonymCount = if (parsed.isStrictExactMode) {
+                0
+            } else {
+                parsed.expandedActionHints.count { hint ->
+                    fullSearchableText.contains(hint.lowercase(Locale.US))
+                }
             }
             val fuzzyMatchedTerms = if (
+                !parsed.isStrictExactMode &&
                 matchedPrimaryCount < primaryTerms.size &&
                 idAnalysis.identifierTokens.isEmpty() &&
                 primaryTerms.any { it.length >= 4 }
@@ -597,7 +659,8 @@ class HybridRanker(
                 bestDate.substring(5, 7).toIntOrNull()
             } else null
             val matchesMonth = parsed.monthFilter == null || (isRealCaptureDate && expectedMonthSuffix != null && bestDate.length >= 7 && bestDate.substring(4, 7) == expectedMonthSuffix)
-            val matchesDayDate = parsed.dayDateFilter != null && isRealCaptureDate && bestDate.startsWith(parsed.dayDateFilter)
+            val matchesDayDate = matchesDayDateRow(row)
+            val hasMatchedDayDate = parsed.dayDateFilter != null && matchesDayDate
             val matchesSeasonExif = parsed.seasonMonths.isNotEmpty() && itemMonth != null && itemMonth in parsed.seasonMonths
             val parsedPlaceLower = parsed.placeFilter?.lowercase(Locale.US)
             val matchesPlace = parsedPlaceLower == null ||
@@ -616,11 +679,32 @@ class HybridRanker(
                 (primaryTerms.isEmpty() && parsed.hasStructuredFilters)
             if (!hasAnySignal) continue
 
-            // Off-filter descriptive hits remain in Related when explicit Year/Month/Place/Person/Solar
+            // Off-filter descriptive hits remain in Related when explicit Year/Month/Day/Place/Person/Solar
             // doesn't match (so zero-result bugs are eliminated while exactResults stays high-precision).
-            val matchesStrictFilters = matchesAllPeople && matchesYear && matchesMonth && matchesPlace && matchesMediaType && matchesSolar
+            val matchesStrictFilters = matchesAllPeople && matchesYear && matchesMonth && matchesDayDate && matchesPlace && matchesMediaType && matchesSolar
+            val matchesQuotedLiterals = !parsed.isStrictExactMode || parsed.exactQuotedPhrases.all { phrase ->
+                val pLower = phrase.lowercase(Locale.US)
+                val pCode = IdentifierQueryClassifier.normalizeCode(pLower)
+                val matchesExactPersonLabel = parsed.personSlots.any { slot ->
+                    !slot.isFuzzyMatch && (
+                        slot.label.equals(phrase, ignoreCase = true) ||
+                            people.any { p ->
+                                p.id in slot.matchedPersonIds && (
+                                    p.displayName.equals(phrase, ignoreCase = true) ||
+                                        QueryParser.parseJsonStringList(p.aliasesJson).any { it.equals(phrase, ignoreCase = true) }
+                                    )
+                            }
+                        )
+                }
+                matchesExactPersonLabel ||
+                    fullSearchableText.contains(pLower) ||
+                    (pCode.length >= 5 && IdentifierQueryClassifier.normalizeCode("$fullSearchableText ${row.fileHash}").contains(pCode))
+            }
             val lexicalIsExact = when {
+                matchedNearId && !matchedExactId -> false
+                !matchesQuotedLiterals -> false
                 primaryTerms.isEmpty() -> true
+                parsed.isStrictExactMode -> matchedPrimaryCount == primaryTerms.size
                 primaryTerms.size == 1 ->
                     matchedPrimaryCount == 1 || vecSim >= SINGLE_TERM_VECTOR_EXACT_SIM
                 primaryTerms.size >= 4 ->
@@ -654,7 +738,7 @@ class HybridRanker(
             if (parsed.yearFilter != null && matchesYear) metadataSignal += 2.0
             if (parsed.softYearBoost != null && bestDate.startsWith(parsed.softYearBoost.toString())) metadataSignal += 2.0
             if (parsed.monthFilter != null && matchesMonth) metadataSignal += 2.2
-            if (matchesDayDate) metadataSignal += 2.6
+            if (hasMatchedDayDate) metadataSignal += 2.6
             if (parsed.placeFilter != null && matchesPlace) metadataSignal += 2.5
             if (parsed.mediaTypeHint != null && matchesMediaType) metadataSignal += 1.5
             if (parsed.solarPhases.isNotEmpty() && matchesSolar) metadataSignal += 1.2
@@ -669,9 +753,10 @@ class HybridRanker(
                 (if (matchedOcr) 1.2 else 0.0) +
                 (if (matchedSynonymCount > 0) 0.6 else 0.0) +
                 (fuzzyMatchedTerms * 0.9)
-            val lexicalSignal = if (matchedPrimaryCount > 0 || fts != null || fuzzyMatchedTerms > 0 || matchedSynonymCount > 0) {
+            val lexicalSignal = if (matchedPrimaryCount > 0 || fts != null || fuzzyMatchedTerms > 0 || matchedSynonymCount > 0 || matchedExactId || matchedNearId) {
                 (coverageRatio * 100.0) +
                     (if (primaryTerms.isNotEmpty() && matchedPrimaryCount == primaryTerms.size) 50.0 else 0.0) +
+                    (if (matchedExactId) 80.0 else if (matchedNearId) 25.0 else 0.0) +
                     fieldWeight +
                     (if (fts != null) 1.5 / (1.0 + ftsBm25Abs * 0.1) else 0.0)
             } else 0.0
@@ -690,6 +775,8 @@ class HybridRanker(
                     matchedNote = matchedNote,
                     matchedScene = matchedScene,
                     matchedScreenshot = matchedScreenshot,
+                    matchedExactId = matchedExactId,
+                    matchedNearId = matchedNearId,
                     peopleSignal = peopleSignal,
                     metadataSignal = metadataSignal,
                     lexicalSignal = lexicalSignal,
@@ -742,7 +829,9 @@ class HybridRanker(
                 matchedOcr = ev.matchedOcr,
                 matchedNote = ev.matchedNote,
                 matchedScene = ev.matchedScene,
-                matchedScreenshot = ev.matchedScreenshot
+                matchedScreenshot = ev.matchedScreenshot,
+                matchedExactId = ev.matchedExactId,
+                matchedNearId = ev.matchedNearId
             )
             if (ev.isExact) exactScored.add(scored) else relatedScored.add(scored)
         }
@@ -788,15 +877,13 @@ class HybridRanker(
             usedRrfFusion = true
         )
 
-        synchronized(resultCache) { resultCache[cacheKey] = response }
+        putCachedResponse(cacheKey, response)
         response
     }
 
     private suspend fun resolveQueryVector(semanticQuery: String): FloatArray? {
         val key = semanticQuery.lowercase(Locale.US)
-        synchronized(queryVectorCache) {
-            queryVectorCache[key]?.let { return it }
-        }
+        getCachedQueryVector(key)?.let { return it }
         val computed = when {
             queryVectorProvider != null -> queryVectorProvider.invoke(semanticQuery)
             embeddingEngine != null && embeddingEngine.isModelReady() ->
@@ -804,7 +891,7 @@ class HybridRanker(
             else -> null
         }
         if (computed != null && computed.isNotEmpty()) {
-            synchronized(queryVectorCache) { queryVectorCache[key] = computed }
+            putCachedQueryVector(key, computed)
         }
         return computed
     }
@@ -1217,16 +1304,20 @@ class HybridRanker(
             // Build concise plain-language Why line
             val reasons = mutableListOf<String>()
             if (parsed.personSlots.isNotEmpty()) {
-                val matchedNames = parsed.personSlots.map { it.label }.take(2)
+                val matchedNames = parsed.personSlots.take(2).map { slot ->
+                    if (slot.isFuzzyMatch) "${slot.label} (similar name)" else slot.label
+                }
                 reasons.add(matchedNames.joinToString(" & "))
             }
+            if (sc.matchedExactId) reasons.add("Exact ID match")
+            else if (sc.matchedNearId) reasons.add("Near ID match (OCR)")
             if (sc.matchedScreenshot) reasons.add("Screenshot")
             if (snippet != null) {
                 reasons.add(snippet)
             } else {
                 if (sc.matchedTranscript) reasons.add("Spoken quote")
                 if (sc.matchedNote) reasons.add("Memory note")
-                if (sc.matchedOcr) reasons.add("Text in photo")
+                if (sc.matchedOcr && !sc.matchedExactId && !sc.matchedNearId) reasons.add("Text in photo")
                 if (sc.matchedScene) reasons.add("Scene match")
                 else if (sc.vectorSim >= MIN_RELATED_VECTOR_SIM) reasons.add("Visual match")
             }
@@ -1320,7 +1411,9 @@ class HybridRanker(
         val matchedOcr: Boolean,
         val matchedNote: Boolean,
         val matchedScene: Boolean,
-        val matchedScreenshot: Boolean
+        val matchedScreenshot: Boolean,
+        val matchedExactId: Boolean = false,
+        val matchedNearId: Boolean = false
     )
 
     companion object {
@@ -1413,10 +1506,23 @@ object IdentifierQueryClassifier {
     // Pure numeric IDs with >= 5 digits (leaves 4-digit years like "2025" untouched)
     private val PURE_NUMERIC_ID = Regex("""^\d{5,}$""")
 
-    // Formatted numeric IDs/phones/accounts (e.g. "2300-030-504", "98765 43210")
-    private val FORMATTED_NUMERIC_ID = Regex("""^[\d\s\-/._#]{6,}$""")
+    // Formatted numeric IDs/phones/accounts (e.g. "2300-030-504", "98765 43210", "1234 5678 9012")
+    private val FORMATTED_NUMERIC_ID = Regex("""^[\d\s\-/._#+]{6,}$""")
 
-    // Alphanumeric codes >= 5 chars containing BOTH a letter and a digit (e.g. "KL230003", "INV-9042")
+    // Embedded multi-token formatted numeric IDs inside natural queries (Aadhaar 4-4-4, phones, bank/order IDs)
+    private val EMBEDDED_GROUPED_NUMERIC_ID = Regex("""(?<!\d)(?:\+?\d{1,4}[\s\-])?\d{3,5}(?:[\s\-]\d{3,5}){1,3}(?!\d)""")
+
+    // Embedded Indian vehicle registration plates (e.g. "MH 12 DE 1433", "DL-01-AB-1234", "KA05MJ9981")
+    private val EMBEDDED_VEHICLE_PLATE = Regex(
+        """\b(?:AN|AP|AR|AS|BR|CG|CH|DD|DL|DN|GA|GJ|HP|HR|JH|JK|KA|KL|LA|LD|MH|ML|MN|MP|MZ|NL|OD|OR|PB|PY|RJ|SK|TN|TR|TS|UK|UP|UT|WB|BH)[\s\-]?\d{1,2}[\s\-]?[A-Za-z]{1,3}[\s\-]?\d{3,4}\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ADJACENT_YEARS_RE = Regex("""^(?:19|20)\d{2}\s+(?:19|20)\d{2}$""")
+
+    // Embedded Indian PAN (e.g. "ABCDE1234F")
+    private val EMBEDDED_PAN = Regex("""\b[A-Za-z]{5}\d{4}[A-Za-z]\b""")
+
+    // Alphanumeric codes >= 5 chars containing BOTH a letter and a digit (e.g. "KL230003", "INV-9042", "OD-2024-8841")
     private val ALPHANUMERIC_CODE = Regex("""^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9\-_/#]{5,}$""")
 
     // Natural-language exceptions that contain letters + digits (avoid false positives)
@@ -1425,32 +1531,136 @@ object IdentifierQueryClassifier {
         RegexOption.IGNORE_CASE
     )
 
+    // Haystack code-like chunks for OCR-near fuzzy matching
+    private val HAYSTACK_CODE_CHUNK_RE = Regex("""[A-Za-z0-9][A-Za-z0-9\s\-_/.:#]{3,28}[A-Za-z0-9]""")
+
     data class QueryAnalysis(
         val isPureIdentifierQuery: Boolean,
         val identifierTokens: List<String>,
+        val matchedSpans: List<String> = emptyList()
     )
 
     fun analyze(rawQuery: String): QueryAnalysis {
-        val trimmed = rawQuery.trim()
-        if (trimmed.isEmpty()) return QueryAnalysis(false, emptyList())
+        val trimmed = rawQuery.trim().trim('"', '\'')
+        if (trimmed.isEmpty()) return QueryAnalysis(false, emptyList(), emptyList())
 
         if (PURE_NUMERIC_ID.matches(trimmed) ||
             (FORMATTED_NUMERIC_ID.matches(trimmed) && trimmed.count { it.isDigit() } >= 5)
         ) {
-            return QueryAnalysis(true, listOf(normalizeCode(trimmed)))
+            return QueryAnalysis(true, listOf(normalizeCode(trimmed)), listOf(trimmed))
         }
 
-        val tokens = trimmed.split(Regex("""\s+""")).filter { it.isNotBlank() }
-        val idTokens = tokens.filter { token ->
-            !NATURAL_ALPHANUM_EXCEPTIONS.matches(token) &&
-                (PURE_NUMERIC_ID.matches(token) || ALPHANUMERIC_CODE.matches(token))
-        }.map { normalizeCode(it) }.distinct()
+        val extractedCodes = LinkedHashSet<String>()
+        val matchedSpans = mutableListOf<String>()
+        val maskedBuilder = StringBuilder(trimmed)
 
-        val isPureId = idTokens.isNotEmpty() && idTokens.size == tokens.size
-        return QueryAnalysis(isPureId, idTokens)
+        fun collectRegexMatches(regex: Regex, minDigits: Int, minNormLen: Int) {
+            for (m in regex.findAll(maskedBuilder.toString())) {
+                val rawSpan = m.value.trim()
+                val norm = normalizeCode(rawSpan)
+                if (norm.length >= minNormLen && norm.count { it.isDigit() } >= minDigits && !NATURAL_ALPHANUM_EXCEPTIONS.matches(norm)) {
+                    extractedCodes.add(norm)
+                    matchedSpans.add(rawSpan)
+                    for (idx in m.range) maskedBuilder.setCharAt(idx, ' ')
+                }
+            }
+        }
+
+        // Order matters: specific alphanumeric plates/PAN before generic grouped numbers
+        collectRegexMatches(EMBEDDED_VEHICLE_PLATE, minDigits = 4, minNormLen = 7)
+        collectRegexMatches(EMBEDDED_PAN, minDigits = 4, minNormLen = 10)
+        for (m in EMBEDDED_GROUPED_NUMERIC_ID.findAll(maskedBuilder.toString())) {
+            val rawSpan = m.value.trim()
+            if (ADJACENT_YEARS_RE.matches(rawSpan)) continue
+            val norm = normalizeCode(rawSpan)
+            if (norm.length >= 7 && norm.count { it.isDigit() } >= 7 && !NATURAL_ALPHANUM_EXCEPTIONS.matches(norm)) {
+                extractedCodes.add(norm)
+                matchedSpans.add(rawSpan)
+                for (idx in m.range) maskedBuilder.setCharAt(idx, ' ')
+            }
+        }
+
+        val remainingTokens = maskedBuilder.toString().split(Regex("""\s+""")).filter { it.isNotBlank() }
+        var remainingNonIdTokens = 0
+        for (rawTok in remainingTokens) {
+            val tok = rawTok.trim('"', '\'', ',', ';', '(', ')')
+            if (tok.isEmpty()) continue
+            if (!NATURAL_ALPHANUM_EXCEPTIONS.matches(tok) &&
+                (PURE_NUMERIC_ID.matches(tok) || ALPHANUMERIC_CODE.matches(tok))
+            ) {
+                extractedCodes.add(normalizeCode(tok))
+                matchedSpans.add(tok)
+            } else {
+                remainingNonIdTokens++
+            }
+        }
+
+        val isPureId = extractedCodes.isNotEmpty() && remainingNonIdTokens == 0
+        return QueryAnalysis(isPureId, extractedCodes.toList(), matchedSpans)
     }
 
-    /** Strips separators so OCR "23000 30504" or "2300-030-504" matches query "2300030504". */
+    /** Strips separators so OCR "23000 30504", "2300-030-504", or "MH 12 DE 1433" normalizes cleanly. */
     fun normalizeCode(value: String): String =
-        value.lowercase(Locale.US).replace(Regex("""[\s\-_/.:#]"""), "")
+        value.lowercase(Locale.US).replace(Regex("""[\s\-_/.:#+]"""), "")
+
+    /** Maps common OCR look-alike characters (0/O/Q, 1/I/L, 5/S, 8/B, 2/Z, 6/G) to a canonical key. */
+    fun ocrConfusableKey(normalizedCode: String): String {
+        val sb = StringBuilder(normalizedCode.length)
+        for (ch in normalizedCode.lowercase(Locale.US)) {
+            sb.append(
+                when (ch) {
+                    'o', 'q' -> '0'
+                    'i', 'l', '|' -> '1'
+                    's' -> '5'
+                    'b' -> '8'
+                    'z' -> '2'
+                    'g' -> '6'
+                    else -> ch
+                }
+            )
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Checks whether [rawHaystack] contains a near-exact OCR match for [normalizedCode]:
+     * 1. Exact substring match after OCR look-alike canonicalization (e.g. MH12DEI433 <-> MH12DE1433)
+     * 2. Single-character Damerau-Levenshtein tolerance on code-like substrings of length >= 6.
+     */
+    fun matchesOcrFuzzyCode(rawHaystack: String, normalizedCode: String): Boolean {
+        if (normalizedCode.length < 5 || rawHaystack.isBlank()) return false
+        val hayNorm = normalizeCode(rawHaystack)
+        if (hayNorm.contains(normalizedCode)) return true
+
+        val targetConfusable = ocrConfusableKey(normalizedCode)
+        val hayConfusable = ocrConfusableKey(hayNorm)
+        if (hayConfusable.contains(targetConfusable)) return true
+
+        if (normalizedCode.length < 6) return false
+        val targetLen = normalizedCode.length
+        val targetDigits = normalizedCode.count { it.isDigit() }
+        for (match in HAYSTACK_CODE_CHUNK_RE.findAll(rawHaystack)) {
+            val chunkNorm = normalizeCode(match.value)
+            if (chunkNorm.length < targetLen - 1) continue
+            // Slide a window of targetLen across the normalized chunk if it's slightly longer
+            val maxStart = (chunkNorm.length - targetLen).coerceAtLeast(0)
+            if (chunkNorm.length in (targetLen - 1)..(targetLen + 1)) {
+                if (chunkNorm.count { it.isDigit() } >= (targetDigits - 1).coerceAtLeast(2) &&
+                    QueryParser.levenshtein(chunkNorm, normalizedCode) <= 1
+                ) {
+                    return true
+                }
+            } else if (maxStart in 1..20) {
+                for (start in 0..maxStart) {
+                    val sub = chunkNorm.substring(start, start + targetLen)
+                    if (sub.count { it.isDigit() } >= (targetDigits - 1).coerceAtLeast(2) &&
+                        QueryParser.levenshtein(sub, normalizedCode) <= 1
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
 }
