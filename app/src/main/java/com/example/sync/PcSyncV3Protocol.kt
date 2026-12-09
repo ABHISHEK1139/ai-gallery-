@@ -458,7 +458,7 @@ object PcSyncV3Protocol {
             var estBytes = 64
             while (pIdx < peopleJsonList.size) {
                 val item = peopleJsonList[pIdx]
-                val sz = item.toString().length + 2
+                val sz = item.toString().toByteArray(Charsets.UTF_8).size + 2
                 if (pArr.length() > 0 && estBytes + sz > maxRequestBytes) break
                 pArr.put(item)
                 estBytes += sz
@@ -466,7 +466,7 @@ object PcSyncV3Protocol {
             }
             while (dIdx < decisionsList.size) {
                 val item = decisionsList[dIdx]
-                val sz = item.toString().length + 2
+                val sz = item.toString().toByteArray(Charsets.UTF_8).size + 2
                 if ((pArr.length() > 0 || dArr.length() > 0) && estBytes + sz > maxRequestBytes) break
                 dArr.put(item)
                 estBytes += sz

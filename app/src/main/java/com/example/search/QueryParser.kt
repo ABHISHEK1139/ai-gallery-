@@ -768,18 +768,25 @@ class QueryParser {
         var mergedMonth = base.monthFilter
         val timeHint = rewrite.timeHint?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
         if (timeHint != null) {
+            val timeTokens = tokenize(timeHint).map { it.lowercase() }.toSet()
             Regex("""\b((?:19|20)\d{2})\b""").find(timeHint)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { yr ->
                 if (mergedYear == null && "year" !in droppedFilterKeys) mergedYear = yr
             }
             for ((mName, mNum) in RelationshipRules.MONTHS) {
-                if (timeHint.contains(mName) && mergedMonth == null && "month" !in droppedFilterKeys) {
+                if (mName in timeTokens && mergedMonth == null && "month" !in droppedFilterKeys) {
                     mergedMonth = mNum
                     break
                 }
             }
             if (mergedSeason == null && "season" !in droppedFilterKeys) {
                 for ((sKey, sRule) in RelationshipRules.SEASON_KEYWORDS) {
-                    if (timeHint.contains(sKey)) {
+                    val keyParts = sKey.split(' ')
+                    val matched = if (keyParts.size == 1) {
+                        sKey in timeTokens
+                    } else {
+                        Regex("""\b${Regex.escape(sKey)}\b""").containsMatchIn(timeHint)
+                    }
+                    if (matched) {
                         mergedSeason = sRule.label
                         mergedSeasonMonths = sRule.months
                         break

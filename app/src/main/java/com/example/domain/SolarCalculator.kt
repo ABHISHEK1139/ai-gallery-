@@ -215,7 +215,7 @@ object SolarCalculator {
         if (utcIso.isNullOrBlank() || lat == null || lon == null) {
             return SolarClassification("unknown", null, "unknown")
         }
-        val match = Regex("""^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?Z$""").matchEntire(utcIso.trim())
+        val match = Regex("""^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?Z$""").matchEntire(utcIso.trim())
             ?: return SolarClassification("unknown", null, "unknown")
         val y = match.groupValues[1].toInt()
         val m = match.groupValues[2].toInt()
@@ -291,7 +291,7 @@ object SolarCalculator {
     }
 
     private fun isValidCalendarDate(year: Int, month: Int, day: Int): Boolean {
-        if (year !in 1990..2100 || month !in 1..12 || day < 1) return false
+        if (year !in 1970..2100 || month !in 1..12 || day < 1) return false
         val maxDay = when (month) {
             1, 3, 5, 7, 8, 10, 12 -> 31
             4, 6, 9, 11 -> 30

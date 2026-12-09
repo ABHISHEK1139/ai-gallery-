@@ -112,7 +112,8 @@ data class MediaCopyEntity(
     indices = [
         Index(value = ["media_id"]),
         Index(value = ["media_id", "moment_type"]),
-        Index(value = ["start_sec"])
+        Index(value = ["start_sec"]),
+        Index(value = ["actor_person_uuid"])
     ]
 )
 data class VideoMomentEntity(
@@ -239,7 +240,8 @@ data class PcPersonLinkEntity(
         Index(value = ["moment_id"]),
         Index(value = ["pc_id", "pc_person_id"]),
         Index(value = ["pc_id", "observation_id"]),
-        Index(value = ["review_state"])
+        Index(value = ["review_state"]),
+        Index(value = ["suggested_person_uuid", "review_state"])
     ]
 )
 data class FaceEntity(
@@ -267,7 +269,8 @@ data class FaceEntity(
      * "confirmed" | "pc_auto" | "uncertain" | "rejected"
      */
     @ColumnInfo(name = "review_state") val reviewState: String = "pc_auto",
-    @ColumnInfo(name = "suggested_person_uuid") val suggestedPersonUuid: String? = null
+    @ColumnInfo(name = "suggested_person_uuid") val suggestedPersonUuid: String? = null,
+    @ColumnInfo(name = "descriptor_b64") val descriptorB64: String? = null
 )
 
 @Entity(

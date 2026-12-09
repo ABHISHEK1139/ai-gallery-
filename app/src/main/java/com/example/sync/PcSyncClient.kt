@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
@@ -237,11 +239,30 @@ class PcSyncClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         internal const val CHUNK_SIZE_BYTES = PcSyncV3Protocol.DEFAULT_CHUNK_BYTES
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
-        private val SAFE_HOST_REGEX = Regex("^[A-Za-z0-9._:-]{1,253}$")
+        private val SAFE_HOST_REGEX = Regex("^[A-Za-z0-9._:\\[\\]-]{1,253}$")
+
+        internal fun formatHttpsBaseUrl(host: String, port: Int): String {
+            val clean = host.trim().removePrefix("[").removeSuffix("]")
+            val formattedHost = if (clean.contains(':')) "[$clean]" else clean
+            return "https://$formattedHost:$port"
+        }
         private val pairSyncMutexes = ConcurrentHashMap<String, Mutex>()
+        private val sharedBaseHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .writeTimeout(60, TimeUnit.SECONDS)
+                .build()
+        }
+        private val pinnedClientCache = ConcurrentHashMap<String, OkHttpClient>()
 
         internal fun mutexForPair(deviceId: String, pcId: String): Mutex =
             pairSyncMutexes.computeIfAbsent("$deviceId::$pcId") { Mutex() }
+
+        internal fun clearMutexForPc(pcId: String) {
+            val suffix = "::$pcId"
+            pairSyncMutexes.keys.removeIf { it.endsWith(suffix) }
+        }
 
         fun computeSasCode(certSha256Hex: String, sessionNonce: String): String {
             val digest = MessageDigest.getInstance("SHA-256")
@@ -345,9 +366,26 @@ class PcSyncClient(
         }
     }
 
-    private suspend fun executeCancellable(client: OkHttpClient, request: Request): okhttp3.Response =
-        suspendCancellableCoroutine { cont ->
-            val call = client.newCall(request)
+    private suspend fun executeCancellable(client: OkHttpClient, request: Request): okhttp3.Response {
+        val effectiveRequest = request.header("Authorization")?.let { auth ->
+            if (auth.startsWith("Bearer ")) {
+                val raw = auth.removePrefix("Bearer ")
+                if (com.example.security.SecureTokenCipher.isEncrypted(raw)) {
+                    val decrypted = com.example.security.SecureTokenCipher.decryptOrNull(raw)
+                        ?: throw java.io.IOException("Saved PC session key expired or was reset on this device. Please re-pair your PC.")
+                    request.newBuilder()
+                        .header("Authorization", "Bearer $decrypted")
+                        .build()
+                } else {
+                    request
+                }
+            } else {
+                request
+            }
+        } ?: request
+
+        return suspendCancellableCoroutine { cont ->
+            val call = client.newCall(effectiveRequest)
             cont.invokeOnCancellation {
                 try {
                     call.cancel()
@@ -361,7 +399,7 @@ class PcSyncClient(
 
                 override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                     if (cont.isActive) {
-                        cont.resume(response) {
+                        cont.resume(response) { _, _, _ ->
                             try {
                                 response.close()
                             } catch (_: Exception) {
@@ -376,6 +414,7 @@ class PcSyncClient(
                 }
             })
         }
+    }
 
     // --- mDNS Local Discovery ---
     fun discoverLocalHelpers(): Flow<List<DiscoveredPcHost>> = callbackFlow {
@@ -539,7 +578,7 @@ class PcSyncClient(
         }
         try {
             val client = buildPinnedHttpsClient(probe.certSha256Hex)
-            val baseUrl = "https://${probe.host}:${probe.port}"
+            val baseUrl = baseUrlFor(probe.host, probe.port)
             val reqBody = JSONObject().apply {
                 put("pin", probe.sessionNonce)
                 put("device_id", deviceId)
@@ -878,7 +917,11 @@ class PcSyncClient(
                     if (idx == 0) scope.correctionEdits.forEach { put(encodeCorrection(it)) }
                 })
                 put("person_rejections", JSONArray().apply {
-                    if (idx == 0) scope.rejectionEdits.forEach { put(encodeRejection(it)) }
+                    if (idx == 0) {
+                        scope.rejectionEdits
+                            .filterNot { it.personAUuid.startsWith("cluster:") || it.personBUuid.startsWith("cluster:") }
+                            .forEach { put(encodeRejection(it)) }
+                    }
                 })
                 put("note_edits", JSONArray().apply {
                     if (idx == 0) scope.noteEdits.forEach { put(encodeNote(it)) }
@@ -908,7 +951,7 @@ class PcSyncClient(
         httpClientFactory?.invoke(tlsSha256) ?: buildPinnedHttpsClient(tlsSha256)
 
     private fun baseUrlFor(host: String, port: Int): String =
-        baseUrlFactory?.invoke(host, port) ?: "https://$host:$port"
+        baseUrlFactory?.invoke(host, port) ?: formatHttpsBaseUrl(host, port)
 
     // --- Library-Scoped Exclusion & External Deletion Cleanup on PC ---
     suspend fun revokeExcludedItemsOnPc(
@@ -2150,7 +2193,9 @@ class PcSyncClient(
         if (!mutex.tryLock()) return@withContext false
         try {
             val targetHost = resolvedHostOverride?.trim()?.takeIf { it.isNotBlank() } ?: pc.hostHint.trim()
-            if (pc.certMismatchBlocked || pc.sessionToken.startsWith("pin_")) return@withContext false
+            if (pc.certMismatchBlocked || !com.example.security.SecureTokenCipher.hasUsableSessionToken(pc.sessionToken)) {
+                return@withContext false
+            }
             if (!isAllowedLocalLanHost(targetHost) || !isValidSha256Hex(pc.tlsSha256)) return@withContext false
 
             val allPairedPcs = repository.dao.getAllPairedPcs()
@@ -2290,7 +2335,9 @@ class PcSyncClient(
         if (pushedPeople.isEmpty()) return
         val otherActivePcs = activePairedPcs.filter { it.pcId != currentPcId }
         if (otherActivePcs.isEmpty()) {
-            repository.dao.clearPeopleSyncPending(pushedPeople.map { it.personUuid })
+            pushedPeople.map { it.personUuid }.chunked(400).forEach { chunk ->
+                repository.dao.clearPeopleSyncPending(chunk)
+            }
             return
         }
         // Clear syncPending only for people whose latest edit has already been synced by all other active PCs
@@ -2300,7 +2347,9 @@ class PcSyncClient(
             .filter { it.updatedAt <= earliestOtherSyncUtc }
             .map { it.personUuid }
         if (caughtUpUuids.isNotEmpty()) {
-            repository.dao.clearPeopleSyncPending(caughtUpUuids)
+            caughtUpUuids.chunked(400).forEach { chunk ->
+                repository.dao.clearPeopleSyncPending(chunk)
+            }
         }
     }
 
@@ -3184,22 +3233,41 @@ class PcSyncClient(
         tmpFile.delete()
         return try {
             val ok = withContext(Dispatchers.Main) {
-                suspendCancellableCoroutine<Boolean> { cont ->
-                    val editedItem = EditedMediaItem.Builder(MediaItem.fromUri(sourceUri))
-                        .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(720))))
-                        .build()
-                    val transformer = Transformer.Builder(context)
-                        .addListener(object : Transformer.Listener {
-                            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                                if (cont.isActive) cont.resume(true)
+                var activeTransformer: Transformer? = null
+                try {
+                    suspendCancellableCoroutine<Boolean> { cont ->
+                        val editedItem = EditedMediaItem.Builder(MediaItem.fromUri(sourceUri))
+                            .setEffects(Effects(emptyList(), listOf(Presentation.createForHeight(720))))
+                            .build()
+                        val transformer = Transformer.Builder(context)
+                            .addListener(object : Transformer.Listener {
+                                override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                    if (cont.isActive) cont.resume(true)
+                                }
+                                override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
+                                    if (cont.isActive) cont.resume(false)
+                                }
+                            })
+                            .build()
+                        activeTransformer = transformer
+                        cont.invokeOnCancellation {
+                            if (Looper.myLooper() == Looper.getMainLooper()) {
+                                runCatching { transformer.cancel() }
+                            } else {
+                                Handler(Looper.getMainLooper()).post {
+                                    runCatching { transformer.cancel() }
+                                }
                             }
-                            override fun onError(composition: Composition, exportResult: ExportResult, exportException: ExportException) {
-                                if (cont.isActive) cont.resume(false)
-                            }
-                        })
-                        .build()
-                    cont.invokeOnCancellation { transformer.cancel() }
-                    transformer.start(editedItem, tmpFile.absolutePath)
+                        }
+                        try {
+                            transformer.start(editedItem, tmpFile.absolutePath)
+                        } catch (_: Throwable) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    runCatching { activeTransformer?.cancel() }
+                    throw ce
                 }
             }
             if (ok && tmpFile.exists() && tmpFile.length() > 0L && tmpFile.renameTo(outFile)) outFile
@@ -3208,10 +3276,12 @@ class PcSyncClient(
                 null
             }
         } catch (ce: CancellationException) {
-            tmpFile.delete()
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                runCatching { tmpFile.delete() }
+            }
             throw ce
         } catch (_: Throwable) {
-            tmpFile.delete()
+            runCatching { tmpFile.delete() }
             null
         }
     }
@@ -3224,6 +3294,10 @@ class PcSyncClient(
 
     private fun buildPinnedHttpsClient(expectedCertSha256Hex: String): OkHttpClient {
         val normalizedExpected = expectedCertSha256Hex.lowercase()
+        pinnedClientCache[normalizedExpected]?.let { return it }
+        if (pinnedClientCache.size >= 16) {
+            pinnedClientCache.clear()
+        }
         val pinnedTrustManager = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
@@ -3232,6 +3306,7 @@ class PcSyncClient(
                 if (actualSha != normalizedExpected) {
                     throw CertificatePinMismatchException(normalizedExpected, actualSha)
                 }
+                leaf.checkValidity()
             }
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
@@ -3245,7 +3320,7 @@ class PcSyncClient(
                 return resolved
             }
         }
-        return OkHttpClient.Builder()
+        val built = sharedBaseHttpClient.newBuilder()
             .dns(lanOnlyDns)
             .sslSocketFactory(sslCtx.socketFactory, pinnedTrustManager)
             .hostnameVerifier { _, _ -> true }
@@ -3253,6 +3328,8 @@ class PcSyncClient(
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
+        pinnedClientCache[normalizedExpected] = built
+        return built
     }
 
     private fun sha256Hex(bytes: ByteArray): String =

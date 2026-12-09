@@ -93,12 +93,14 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.GalleryRepository
 import com.example.data.db.PairedPcEntity
 import com.example.data.db.PersonEntity
 import com.example.data.db.PersonWithCount
 import com.example.data.db.UncertainFaceReviewItem
 import com.example.domain.RelationshipRules
 import com.example.ui.GalleryViewModel
+import com.example.ui.components.FaceCropImage
 import com.example.ui.theme.LocalGallerySemanticColors
 import org.json.JSONArray
 import kotlin.math.roundToInt
@@ -743,13 +745,13 @@ private fun FocusFaceReviewCard(
                             .background(MaterialTheme.colorScheme.primaryContainer)
                     ) {
                         if (suggestedPerson?.coverUri != null) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
-                                    .data(Uri.parse(suggestedPerson.coverUri))
-                                    .size(160)
-                                    .build(),
+                            val coverBbox = remember(suggestedPerson.coverBboxJson) {
+                                GalleryRepository.parseBbox(suggestedPerson.coverBboxJson)
+                            }
+                            FaceCropImage(
+                                mobileUri = suggestedPerson.coverUri,
+                                bboxNorm = coverBbox,
                                 contentDescription = suggestedName ?: "Suggested person avatar",
-                                contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
                         } else {
@@ -772,7 +774,7 @@ private fun FocusFaceReviewCard(
                         Text(
                             text = buildString {
                                 append("Item ${positionIndex + 1} of $totalCount")
-                                if (confidencePct > 0) append(" · $confidencePct% PC confidence")
+                                if (confidencePct > 0) append(" · $confidencePct% match confidence")
                                 if (item.mediaType == "video" && item.face.startSec > 0.0) {
                                     append(" · Video ${formatTimestampLabel(item.face.startSec)}")
                                 }
@@ -786,7 +788,8 @@ private fun FocusFaceReviewCard(
                 }
             }
 
-            // Hero preview with face bounding-box highlight
+            // Hero preview with aspect-accurate face bounding-box highlight
+            var imageAspectRatio by remember(item.mobileUri) { mutableStateOf<Float?>(null) }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -801,22 +804,49 @@ private fun FocusFaceReviewCard(
                         .size(720)
                         .build(),
                     contentDescription = "Uncertain face photo for ${suggestedName ?: "review"}",
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
+                    onSuccess = { success ->
+                        val drawable = success.result.drawable
+                        val w = drawable.intrinsicWidth
+                        val h = drawable.intrinsicHeight
+                        if (w > 0 && h > 0) {
+                            imageAspectRatio = w.toFloat() / h.toFloat()
+                        }
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
 
                 if (bbox != null) {
                     Canvas(modifier = Modifier.fillMaxSize()) {
-                        val left = bbox.x1 * size.width
-                        val top = bbox.y1 * size.height
-                        val right = bbox.x2 * size.width
-                        val bottom = bbox.y2 * size.height
+                        if (size.width <= 0f || size.height <= 0f) return@Canvas
+                        val boxAspect = size.width / size.height
+                        val imgAspect = imageAspectRatio ?: boxAspect
+                        val renderedWidth: Float
+                        val renderedHeight: Float
+                        val offsetX: Float
+                        val offsetY: Float
+                        if (imgAspect > boxAspect) {
+                            renderedWidth = size.width
+                            renderedHeight = size.width / imgAspect
+                            offsetX = 0f
+                            offsetY = (size.height - renderedHeight) / 2f
+                        } else {
+                            renderedHeight = size.height
+                            renderedWidth = size.height * imgAspect
+                            offsetX = (size.width - renderedWidth) / 2f
+                            offsetY = 0f
+                        }
+
+                        val left = (offsetX + bbox.x1 * renderedWidth).coerceIn(0f, size.width)
+                        val top = (offsetY + bbox.y1 * renderedHeight).coerceIn(0f, size.height)
+                        val right = (offsetX + bbox.x2 * renderedWidth).coerceIn(0f, size.width)
+                        val bottom = (offsetY + bbox.y2 * renderedHeight).coerceIn(0f, size.height)
                         val bw = (right - left).coerceAtLeast(24f)
                         val bh = (bottom - top).coerceAtLeast(24f)
                         val corner = minOf(bw, bh) * 0.24f
                         val strokeW = 3.5.dp.toPx()
 
-                        // Subtle highlight border + crisp corner brackets
+                        // Crisp corner brackets aligned to the actual rendered face rect
                         drawLine(bracketColor, Offset(left, top), Offset(left + corner, top), strokeW, StrokeCap.Round)
                         drawLine(bracketColor, Offset(left, top), Offset(left, top + corner), strokeW, StrokeCap.Round)
 
@@ -1000,13 +1030,13 @@ private fun QueueListFaceCard(
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(Uri.parse(item.mobileUri))
-                        .size(220)
-                        .build(),
+                val faceBbox = remember(item.face.bboxNormJson) {
+                    GalleryRepository.parseBbox(item.face.bboxNormJson)
+                }
+                FaceCropImage(
+                    mobileUri = item.mobileUri,
+                    bboxNorm = faceBbox,
                     contentDescription = "Uncertain match thumbnail",
-                    contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .size(68.dp)
                         .clip(RoundedCornerShape(14.dp))

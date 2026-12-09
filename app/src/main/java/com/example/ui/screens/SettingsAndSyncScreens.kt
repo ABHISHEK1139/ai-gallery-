@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -78,7 +79,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -116,7 +116,6 @@ fun PcSyncControlCenterScreen(
     val semantic = LocalGallerySemanticColors.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
     val reducedMotion = prefs.reducedMotionEnabled
 
     var showQrScanner by remember { mutableStateOf(false) }
@@ -164,14 +163,19 @@ fun PcSyncControlCenterScreen(
             }
         }
     ) { innerPadding ->
-        LazyColumn(
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .testTag("pc_sync_scroll")
         ) {
+            val isCompactWidth = maxWidth < 370.dp
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("pc_sync_scroll")
+            ) {
             // 1. Truthful 7-State Status Hero Card
             item {
                 val (badgeColor, badgeBg) = when (pcSyncUi.uiState) {
@@ -196,7 +200,7 @@ fun PcSyncControlCenterScreen(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier
-                                    .size(46.dp)
+                                    .size(48.dp)
                                     .clip(CircleShape)
                                     .background(badgeBg)
                             ) {
@@ -563,7 +567,7 @@ fun PcSyncControlCenterScreen(
                                             pinName = host.serviceName
                                             showPinDialog = true
                                         },
-                                        modifier = Modifier.heightIn(min = 44.dp)
+                                        modifier = Modifier.heightIn(min = 48.dp)
                                     ) {
                                         Text("Pair", maxLines = 1, softWrap = false)
                                     }
@@ -679,6 +683,7 @@ fun PcSyncControlCenterScreen(
                     Spacer(Modifier.width(8.dp))
                     Text("How to set up Home PC Companion", maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
                 }
+            }
             }
         }
     }
@@ -844,32 +849,34 @@ fun PcSyncControlCenterScreen(
 
 @Composable
 private fun SyncCountCard(label: String, count: Int, modifier: Modifier = Modifier) {
-    val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = modifier
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            Text(
-                text = "$count",
-                style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = label,
-                style = if (isCompactWidth) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis
-            )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isCompactWidth = maxWidth < 110.dp
+            Column(
+                modifier = Modifier.padding(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = "$count",
+                    style = MaterialTheme.typography.headlineSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = label,
+                    style = if (isCompactWidth) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -1052,7 +1059,7 @@ fun SettingsScreen(
                                     OutlinedButton(
                                         onClick = { viewModel.removeEmbeddingModel() },
                                         modifier = Modifier
-                                            .heightIn(min = 44.dp)
+                                            .heightIn(min = 48.dp)
                                             .testTag("settings_remove_model_button")
                                     ) {
                                         Text("Remove pack", maxLines = 1, softWrap = false)

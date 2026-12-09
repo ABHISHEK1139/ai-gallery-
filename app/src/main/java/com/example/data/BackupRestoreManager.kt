@@ -46,6 +46,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
 
     companion object {
         const val FORMAT_VERSION = 1
+        const val MAX_BACKUP_JSON_CHARS = 25 * 1024 * 1024
+        private const val SQLITE_IN_CHUNK = 400
         private val ALLOWED_ACTIONS = setOf("assign", "reassign", "link", "unassign", "reject", "ignore")
         private val ALLOWED_STATUSES = setOf("applied", "needs_review", "reverted", "superseded")
 
@@ -168,8 +170,15 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             val c = repository.dao.getAllFaceCorrections()
             val r = repository.dao.getAllPersonRejections()
             val captions = linkedMapOf<String, ExportedCaption>()
-            repository.dao.getAllProtectedManualMoments().forEach { moment ->
-                val hash = repository.dao.getMediaItemById(moment.mediaId)?.fileHash ?: return@forEach
+            val protectedMoments = repository.dao.getAllProtectedManualMoments()
+            val mediaHashById = HashMap<Long, String>()
+            protectedMoments.map { it.mediaId }.distinct().chunked(SQLITE_IN_CHUNK).forEach { chunk ->
+                repository.dao.getMediaItemsByIds(chunk).forEach { item ->
+                    mediaHashById[item.id] = item.fileHash
+                }
+            }
+            protectedMoments.forEach { moment ->
+                val hash = mediaHashById[moment.mediaId] ?: return@forEach
                 val text = moment.transcript.orEmpty().trim()
                 if (text.isNotEmpty()) {
                     val key = "$hash|${"%.2f".format(Locale.US, moment.startSec)}|${"%.2f".format(Locale.US, moment.endSec)}|$text"
@@ -240,13 +249,15 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             })
 
             put("person_rejections", JSONArray().apply {
-                snapshot.rejections.forEach { r ->
-                    put(JSONObject().apply {
-                        put("person_a_uuid", r.personAUuid)
-                        put("person_b_uuid", r.personBUuid)
-                        put("created_at", r.createdAt)
-                    })
-                }
+                snapshot.rejections
+                    .filter { r -> !r.personAUuid.startsWith("cluster:") && !r.personBUuid.startsWith("cluster:") }
+                    .forEach { r ->
+                        put(JSONObject().apply {
+                            put("person_a_uuid", r.personAUuid)
+                            put("person_b_uuid", r.personBUuid)
+                            put("created_at", r.createdAt)
+                        })
+                    }
             })
 
             put("manual_captions", JSONArray().apply {
@@ -292,6 +303,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             JSONArray(aliasesRaw)
             val updatedAt = optNullableStringStrict(obj, "updated_at")?.takeIf { it.isNotBlank() } ?: fallbackNow
             val mergedIntoUuid = optNullableStringStrict(obj, "merged_into_uuid")?.takeIf { it.isNotBlank() }
+            require(mergedIntoUuid != uuid) { "Self-merge cycle detected for person_uuid at index $i." }
             people.add(
                 ValidatedPerson(
                     personUuid = uuid,
@@ -402,25 +414,40 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
 
     suspend fun previewRestore(rawJson: String): Result<RestorePreview> = withContext(Dispatchers.IO) {
         try {
+            require(rawJson.length <= MAX_BACKUP_JSON_CHARS) {
+                "Backup file exceeds maximum supported size (${MAX_BACKUP_JSON_CHARS / (1024 * 1024)} MB)."
+            }
             val root = JSONObject(rawJson)
             val parsed = parseAndValidateBackup(root, repository.nowUtcIso())
+
+            val allHashes = HashSet<String>().apply {
+                parsed.notes.forEach { add(it.fileHash) }
+                parsed.corrections.forEach { add(it.fileHash) }
+                parsed.manualCaptions.forEach { add(it.fileHash) }
+            }
+            val existingHashes = HashSet<String>()
+            allHashes.chunked(SQLITE_IN_CHUNK).forEach { chunk ->
+                repository.dao.getMediaItemsByHashes(chunk).forEach { item ->
+                    existingHashes.add(item.fileHash)
+                }
+            }
 
             var notesLinked = 0
             var notesWaiting = 0
             for (note in parsed.notes) {
-                if (repository.dao.getMediaItemByHash(note.fileHash) != null) notesLinked++ else notesWaiting++
+                if (note.fileHash in existingHashes) notesLinked++ else notesWaiting++
             }
 
             var corrLinked = 0
             var corrWaiting = 0
             for (corr in parsed.corrections) {
-                if (repository.dao.getMediaItemByHash(corr.fileHash) != null) corrLinked++ else corrWaiting++
+                if (corr.fileHash in existingHashes) corrLinked++ else corrWaiting++
             }
 
             var captionsLinked = 0
             var captionsWaiting = 0
             for (mc in parsed.manualCaptions) {
-                if (repository.dao.getMediaItemByHash(mc.fileHash) != null) captionsLinked++ else captionsWaiting++
+                if (mc.fileHash in existingHashes) captionsLinked++ else captionsWaiting++
             }
 
             Result.success(
@@ -446,6 +473,9 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
 
     suspend fun applyRestore(preview: RestorePreview): Result<RestoreOutcome> = withContext(Dispatchers.IO) {
         try {
+            require(preview.rawJson.length <= MAX_BACKUP_JSON_CHARS) {
+                "Backup file exceeds maximum supported size (${MAX_BACKUP_JSON_CHARS / (1024 * 1024)} MB)."
+            }
             val now = repository.nowUtcIso()
             val root = JSONObject(preview.rawJson)
             val parsed = parseAndValidateBackup(root, now)
@@ -571,6 +601,7 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                 }
 
                 for (r in parsed.rejections) {
+                    if (r.personAUuid.startsWith("cluster:") || r.personBUuid.startsWith("cluster:")) continue
                     repository.dao.insertPersonRejection(
                         PersonRejectionEntity.canonical(r.personAUuid, r.personBUuid, r.createdAt)
                     )
@@ -615,7 +646,10 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     }
                 }
 
-                hashesToReconcile.forEach { repository.reconcileFaceCorrectionsInTx(it, now) }
+                hashesToReconcile.forEach { fileHash ->
+                    repository.reconcileFaceCorrectionsInTx(fileHash, now)
+                    repository.dao.getMediaItemByHash(fileHash)?.id?.let { touchedMediaIds.add(it) }
+                }
                 touchedMediaIds.forEach { repository.rebuildFtsForMediaInTx(it) }
             }
 

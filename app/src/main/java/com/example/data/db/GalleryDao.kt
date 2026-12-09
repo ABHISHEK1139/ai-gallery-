@@ -95,6 +95,32 @@ data class EmbeddingCacheFingerprint(
     @ColumnInfo(name = "max_updated_at") val maxUpdatedAt: String? = null
 )
 
+data class ClusterFaceTileRow(
+    @Embedded val face: FaceEntity,
+    @ColumnInfo(name = "mobile_uri") val mobileUri: String,
+    @ColumnInfo(name = "file_hash") val fileHash: String,
+    val album: String,
+    @ColumnInfo(name = "bucket_id") val bucketId: String,
+    @ColumnInfo(name = "media_type") val mediaType: String
+)
+
+data class ClusterAlbumCoverageRow(
+    @ColumnInfo(name = "pc_id") val pcId: String,
+    @ColumnInfo(name = "pc_person_id") val pcPersonId: String,
+    @ColumnInfo(name = "photo_count") val photoCount: Int,
+    @ColumnInfo(name = "album_count") val albumCount: Int,
+    @ColumnInfo(name = "album_names_csv") val albumNamesCsv: String?,
+    @ColumnInfo(name = "bucket_ids_csv") val bucketIdsCsv: String?
+)
+
+data class PersonAlbumCoverageRow(
+    @ColumnInfo(name = "person_id") val personId: Long,
+    @ColumnInfo(name = "photo_count") val photoCount: Int,
+    @ColumnInfo(name = "album_count") val albumCount: Int,
+    @ColumnInfo(name = "album_names_csv") val albumNamesCsv: String?,
+    @ColumnInfo(name = "bucket_ids_csv") val bucketIdsCsv: String?
+)
+
 @Dao
 interface GalleryDao {
 
@@ -394,7 +420,15 @@ interface GalleryDao {
             mc.bucket_id AS bucket_id,
             mc.album AS album_name,
             COUNT(DISTINCT mc.mobile_uri) AS item_count,
-            MAX(mc.mobile_uri) AS cover_uri,
+            (SELECT mc2.mobile_uri
+             FROM media_copies mc2
+             INNER JOIN media_items mi2 ON mi2.id = mc2.media_id
+             WHERE mc2.volume_name = mc.volume_name
+               AND mc2.bucket_id = mc.bucket_id
+               AND mc2.accessible = 1
+               AND mc2.copy_removal_state = 'active'
+             ORDER BY COALESCE(mi2.captured_at_utc, mi2.capture_date_only, mi2.updated_at) DESC, mc2.mobile_uri DESC
+             LIMIT 1) AS cover_uri,
             CASE WHEN ea.bucket_id IS NOT NULL THEN 1 ELSE 0 END AS is_excluded,
             ea.cleanup_state AS cleanup_state
         FROM media_copies mc
@@ -631,7 +665,37 @@ interface GalleryDao {
                  ORDER BY f3.quality_score DESC
                  LIMIT 1)
             ) AS cover_uri,
-            (SELECT cf2.bbox_norm_json FROM faces cf2 WHERE cf2.id = p.cover_face_id AND cf2.person_id = p.id LIMIT 1) AS cover_bbox_json,
+            COALESCE(
+                (SELECT cf2.bbox_norm_json
+                 FROM faces cf2
+                 INNER JOIN media_items mi4 ON mi4.id = cf2.media_id
+                 INNER JOIN media_copies mc4 ON mc4.media_id = mi4.id
+                 WHERE cf2.id = p.cover_face_id
+                   AND cf2.person_id = p.id
+                   AND mi4.pc_analysis_state != 'excluded'
+                   AND mc4.accessible = 1
+                   AND mc4.copy_removal_state = 'active'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM excluded_albums ea4
+                       WHERE ea4.volume_name = mc4.volume_name AND ea4.bucket_id = mc4.bucket_id
+                   )
+                 LIMIT 1),
+                (SELECT f4.bbox_norm_json
+                 FROM faces f4
+                 INNER JOIN media_items mi5 ON mi5.id = f4.media_id
+                 INNER JOIN media_copies mc5 ON mc5.media_id = mi5.id
+                 WHERE f4.person_id = p.id
+                   AND f4.review_state != 'rejected'
+                   AND mi5.pc_analysis_state != 'excluded'
+                   AND mc5.accessible = 1
+                   AND mc5.copy_removal_state = 'active'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM excluded_albums ea5
+                       WHERE ea5.volume_name = mc5.volume_name AND ea5.bucket_id = mc5.bucket_id
+                   )
+                 ORDER BY f4.quality_score DESC
+                 LIMIT 1)
+            ) AS cover_bbox_json,
             (SELECT COUNT(*) FROM faces uf
              WHERE (uf.person_id = p.id OR uf.suggested_person_uuid = p.person_uuid)
                AND uf.review_state = 'uncertain') AS uncertain_count
@@ -824,6 +888,145 @@ interface GalleryDao {
 
     @Query("SELECT DISTINCT media_id FROM faces WHERE person_id = :personId")
     suspend fun getMediaIdsForPerson(personId: Long): List<Long>
+
+    // --- Face Cluster Management Queries ---
+    @Query("SELECT * FROM faces WHERE id IN (:faceIds)")
+    suspend fun getFacesByIds(faceIds: List<Long>): List<FaceEntity>
+
+    @Query(
+        """
+        SELECT f.*, MIN(mc.mobile_uri) AS mobile_uri, mi.file_hash AS file_hash,
+               mc.album AS album, mc.bucket_id AS bucket_id, mi.media_type AS media_type
+        FROM faces f
+        INNER JOIN media_items mi ON mi.id = f.media_id
+        INNER JOIN media_copies mc ON mc.media_id = mi.id
+        WHERE f.pc_id = :pcId
+          AND f.pc_person_id = :pcPersonId
+          AND f.review_state != 'rejected'
+          AND mi.pc_analysis_state != 'excluded'
+          AND mc.accessible = 1
+          AND mc.copy_removal_state = 'active'
+          AND NOT EXISTS (
+              SELECT 1 FROM excluded_albums ea
+              WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+          )
+        GROUP BY f.id
+        ORDER BY f.quality_score DESC, f.id DESC
+        """
+    )
+    fun observeClusterFaceTiles(pcId: String, pcPersonId: String): Flow<List<ClusterFaceTileRow>>
+
+    @Query(
+        """
+        SELECT f.*, MIN(mc.mobile_uri) AS mobile_uri, mi.file_hash AS file_hash,
+               mc.album AS album, mc.bucket_id AS bucket_id, mi.media_type AS media_type
+        FROM faces f
+        INNER JOIN media_items mi ON mi.id = f.media_id
+        INNER JOIN media_copies mc ON mc.media_id = mi.id
+        WHERE f.person_id = :personId
+          AND f.review_state != 'rejected'
+          AND mi.pc_analysis_state != 'excluded'
+          AND mc.accessible = 1
+          AND mc.copy_removal_state = 'active'
+          AND NOT EXISTS (
+              SELECT 1 FROM excluded_albums ea
+              WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+          )
+        GROUP BY f.id
+        ORDER BY f.quality_score DESC, f.id DESC
+        """
+    )
+    fun observePersonFaceTiles(personId: Long): Flow<List<ClusterFaceTileRow>>
+
+    @Query(
+        """
+        SELECT
+            f.pc_id AS pc_id,
+            f.pc_person_id AS pc_person_id,
+            COUNT(DISTINCT mi.id) AS photo_count,
+            COUNT(DISTINCT mc.bucket_id) AS album_count,
+            GROUP_CONCAT(mc.album, CHAR(31)) AS album_names_csv,
+            GROUP_CONCAT(mc.bucket_id, CHAR(31)) AS bucket_ids_csv
+        FROM faces f
+        INNER JOIN media_items mi ON mi.id = f.media_id
+        INNER JOIN media_copies mc ON mc.media_id = mi.id
+        WHERE f.pc_id IS NOT NULL
+          AND f.pc_person_id IS NOT NULL
+          AND f.review_state != 'rejected'
+          AND mi.pc_analysis_state != 'excluded'
+          AND mc.accessible = 1
+          AND mc.copy_removal_state = 'active'
+          AND NOT EXISTS (
+              SELECT 1 FROM excluded_albums ea
+              WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+          )
+        GROUP BY f.pc_id, f.pc_person_id
+        """
+    )
+    fun observeClusterAlbumCoverage(): Flow<List<ClusterAlbumCoverageRow>>
+
+    @Query(
+        """
+        SELECT
+            f.person_id AS person_id,
+            COUNT(DISTINCT mi.id) AS photo_count,
+            COUNT(DISTINCT mc.bucket_id) AS album_count,
+            GROUP_CONCAT(mc.album, CHAR(31)) AS album_names_csv,
+            GROUP_CONCAT(mc.bucket_id, CHAR(31)) AS bucket_ids_csv
+        FROM faces f
+        INNER JOIN media_items mi ON mi.id = f.media_id
+        INNER JOIN media_copies mc ON mc.media_id = mi.id
+        WHERE f.person_id IS NOT NULL
+          AND f.review_state != 'rejected'
+          AND mi.pc_analysis_state != 'excluded'
+          AND mc.accessible = 1
+          AND mc.copy_removal_state = 'active'
+          AND NOT EXISTS (
+              SELECT 1 FROM excluded_albums ea
+              WHERE ea.volume_name = mc.volume_name AND ea.bucket_id = mc.bucket_id
+          )
+        GROUP BY f.person_id
+        """
+    )
+    fun observePersonAlbumCoverage(): Flow<List<PersonAlbumCoverageRow>>
+
+    @Query(
+        """
+        UPDATE faces
+        SET pc_id = :targetPcId,
+            pc_person_id = :targetPcPersonId
+        WHERE pc_id = :sourcePcId
+          AND pc_person_id = :sourcePcPersonId
+          AND review_state != 'rejected'
+        """
+    )
+    suspend fun reassignClusterFaces(
+        sourcePcId: String,
+        sourcePcPersonId: String,
+        targetPcId: String,
+        targetPcPersonId: String
+    )
+
+    @Query(
+        """
+        UPDATE faces
+        SET pc_id = :targetPcId,
+            pc_person_id = :targetPcPersonId,
+            person_id = :targetPersonId,
+            review_state = :reviewState,
+            manual_lock = :manualLock,
+            suggested_person_uuid = NULL
+        WHERE id IN (:faceIds)
+        """
+    )
+    suspend fun moveSpecificFaces(
+        faceIds: List<Long>,
+        targetPcId: String?,
+        targetPcPersonId: String?,
+        targetPersonId: Long?,
+        reviewState: String,
+        manualLock: Boolean
+    )
 
     // --- Corrections, Rejections & Undo Log ---
     @Insert(onConflict = OnConflictStrategy.REPLACE)

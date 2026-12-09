@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
@@ -28,7 +29,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncUploadEntity::class,
         MediaEmbeddingEntity::class
     ],
-    version = 2,
+    version = 4,
     exportSchema = false
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -47,6 +48,34 @@ abstract class GalleryDatabase : RoomDatabase() {
         private var sharedInstance: GalleryDatabase? = null
 
         private val ftsInitLock = Any()
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Ensure v2 composite lookup indices exist on upgraded v1 databases without destructive reset
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_embeddings_model_id_model_revision_media_id` ON `media_embeddings` (`model_id`, `model_revision`, `media_id`)"
+                )
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_video_moments_actor_person_uuid` ON `video_moments` (`actor_person_uuid`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_faces_suggested_person_uuid_review_state` ON `faces` (`suggested_person_uuid`, `review_state`)"
+                )
+            }
+        }
+
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `faces` ADD COLUMN `descriptor_b64` TEXT"
+                )
+            }
+        }
 
         fun create(context: Context, inMemory: Boolean = false): GalleryDatabase {
             if (!inMemory) {
@@ -76,14 +105,17 @@ abstract class GalleryDatabase : RoomDatabase() {
                         .allowMainThreadQueries()
                 } else {
                     Room.databaseBuilder(appCtx, GalleryDatabase::class.java, DB_NAME)
-                        .fallbackToDestructiveMigration(dropAllTables = true)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 }
 
                 val db = builder.addCallback(callback).build()
                 holder[0] = db
 
-                // Force initial table + FTS creation synchronously so first search never hits missing virtual table
-                ensureFtsTable(db.openHelper.writableDatabase, db)
+                // For in-memory test DBs, initialize FTS tables eagerly before raw queries;
+                // for on-disk DBs, Room's onCreate/onOpen callback runs ensureFtsTable off the main thread.
+                if (inMemory) {
+                    ensureFtsTable(db.openHelper.writableDatabase, db)
+                }
 
                 if (!inMemory) {
                     sharedInstance = db

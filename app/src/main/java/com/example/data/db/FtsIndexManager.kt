@@ -108,27 +108,27 @@ class FtsIndexManager(private val database: GalleryDatabase) {
                 albumText = albumText,
                 transcriptText = transcriptCombined
             )
-            if (!fuzzyDoc.isEmpty) {
-                db.execSQL(
-                    """
-                    INSERT INTO media_fuzzy_fts (
-                        media_id, moment_id,
-                        person_exact_tokens, person_phonetic_tokens, person_ngram_tokens,
-                        id_exact_tokens, id_confusable_tokens, id_ngram_tokens
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """.trimIndent(),
-                    arrayOf<Any>(
-                        mediaId,
-                        0L,
-                        fuzzyDoc.personExactTokens,
-                        fuzzyDoc.personPhoneticTokens,
-                        fuzzyDoc.personNgramTokens,
-                        fuzzyDoc.idExactTokens,
-                        fuzzyDoc.idConfusableTokens,
-                        fuzzyDoc.idNgramTokens
-                    )
+            // Always store a 1:1 marker row in media_fuzzy_fts (even when token columns are empty)
+            // so findMissingMediaIds() accurately distinguishes unindexed items from plain photos.
+            db.execSQL(
+                """
+                INSERT INTO media_fuzzy_fts (
+                    media_id, moment_id,
+                    person_exact_tokens, person_phonetic_tokens, person_ngram_tokens,
+                    id_exact_tokens, id_confusable_tokens, id_ngram_tokens
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+                arrayOf<Any>(
+                    mediaId,
+                    0L,
+                    fuzzyDoc.personExactTokens,
+                    fuzzyDoc.personPhoneticTokens,
+                    fuzzyDoc.personNgramTokens,
+                    fuzzyDoc.idExactTokens,
+                    fuzzyDoc.idConfusableTokens,
+                    fuzzyDoc.idNgramTokens
                 )
-            }
+            )
             for (moment in moments) {
                 val mTranscript = moment.transcript.orEmpty()
                 val mScene = moment.sceneCaption.orEmpty()
@@ -643,17 +643,25 @@ class FtsIndexManager(private val database: GalleryDatabase) {
     }
 
     /**
-     * Detects active media items missing from `media_fts` (e.g., after an interrupted migration
-     * or crash) so background self-healing can rebuild only the missing rows cleanly.
+     * Detects active media items missing from `media_fts` or `media_fuzzy_fts` (e.g., after an
+     * interrupted migration, upgrade, or crash) so background self-healing rebuilds only missing rows.
      */
     fun findMissingMediaIds(expectedMediaIds: Collection<Long>): List<Long> {
         if (expectedMediaIds.isEmpty()) return emptyList()
-        val indexedIds = HashSet<Long>()
+        val mainIndexedIds = HashSet<Long>()
+        val fuzzyIndexedIds = HashSet<Long>()
         val db = database.openHelper.readableDatabase
         fun loadIndexed() {
+            mainIndexedIds.clear()
+            fuzzyIndexedIds.clear()
             db.query("SELECT DISTINCT media_id FROM media_fts", emptyArray()).use { c ->
                 while (c.moveToNext()) {
-                    indexedIds.add(c.getLong(0))
+                    mainIndexedIds.add(c.getLong(0))
+                }
+            }
+            db.query("SELECT DISTINCT media_id FROM media_fuzzy_fts", emptyArray()).use { c ->
+                while (c.moveToNext()) {
+                    fuzzyIndexedIds.add(c.getLong(0))
                 }
             }
         }
@@ -667,7 +675,7 @@ class FtsIndexManager(private val database: GalleryDatabase) {
             GalleryDatabase.ensureFtsTable(database.openHelper.writableDatabase, database)
             runCatching { loadIndexed() }
         }
-        return expectedMediaIds.filter { it !in indexedIds }
+        return expectedMediaIds.filter { it !in mainIndexedIds || it !in fuzzyIndexedIds }
     }
 
     companion object {

@@ -1,17 +1,27 @@
 package com.example.ui
 
+import android.Manifest
+import android.content.ClipData
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.media.MediaAccessLevel
 import com.example.media.MediaLibrarySyncManager
+import com.example.search.AndroidSpeechRecognitionEngine
+import com.example.search.VoiceRecognitionEngine
+import com.example.search.VoiceSearchController
+import com.example.ui.components.FloatingVoiceSearchButton
+import com.example.ui.components.VoiceSearchLiveSheet
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -74,7 +84,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -88,6 +97,7 @@ import com.example.data.db.TimelineMediaItem
 import com.example.sync.PcConnectionUiState
 import com.example.ui.screens.AlbumDetailScreen
 import com.example.ui.screens.AlbumsScreen
+import com.example.ui.screens.FaceClusterManagerScreen
 import com.example.ui.screens.FaceReviewQueueScreen
 import com.example.ui.screens.MediaViewerScreen
 import com.example.ui.screens.PcSyncControlCenterScreen
@@ -120,6 +130,7 @@ sealed interface AppDestination {
     data class AlbumDetail(val volumeName: String, val bucketId: String, val albumName: String) : AppDestination
     data class PersonDetail(val personId: Long) : AppDestination
     data class FaceReviewQueue(val initialPersonId: Long? = null) : AppDestination
+    data class FaceClusterManager(val initialPersonId: Long? = null) : AppDestination
     data class MediaViewer(
         val items: List<TimelineMediaItem>,
         val initialIndex: Int,
@@ -131,29 +142,96 @@ sealed interface AppDestination {
 }
 
 @Composable
-fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
+fun AiGalleryApp(
+    viewModel: GalleryViewModel = viewModel(),
+    voiceEngineFactory: ((Context) -> VoiceRecognitionEngine)? = null
+) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val syncCounts by viewModel.syncCounts.collectAsStateWithLifecycle()
     val pcSyncUi by viewModel.pcSyncUi.collectAsStateWithLifecycle()
     val snackbarNote by viewModel.snackbar.collectAsStateWithLifecycle()
+    val selectedUris by viewModel.selectedUris.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
 
     AiGalleryTheme(themeMode = prefs.themeMode) {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
         val snackbarHostState = remember { SnackbarHostState() }
 
-        var activeTab by rememberSaveable { mutableStateOf(PrimaryTab.PHOTOS) }
-        var backStack by remember { mutableStateOf<List<AppDestination>>(listOf(AppDestination.RootTabs)) }
+        val activeTab by viewModel.activeTab.collectAsStateWithLifecycle()
+        val backStack by viewModel.backStack.collectAsStateWithLifecycle()
+        var voiceAlternates by remember { mutableStateOf<List<String>>(emptyList()) }
         val currentDestination = backStack.lastOrNull() ?: AppDestination.RootTabs
 
+        // Open Android share sheet whenever a video moment clip finishes exporting
+        LaunchedEffect(viewModel) {
+            viewModel.exportedClipShareUri.collect { clipUri ->
+                runCatching {
+                    val shareIntent = viewModel.clipExporter.buildShareIntent(clipUri, "video/mp4")
+                    context.startActivity(Intent.createChooser(shareIntent, "Share video clip"))
+                }.onFailure {
+                    viewModel.showMessage("Clip saved, but could not open share sheet")
+                }
+            }
+        }
+
+        val voiceController = remember(context, voiceEngineFactory) {
+            val engine = voiceEngineFactory?.invoke(context)
+                ?: AndroidSpeechRecognitionEngine(context.applicationContext)
+            VoiceSearchController(
+                engine = engine,
+                onPartialQuery = { partial ->
+                    viewModel.updateSearchQuery(partial, immediate = false)
+                },
+                onCommitQuery = { spoken ->
+                    viewModel.navigateToRootTab(PrimaryTab.SEARCH)
+                    viewModel.submitSearchQuery(spoken)
+                }
+            )
+        }
+        val voiceState by voiceController.state.collectAsStateWithLifecycle()
+
+        LaunchedEffect(voiceState.alternateTranscripts) {
+            if (voiceState.alternateTranscripts.isNotEmpty()) {
+                voiceAlternates = voiceState.alternateTranscripts
+            }
+        }
+        LaunchedEffect(searchQuery) {
+            if (searchQuery.isBlank()) {
+                voiceAlternates = emptyList()
+            }
+        }
+        DisposableEffect(voiceController) {
+            onDispose { voiceController.destroy() }
+        }
+
+        val micPermissionLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            if (granted) {
+                voiceController.openAndStartListening()
+            } else {
+                voiceController.onPermissionDenied()
+            }
+        }
+
+        val launchVoiceSearch: () -> Unit = {
+            val hasMicPermission = voiceEngineFactory != null ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (hasMicPermission) {
+                voiceController.openAndStartListening()
+            } else {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+
         fun navigateTo(dest: AppDestination) {
-            backStack = backStack + dest
+            viewModel.navigateTo(dest)
         }
 
         fun navigateBack() {
-            if (backStack.size > 1) {
-                backStack = backStack.dropLast(1)
-            }
+            viewModel.navigateBack()
         }
 
         // Handle system Back on all sub-screens
@@ -243,13 +321,28 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                 scope.launch {
                     runCatching {
                         withContext(Dispatchers.IO) {
-                            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                            val stream = context.contentResolver.openInputStream(uri)
                                 ?: error("Could not open backup file")
+                            stream.bufferedReader(Charsets.UTF_8).use { reader ->
+                                val maxChars = com.example.data.BackupRestoreManager.MAX_BACKUP_JSON_CHARS
+                                val sb = StringBuilder()
+                                val buf = CharArray(8192)
+                                while (true) {
+                                    val n = reader.read(buf)
+                                    if (n < 0) break
+                                    if (sb.length + n > maxChars) {
+                                        error("Backup file is too large (exceeds 10 MB limit).")
+                                    }
+                                    sb.append(buf, 0, n)
+                                }
+                                sb.toString()
+                            }
                         }
                     }.onSuccess { raw ->
                         viewModel.previewRestoreJson(raw)
-                    }.onFailure {
-                        viewModel.showMessage("Could not open backup file")
+                    }.onFailure { err ->
+                        if (err is kotlinx.coroutines.CancellationException) throw err
+                        viewModel.showMessage(err.localizedMessage ?: "Could not open backup file")
                     }
                 }
             }
@@ -259,20 +352,28 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
             if (uris.isEmpty()) return
             runCatching {
                 val parsed = uris.map { android.net.Uri.parse(it) }
+                val sharedClipData = ClipData.newRawUri("media", parsed.first()).apply {
+                    parsed.drop(1).forEach { addItem(ClipData.Item(it)) }
+                }
                 val intent = if (parsed.size == 1) {
                     Intent(Intent.ACTION_SEND).apply {
                         type = "*/*"
                         putExtra(Intent.EXTRA_STREAM, parsed.first())
+                        clipData = sharedClipData
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                 } else {
                     Intent(Intent.ACTION_SEND_MULTIPLE).apply {
                         type = "*/*"
                         putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(parsed))
+                        clipData = sharedClipData
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                 }
-                context.startActivity(Intent.createChooser(intent, "Share media"))
+                val chooser = Intent.createChooser(intent, "Share media").apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(chooser)
             }.onFailure {
                 viewModel.showMessage("Could not open system share sheet")
             }
@@ -309,14 +410,17 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                         if (useNavRail) {
                             NavigationRail(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                modifier = Modifier.fillMaxHeight()
+                                modifier = Modifier
+                                    .fillMaxHeight()
+                                    .statusBarsPadding()
+                                    .navigationBarsPadding()
                             ) {
                                 Spacer(Modifier.height(16.dp))
                                 PrimaryTab.entries.forEach { tab ->
                                     val selected = activeTab == tab
                                     NavigationRailItem(
                                         selected = selected,
-                                        onClick = { activeTab = tab },
+                                        onClick = { viewModel.selectTab(tab) },
                                         icon = {
                                             Icon(
                                                 imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -340,7 +444,12 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                         Scaffold(
                             containerColor = MaterialTheme.colorScheme.background,
                             contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                            snackbarHost = { SnackbarHost(snackbarHostState) },
+                            snackbarHost = {
+                                SnackbarHost(
+                                    hostState = snackbarHostState,
+                                    modifier = if (useNavRail) Modifier.navigationBarsPadding() else Modifier
+                                )
+                            },
                             topBar = {
                                 GalleryTopHeader(
                                     title = activeTab.label,
@@ -350,6 +459,19 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                     onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
                                     onOpenSettings = { navigateTo(AppDestination.Settings) }
                                 )
+                            },
+                            floatingActionButton = {
+                                val hideForSelection = activeTab == PrimaryTab.PHOTOS && selectedUris.isNotEmpty()
+                                if (!hideForSelection && !voiceState.isOverlayVisible) {
+                                    Box(modifier = if (useNavRail) Modifier.navigationBarsPadding() else Modifier) {
+                                        FloatingVoiceSearchButton(
+                                            isListening = voiceState.isListeningOrPreparing,
+                                            expanded = activeTab != PrimaryTab.SEARCH || searchQuery.isBlank(),
+                                            reducedMotion = prefs.reducedMotionEnabled,
+                                            onClick = launchVoiceSearch
+                                        )
+                                    }
+                                }
                             },
                             bottomBar = {
                                 if (!useNavRail) {
@@ -361,7 +483,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                             val selected = activeTab == tab
                                             NavigationBarItem(
                                                 selected = selected,
-                                                onClick = { activeTab = tab },
+                                                onClick = { viewModel.selectTab(tab) },
                                                 icon = {
                                                     Icon(
                                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -387,6 +509,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .padding(innerPadding)
+                                    .let { if (useNavRail) it.navigationBarsPadding() else it }
                             ) {
                                 when (activeTab) {
                                     PrimaryTab.PHOTOS -> PhotosScreen(
@@ -405,14 +528,18 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                         onOpenViewer = { list, idx, ts ->
                                             navigateTo(AppDestination.MediaViewer(list, idx, ts))
                                         },
-                                        onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) }
+                                        onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
+                                        voiceAlternates = voiceAlternates,
+                                        onDismissVoiceAlternates = { voiceAlternates = emptyList() },
+                                        onOpenVoiceSearch = launchVoiceSearch
                                     )
 
                                     PrimaryTab.PEOPLE -> PeopleScreen(
                                         viewModel = viewModel,
                                         onOpenPerson = { pid -> navigateTo(AppDestination.PersonDetail(pid)) },
                                         onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
-                                        onOpenFaceReview = { navigateTo(AppDestination.FaceReviewQueue()) }
+                                        onOpenFaceReview = { navigateTo(AppDestination.FaceReviewQueue()) },
+                                        onOpenClusterManager = { navigateTo(AppDestination.FaceClusterManager()) }
                                     )
 
                                     PrimaryTab.ALBUMS -> AlbumsScreen(
@@ -434,6 +561,28 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             }
                         }
                     }
+
+                    VoiceSearchLiveSheet(
+                        state = voiceState,
+                        reducedMotion = prefs.reducedMotionEnabled,
+                        onSelectLanguage = { mode -> voiceController.selectLanguageMode(mode) },
+                        onMicPrimaryAction = {
+                            if (voiceState.isListeningOrPreparing) {
+                                voiceController.stopAndCommitIfPossible()
+                            } else {
+                                launchVoiceSearch()
+                            }
+                        },
+                        onCommitQuery = { spoken ->
+                            voiceAlternates = emptyList()
+                            voiceController.commitManualOrAlternateQuery(spoken)
+                        },
+                        onRequestMicPermission = {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onOpenAppSettings = openAppPermissionSettings,
+                        onDismiss = { voiceController.dismiss() }
+                    )
                 }
             }
 
@@ -477,6 +626,9 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                 },
                                 onOpenFaceReview = { pid ->
                                     navigateTo(AppDestination.FaceReviewQueue(initialPersonId = pid))
+                                },
+                                onOpenClusterManager = { pid ->
+                                    navigateTo(AppDestination.FaceClusterManager(initialPersonId = pid))
                                 }
                             )
                         }
@@ -491,13 +643,40 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                             )
                         }
 
+                        is AppDestination.FaceClusterManager -> {
+                            val unnamedGroups by viewModel.unnamedPcGroups.collectAsStateWithLifecycle()
+                            val confirmedPeople by viewModel.confirmedPeople.collectAsStateWithLifecycle()
+                            val albums by viewModel.albums.collectAsStateWithLifecycle()
+                            val clusterCoverage by viewModel.clusterAlbumCoverageMap.collectAsStateWithLifecycle()
+                            val personCoverage by viewModel.personAlbumCoverageMap.collectAsStateWithLifecycle()
+                            FaceClusterManagerScreen(
+                                unnamedGroups = unnamedGroups,
+                                confirmedPeople = confirmedPeople,
+                                albums = albums,
+                                clusterCoverageMap = clusterCoverage,
+                                personCoverageMap = personCoverage,
+                                observeClusterFaceTiles = viewModel::observeClusterFaceTiles,
+                                observePersonFaceTiles = viewModel::observePersonFaceTiles,
+                                onBack = ::navigateBack,
+                                onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
+                                onQuickTagCluster = viewModel::quickTagClusterWithFamilyAlias,
+                                onAddFamilyAliasToPerson = viewModel::addFamilyAliasToPerson,
+                                onMergeUnnamedClusters = viewModel::mergeUnnamedClusters,
+                                onLinkClusterToPerson = viewModel::linkPcGroupToExistingPerson,
+                                onSplitFacesFromCluster = viewModel::splitFacesFromCluster,
+                                onSplitFacesFromPerson = viewModel::splitFacesFromPerson,
+                                onHideCluster = viewModel::hidePcPersonGroup,
+                                onOpenPersonDetail = { pid -> navigateTo(AppDestination.PersonDetail(pid)) },
+                                initialInspectPersonId = dest.initialPersonId
+                            )
+                        }
+
                         AppDestination.PcSyncCenter -> {
                             PcSyncControlCenterScreen(
                                 viewModel = viewModel,
                                 onBack = ::navigateBack,
                                 onChooseAlbums = {
-                                    backStack = listOf(AppDestination.RootTabs)
-                                    activeTab = PrimaryTab.ALBUMS
+                                    viewModel.navigateToRootTab(PrimaryTab.ALBUMS)
                                 }
                             )
                         }
@@ -508,8 +687,7 @@ fun AiGalleryApp(viewModel: GalleryViewModel = viewModel()) {
                                 onBack = ::navigateBack,
                                 onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
                                 onOpenAlbums = {
-                                    backStack = listOf(AppDestination.RootTabs)
-                                    activeTab = PrimaryTab.ALBUMS
+                                    viewModel.navigateToRootTab(PrimaryTab.ALBUMS)
                                 },
                                 onOpenRecentlyRemoved = { navigateTo(AppDestination.RecentlyRemoved) },
                                 onExportBackup = { exportBackupLauncher.launch("ai_gallery_backup.json") },
@@ -556,7 +734,6 @@ private fun GalleryTopHeader(
     onOpenSettings: () -> Unit
 ) {
     val semantic = LocalGallerySemanticColors.current
-    val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
     val (pillLabel, dotColor) = when (pcUiState) {
         PcConnectionUiState.NO_PC_CONNECTED -> "Connect PC" to MaterialTheme.colorScheme.outline
         PcConnectionUiState.TRANSFERRING -> "Sending…" to MaterialTheme.colorScheme.primary
@@ -571,82 +748,85 @@ private fun GalleryTopHeader(
         color = MaterialTheme.colorScheme.background,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = if (isCompactWidth) 14.dp else 20.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Text(
-                text = title,
-                style = if (isCompactWidth) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
-                color = MaterialTheme.colorScheme.onBackground,
-                maxLines = 1,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isCompactWidth = maxWidth < 370.dp
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = if (isCompactWidth) 14.dp else 20.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
-                    modifier = Modifier
-                        .heightIn(min = 38.dp)
-                        .widthIn(min = if (isCompactWidth) 96.dp else 118.dp, max = if (isCompactWidth) 156.dp else 196.dp)
-                        .let { if (reducedMotion) it else it.animateContentSize(animationSpec = tween(180)) }
-                        .clip(RoundedCornerShape(24.dp))
-                        .clickable(onClick = onOpenPcSync)
-                        .testTag("top_pc_status_button")
-                        .semantics { contentDescription = "Open PC and Sync status: $pillLabel" }
+                Text(
+                    text = title,
+                    style = if (isCompactWidth) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineMedium,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = if (isCompactWidth) 10.dp else 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .widthIn(min = if (isCompactWidth) 96.dp else 118.dp, max = if (isCompactWidth) 156.dp else 196.dp)
+                            .let { if (reducedMotion) it else it.animateContentSize(animationSpec = tween(180)) }
+                            .clip(RoundedCornerShape(24.dp))
+                            .clickable(onClick = onOpenPcSync)
+                            .testTag("top_pc_status_button")
+                            .semantics { contentDescription = "Open PC and Sync status: $pillLabel" }
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(dotColor)
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = if (isCompactWidth) 10.dp else 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor)
+                            )
+                            Icon(
+                                imageVector = Icons.Filled.Computer,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = pillLabel,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = FontWeight.Medium,
+                                    fontFeatureSettings = "tnum"
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("top_settings_button")
+                    ) {
                         Icon(
-                            imageVector = Icons.Filled.Computer,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "Open settings",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Text(
-                            text = pillLabel,
-                            style = MaterialTheme.typography.labelMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                fontFeatureSettings = "tnum"
-                            ),
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
-                }
-
-                IconButton(
-                    onClick = onOpenSettings,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .testTag("top_settings_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Settings,
-                        contentDescription = "Open settings",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }

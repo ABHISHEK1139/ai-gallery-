@@ -10,6 +10,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -60,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -67,7 +69,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -117,7 +118,6 @@ fun PhotosScreen(
     var customAlbumName by remember { mutableStateOf("") }
     var selectedTargetBucketId by remember { mutableStateOf<String?>(null) }
 
-    val isCompactWidth = LocalConfiguration.current.screenWidthDp < 370
     val effectiveColumns = if (prefs.largeThumbnailsEnabled) 2 else prefs.gridColumns.coerceIn(2, 4)
     val inSelectionMode = selectedUris.isNotEmpty()
     BackHandler(enabled = inSelectionMode) {
@@ -126,7 +126,18 @@ fun PhotosScreen(
     val pendingCount = syncCounts.waitingCount + syncCounts.failedCount
     val showPendingBanner = pendingCount > 0 && pendingCount != prefs.dismissedPendingBannerCount
 
-    val grouped = remember(timeline) { buildDateGroupedGrid(timeline) }
+    val grouped by produceState(
+        initialValue = if (timeline.size <= 300) buildDateGroupedGrid(timeline) else GroupedGridResult(emptyList()),
+        key1 = timeline
+    ) {
+        value = if (timeline.size <= 300) {
+            buildDateGroupedGrid(timeline)
+        } else {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                buildDateGroupedGrid(timeline)
+            }
+        }
+    }
     val dateJumpAnchors = remember(grouped) {
         grouped.entries.mapIndexedNotNull { idx, entry ->
             if (entry is PhotoGridEntry.DateHeader) entry.label to idx else null
@@ -248,115 +259,118 @@ fun PhotosScreen(
             )
         } else {
             // Compact toolbar: Library Refresh (and Manage Access when limited) + Large Thumbnails + Grid Density
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = if (isCompactWidth) 12.dp else 16.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp)
-            ) {
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val isCompactWidth = maxWidth < 370.dp
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = if (isCompactWidth) 12.dp else 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp)
                 ) {
-                    if (mediaAccessLevel == MediaAccessLevel.LIMITED) {
-                        OutlinedButton(
-                            onClick = onRequestMediaAccess,
-                            contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .heightIn(min = 44.dp)
-                                .testTag("photos_manage_limited_access_button")
-                        ) {
-                            Icon(
-                                Icons.Filled.PhotoLibrary,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(if (isCompactWidth) 4.dp else 6.dp))
-                            Text(
-                                text = "Manage access",
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    } else if (mediaAccessLevel == MediaAccessLevel.DENIED) {
-                        OutlinedButton(
-                            onClick = onRequestMediaAccess,
-                            contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
-                            modifier = Modifier
-                                .weight(1f, fill = false)
-                                .heightIn(min = 44.dp)
-                                .testTag("photos_allow_access_button")
-                        ) {
-                            Icon(
-                                Icons.Filled.PhotoLibrary,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(if (isCompactWidth) 4.dp else 6.dp))
-                            Text(
-                                text = "Allow access",
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                    IconButton(
-                        onClick = { viewModel.syncDeviceMediaLibrary(silent = false) },
-                        modifier = Modifier
-                            .size(44.dp)
-                            .testTag("photos_refresh_library_button")
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 4.dp else 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Icon(
-                            Icons.Filled.Refresh,
-                            contentDescription = "Refresh device photos and videos",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 2.dp else 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FilterChip(
-                        selected = prefs.largeThumbnailsEnabled,
-                        onClick = { viewModel.setLargeThumbnails(!prefs.largeThumbnailsEnabled) },
-                        label = {
-                            Text(
-                                text = "Large",
-                                maxLines = 1,
-                                softWrap = false,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        },
-                        modifier = Modifier.testTag("photos_large_thumbs_toggle")
-                    )
-                    IconButton(
-                        onClick = {
-                            val nextCols = when (effectiveColumns) {
-                                2 -> 3
-                                3 -> 4
-                                else -> 2
+                        if (mediaAccessLevel == MediaAccessLevel.LIMITED) {
+                            OutlinedButton(
+                                onClick = onRequestMediaAccess,
+                                contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("photos_manage_limited_access_button")
+                            ) {
+                                Icon(
+                                    Icons.Filled.PhotoLibrary,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(if (isCompactWidth) 4.dp else 6.dp))
+                                Text(
+                                    text = "Manage access",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                            if (prefs.largeThumbnailsEnabled) viewModel.setLargeThumbnails(false)
-                            viewModel.setGridColumns(nextCols)
-                        },
-                        modifier = Modifier
-                            .size(44.dp)
-                            .testTag("photos_grid_density_button")
+                        } else if (mediaAccessLevel == MediaAccessLevel.DENIED) {
+                            OutlinedButton(
+                                onClick = onRequestMediaAccess,
+                                contentPadding = PaddingValues(horizontal = if (isCompactWidth) 10.dp else 14.dp, vertical = 8.dp),
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("photos_allow_access_button")
+                            ) {
+                                Icon(
+                                    Icons.Filled.PhotoLibrary,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(if (isCompactWidth) 4.dp else 6.dp))
+                                Text(
+                                    text = "Allow access",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { viewModel.syncDeviceMediaLibrary(silent = false) },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("photos_refresh_library_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.Refresh,
+                                contentDescription = "Refresh device photos and videos",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompactWidth) 2.dp else 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            Icons.Filled.GridView,
-                            contentDescription = "Change grid size ($effectiveColumns columns)",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        FilterChip(
+                            selected = prefs.largeThumbnailsEnabled,
+                            onClick = { viewModel.setLargeThumbnails(!prefs.largeThumbnailsEnabled) },
+                            label = {
+                                Text(
+                                    text = "Large",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            modifier = Modifier.testTag("photos_large_thumbs_toggle")
                         )
+                        IconButton(
+                            onClick = {
+                                val nextCols = when (effectiveColumns) {
+                                    2 -> 3
+                                    3 -> 4
+                                    else -> 2
+                                }
+                                if (prefs.largeThumbnailsEnabled) viewModel.setLargeThumbnails(false)
+                                viewModel.setGridColumns(nextCols)
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("photos_grid_density_button")
+                        ) {
+                            Icon(
+                                Icons.Filled.GridView,
+                                contentDescription = "Change grid size ($effectiveColumns columns)",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -401,7 +415,7 @@ fun PhotosScreen(
             LazyVerticalGrid(
                 columns = GridCells.Fixed(effectiveColumns),
                 state = gridState,
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(start = 4.dp, top = 8.dp, end = 4.dp, bottom = 88.dp),
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
                 verticalArrangement = Arrangement.spacedBy(3.dp),
                 modifier = Modifier

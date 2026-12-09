@@ -181,14 +181,43 @@ for _d in (WORK_DIR, MODELS_DIR, PROFILES_DIR, TEMP_UPLOADS_DIR):
 
 # Per-boot CSRF/DNS-rebinding token for localhost Dashboard API
 DASHBOARD_TOKEN = secrets.token_urlsafe(32)
+_MAX_RATE_LIMIT_IPS = 2048
 
 
-def _atomic_write_json(path: Path, payload: object) -> None:
+def _prune_rate_limit_map(
+    store: Dict[str, List[float]],
+    now: float,
+    window_seconds: float,
+    max_entries: int = _MAX_RATE_LIMIT_IPS,
+) -> None:
+    """Evicts expired IP buckets and enforces an upper bound to prevent unbounded memory growth."""
+    expired_keys = [
+        ip for ip, timestamps in store.items()
+        if not any(now - t < window_seconds for t in timestamps)
+    ]
+    for ip in expired_keys:
+        store.pop(ip, None)
+    if len(store) > max_entries:
+        overflow = len(store) - max_entries
+        oldest_ips = sorted(
+            store.keys(),
+            key=lambda ip: max(store[ip]) if store[ip] else 0.0,
+        )[:overflow]
+        for ip in oldest_ips:
+            store.pop(ip, None)
+
+
+def _atomic_write_json(path: Path, payload: object, mode: Optional[int] = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f"{path.name}.{secrets.token_hex(6)}.tmp")
     data = json.dumps(payload, indent=2, ensure_ascii=False)
     try:
         tmp_path.write_text(data, encoding="utf-8")
+        if mode is not None and os.name != "nt":
+            try:
+                os.chmod(str(tmp_path), mode)
+            except OSError:
+                pass
         for attempt in range(5):
             try:
                 os.replace(str(tmp_path), str(path))
@@ -418,14 +447,23 @@ def _load_dashboard_html_template() -> str:
     )
 
 
-def _render_dashboard_html() -> str:
+def _render_dashboard_html(csp_nonce: Optional[str] = None) -> str:
     template = _load_dashboard_html_template()
     meta_tag = f'<meta name="dashboard-token" content="{DASHBOARD_TOKEN}" />'
     if "__DASHBOARD_TOKEN__" in template:
-        return template.replace("__DASHBOARD_TOKEN__", DASHBOARD_TOKEN)
-    if "</head>" in template:
-        return template.replace("</head>", f"  {meta_tag}\n</head>", 1)
-    return meta_tag + template
+        html = template.replace("__DASHBOARD_TOKEN__", DASHBOARD_TOKEN)
+    elif "</head>" in template:
+        html = template.replace("</head>", f"  {meta_tag}\n</head>", 1)
+    else:
+        html = meta_tag + template
+    if csp_nonce:
+        html = re.sub(
+            r"<script(?![^>]*\bnonce=)",
+            f'<script nonce="{csp_nonce}"',
+            html,
+            flags=re.IGNORECASE,
+        )
+    return html
 
 
 # -----------------------------------------------------------------------------
@@ -951,7 +989,7 @@ class FamilyMemberStore:
             self.members = {}
 
     def _save(self) -> None:
-        _atomic_write_json(self.path, self.members)
+        _atomic_write_json(self.path, self.members, mode=0o600)
 
     def create_member(self, name: str, role: str = "Family Member", avatar_color: str = "#0284c7") -> dict:
         clean_name = (name or "Family Member").strip()[:40]
@@ -1014,9 +1052,10 @@ class FamilyMemberStore:
         now = time.time()
         clean_pin = (pin or "").strip()
         with self.lock:
+            _prune_rate_limit_map(self.pin_failures_by_ip, now, PIN_WINDOW_SECONDS)
             recent = [t for t in self.pin_failures_by_ip.get(client_ip, []) if now - t < PIN_WINDOW_SECONDS]
-            self.pin_failures_by_ip[client_ip] = recent
             if len(recent) >= PIN_MAX_FAILURES:
+                self.pin_failures_by_ip[client_ip] = recent
                 raise HTTPException(
                     status_code=429,
                     detail="Too many failed PIN attempts. Wait 5 minutes before trying again.",
@@ -1024,6 +1063,7 @@ class FamilyMemberStore:
 
             if not re.match(r"^\d{6}$", clean_pin):
                 recent.append(now)
+                self.pin_failures_by_ip[client_ip] = recent
                 raise HTTPException(status_code=401, detail="Invalid or expired pairing PIN")
 
             matched: Optional[dict] = None
@@ -1036,12 +1076,13 @@ class FamilyMemberStore:
 
             if matched is None:
                 recent.append(now)
+                self.pin_failures_by_ip[client_ip] = recent
                 raise HTTPException(status_code=401, detail="Invalid or expired pairing PIN")
 
             # Immediately invalidate one-time PIN so it can never be reused
             matched["pin"] = None
             matched["pin_expires_at"] = 0
-            self.pin_failures_by_ip[client_ip] = []
+            self.pin_failures_by_ip.pop(client_ip, None)
             self._save()
             return dict(matched)
 
@@ -2284,7 +2325,10 @@ def verify_dashboard_request(
 ) -> None:
     """Blocks CSRF and DNS-rebinding against the localhost control plane (IPv4 + IPv6 ::1)."""
     host = _extract_hostname(request.headers.get("host") or "")
-    if host and host not in ("127.0.0.1", "localhost", "::1", "testserver"):
+    allowed_hosts = {"127.0.0.1", "localhost", "::1"}
+    if os.environ.get("AI_GALLERY_TEST_MODE") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+        allowed_hosts.add("testserver")
+    if host and host not in allowed_hosts:
         raise HTTPException(status_code=403, detail="Dashboard is localhost-only")
     origin = request.headers.get("origin")
     if origin:
@@ -2297,20 +2341,23 @@ def verify_dashboard_request(
 
 @ui_app.middleware("http")
 async def add_dashboard_security_headers(request: Request, call_next):
+    csp_nonce = secrets.token_urlsafe(16)
+    request.state.csp_nonce = csp_nonce
     response = await call_next(request)
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        f"default-src 'self'; script-src 'self' 'nonce-{csp_nonce}'; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
     )
     return response
 
 
 @ui_app.get("/", response_class=HTMLResponse)
-def serve_dashboard():
-    return HTMLResponse(_render_dashboard_html())
+def serve_dashboard(request: Request):
+    csp_nonce = getattr(request.state, "csp_nonce", None)
+    return HTMLResponse(_render_dashboard_html(csp_nonce=csp_nonce))
 
 
 @ui_app.get("/api/dashboard")
@@ -2630,8 +2677,12 @@ def authenticate_member(
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
     with _AUTH_FAILURES_LOCK:
+        _prune_rate_limit_map(_AUTH_FAILURES_BY_IP, now, AUTH_WINDOW_SECONDS)
         recent = [t for t in _AUTH_FAILURES_BY_IP.get(client_ip, []) if now - t < AUTH_WINDOW_SECONDS]
-        _AUTH_FAILURES_BY_IP[client_ip] = recent
+        if recent:
+            _AUTH_FAILURES_BY_IP[client_ip] = recent
+        else:
+            _AUTH_FAILURES_BY_IP.pop(client_ip, None)
         if len(recent) >= AUTH_MAX_FAILURES:
             raise HTTPException(status_code=429, detail="Too many failed authentication attempts. Wait 5 minutes.")
 

@@ -65,12 +65,15 @@ class MediaLibrarySyncManager(
     private val ingestor: MediaMetadataIngestor
 ) {
     private val reconcileMutex = Mutex()
+    @Volatile
+    private var lastExternalUriCheckMs: Long = 0L
 
     /**
      * Runs a fast incremental scan of device photos & videos from MediaStore (when permitted)
      * and purges local database data for any photo or video deleted externally by another app.
      */
     suspend fun syncAndReconcile(
+        forceExternalUriCheck: Boolean = false,
         onProgress: (label: String) -> Unit = {}
     ): LibraryReconcileSummary = reconcileMutex.withLock {
         withContext(Dispatchers.IO) {
@@ -125,6 +128,7 @@ class MediaLibrarySyncManager(
                         // Fast path: content untouched; only update album/filename if moved in another app
                         if (existing.album != entry.albumName ||
                             existing.bucketId != entry.bucketId ||
+                            existing.volumeName != entry.volumeName ||
                             existing.displayName != entry.displayName
                         ) {
                             updateCopyMetadataInPlace(existing, entry)
@@ -139,6 +143,7 @@ class MediaLibrarySyncManager(
 
                 // Ingest only newly added or modified files (skipping unchanged items for 20k speed)
                 val totalNew = toIngest.size
+                var sinceLastBump = 0
                 toIngest.forEachIndexed { index, entry ->
                     coroutineContext.ensureActive()
                     if (index == 0 || (index + 1) % 10 == 0 || index + 1 == totalNew) {
@@ -156,9 +161,17 @@ class MediaLibrarySyncManager(
                         dateTakenMs = entry.dateTakenMs,
                         knownWidth = entry.width,
                         knownHeight = entry.height,
-                        knownDurationMs = entry.durationMs
+                        knownDurationMs = entry.durationMs,
+                        bumpRevision = false
                     )
-                    if (ok) addedOrUpdated++
+                    if (ok) {
+                        addedOrUpdated++
+                        sinceLastBump++
+                        if (sinceLastBump >= 50) {
+                            repository.bumpLibraryRevision()
+                            sinceLastBump = 0
+                        }
+                    }
                 }
 
                 // Detect MediaStore originals deleted by other apps (or revoked in Limited Access)
@@ -178,13 +191,21 @@ class MediaLibrarySyncManager(
                 }
             }
 
-            // Also detect externally deleted legacy picker_grant / saf_tree originals
-            val nonMediaStoreCopies = allExistingCopies.filter { it.sourceKind != "mediastore" }
-            for (copy in nonMediaStoreCopies) {
-                coroutineContext.ensureActive()
-                if (isUriDeletedExternally(context, Uri.parse(copy.mobileUri))) {
-                    missingUris.add(copy.mobileUri)
+            // Detect externally deleted legacy picker_grant / saf_tree originals (throttled to avoid
+            // opening thousands of ContentResolver descriptors on every app foreground resume)
+            val nowMs = System.currentTimeMillis()
+            val shouldCheckExternalUris = forceExternalUriCheck ||
+                lastExternalUriCheckMs == 0L ||
+                (nowMs - lastExternalUriCheckMs) >= 5L * 60L * 1000L
+            if (shouldCheckExternalUris) {
+                val nonMediaStoreCopies = allExistingCopies.filter { it.sourceKind != "mediastore" }
+                for (copy in nonMediaStoreCopies) {
+                    coroutineContext.ensureActive()
+                    if (isUriDeletedExternally(context, Uri.parse(copy.mobileUri))) {
+                        missingUris.add(copy.mobileUri)
+                    }
                 }
+                lastExternalUriCheckMs = System.currentTimeMillis()
             }
 
             val deletionResult = if (missingUris.isNotEmpty()) {
@@ -194,7 +215,7 @@ class MediaLibrarySyncManager(
                 ExternalDeletionResult()
             }
 
-            if (moved > 0 && addedOrUpdated == 0 && deletionResult.removedCopyCount == 0) {
+            if ((addedOrUpdated > 0 || moved > 0) && deletionResult.removedCopyCount == 0) {
                 repository.bumpLibraryRevision()
             }
 

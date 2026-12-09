@@ -864,7 +864,7 @@ class HybridRanker(
                 var bonus = 0.0
                 if (fuzzyIdHit != null) {
                     bonus += when (fuzzyIdHit.tier) {
-                        FtsFuzzyAlgorithms.MatchTier.EXACT -> 6.0 * fuzzyIdHit.similarity
+                        FtsFuzzyAlgorithms.MatchTier.EXACT -> 18.0 * fuzzyIdHit.similarity
                         FtsFuzzyAlgorithms.MatchTier.PHONETIC_OR_OCR_NEAR -> 14.0 * fuzzyIdHit.similarity
                         FtsFuzzyAlgorithms.MatchTier.FUZZY_EDIT -> 8.0 * fuzzyIdHit.similarity
                         FtsFuzzyAlgorithms.MatchTier.NONE -> 0.0

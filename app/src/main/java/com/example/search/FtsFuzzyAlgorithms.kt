@@ -226,9 +226,10 @@ object FtsFuzzyAlgorithms {
         val clean = raw.trim().lowercase(Locale.US).filter { it in 'a'..'z' }
         if (clean.length < 2) return clean
 
+        val chSentinel = "\u0001"
         var s = clean
-            .replace("chh", "c")
-            .replace("ch", "c")
+            .replace("chh", chSentinel)
+            .replace("ch", chSentinel)
             .replace("sh", "s")
             .replace("bh", "b")
             .replace("ph", "f")
@@ -245,14 +246,17 @@ object FtsFuzzyAlgorithms {
             .replace("z", "j")
             .replace("y", "i")
 
-        // Replace remaining 'c' (not from 'ch' if kept, wait: normalize both c->k except initial?)
-        // Keep 'c' distinct from 'k' so "chandra" (cndr) doesn't collide with "kandra" (kndr),
-        // while hard 'c' before a/o/u/consonant becomes 'k'
+        // Keep 'c' from 'ch'/'chh' distinct from 'k' so "chandra" (cndr) doesn't collide
+        // with "kandra" (kndr), while hard 'c' before a/o/u/consonant becomes 'k'.
         val mapped = StringBuilder(s.length)
         for (i in s.indices) {
             val ch = s[i]
             val next = s.getOrNull(i + 1)
-            val out = if (ch == 'c' && (next == null || next !in setOf('e', 'i'))) 'k' else ch
+            val out = when {
+                ch == '\u0001' -> 'c'
+                ch == 'c' && (next == null || next !in setOf('e', 'i')) -> 'k'
+                else -> ch
+            }
             if (mapped.isEmpty() || mapped.last() != out) {
                 mapped.append(out)
             }

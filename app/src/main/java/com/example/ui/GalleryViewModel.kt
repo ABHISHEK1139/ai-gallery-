@@ -11,12 +11,15 @@ import com.example.data.EditActionResult
 import com.example.data.GalleryRepository
 import com.example.data.RestorePreview
 import com.example.data.db.AlbumSummary
+import com.example.data.db.ClusterAlbumCoverageRow
+import com.example.data.db.ClusterFaceTileRow
 import com.example.data.db.FaceEntity
 import com.example.data.db.GalleryDatabase
 import com.example.data.db.LibrarySyncCounts
 import com.example.data.db.MemoryNoteEntity
 import com.example.data.db.PairedPcEntity
 import com.example.data.db.PcPersonLinkEntity
+import com.example.data.db.PersonAlbumCoverageRow
 import com.example.data.db.PersonEntity
 import com.example.data.db.PersonWithCount
 import com.example.data.db.TimelineMediaItem
@@ -45,15 +48,20 @@ import com.example.sync.SyncRunOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -98,6 +106,37 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     val backupRestoreManager: BackupRestoreManager = BackupRestoreManager(repository)
     val clipExporter: MediaClipExporter = MediaClipExporter(appContext)
 
+    // --- Config-Change-Safe App Navigation State ---
+    private val _activeTab = MutableStateFlow(PrimaryTab.PHOTOS)
+    val activeTab: StateFlow<PrimaryTab> = _activeTab.asStateFlow()
+
+    private val _backStack = MutableStateFlow<List<AppDestination>>(listOf(AppDestination.RootTabs))
+    val backStack: StateFlow<List<AppDestination>> = _backStack.asStateFlow()
+
+    private val _exportedClipShareUri = MutableSharedFlow<Uri>(extraBufferCapacity = 1)
+    val exportedClipShareUri: SharedFlow<Uri> = _exportedClipShareUri.asSharedFlow()
+
+    fun selectTab(tab: PrimaryTab) {
+        _activeTab.value = tab
+    }
+
+    fun navigateTo(dest: AppDestination) {
+        _backStack.update { stack ->
+            if (stack.lastOrNull() == dest) stack else stack + dest
+        }
+    }
+
+    fun navigateBack() {
+        _backStack.update { stack ->
+            if (stack.size > 1) stack.dropLast(1) else stack
+        }
+    }
+
+    fun navigateToRootTab(tab: PrimaryTab) {
+        _activeTab.value = tab
+        _backStack.value = listOf(AppDestination.RootTabs)
+    }
+
     // --- Core Reactive Library Streams ---
     val preferences: StateFlow<UserPreferences> = preferencesRepository.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
@@ -122,6 +161,18 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     val peoplePendingSync: StateFlow<List<PersonEntity>> = repository.observePeoplePendingSync()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val clusterAlbumCoverageMap: StateFlow<Map<String, ClusterAlbumCoverageRow>> =
+        repository.observeClusterAlbumCoverage()
+            .map { rows ->
+                rows.associateBy { GalleryRepository.clusterKey(it.pcId, it.pcPersonId) }
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
+    val personAlbumCoverageMap: StateFlow<Map<Long, PersonAlbumCoverageRow>> =
+        repository.observePersonAlbumCoverage()
+            .map { rows -> rows.associateBy { it.personId } }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     private val _isIdentitySyncing = MutableStateFlow(false)
     val isIdentitySyncing: StateFlow<Boolean> = _isIdentitySyncing.asStateFlow()
@@ -249,6 +300,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     private var syncJob: Job? = null
     private var identitySyncJob: Job? = null
     private var pendingPairJob: Job? = null
+    private var pinProbeJob: Job? = null
     private var discoveryJob: Job? = null
     private var mediaReconcileJob: Job? = null
     private var mediaObserver: ContentObserver? = null
@@ -317,6 +369,12 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun observeMemoryNote(fileHash: String): Flow<MemoryNoteEntity?> =
         repository.observeMemoryNote(fileHash)
+
+    fun observeClusterFaceTiles(pcId: String, pcPersonId: String): Flow<List<ClusterFaceTileRow>> =
+        repository.observeClusterFaceTiles(pcId, pcPersonId)
+
+    fun observePersonFaceTiles(personId: Long): Flow<List<ClusterFaceTileRow>> =
+        repository.observePersonFaceTiles(personId)
 
     // --- Device Media Library Permission, Auto-Sync & External Deletion Cleanup ---
     fun refreshMediaPermissionAndSync(silent: Boolean = true) {
@@ -482,17 +540,25 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
             _isIngesting.value = true
             var totalAdded = 0
+            var failedFolders = 0
             try {
                 for (raw in uris) {
-                    val treeUri = Uri.parse(raw)
-                    _ingestionLabel.value = "Refreshing ${SafFolderScanner.resolveFolderLabel(appContext, treeUri)}..."
-                    val scan = SafFolderScanner.scanFolderTree(appContext, treeUri)
-                    if (scan.entries.isNotEmpty()) {
-                        val summary = metadataIngestor.ingestSafEntries(scan.entries)
-                        totalAdded += summary.importedCount
+                    try {
+                        val treeUri = Uri.parse(raw)
+                        _ingestionLabel.value = "Refreshing ${SafFolderScanner.resolveFolderLabel(appContext, treeUri)}..."
+                        val scan = SafFolderScanner.scanFolderTree(appContext, treeUri)
+                        if (scan.entries.isNotEmpty()) {
+                            val summary = metadataIngestor.ingestSafEntries(scan.entries)
+                            totalAdded += summary.importedCount
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        failedFolders++
                     }
                 }
-                showMessage("Refreshed connected folders ($totalAdded items checked).")
+                val suffix = if (failedFolders > 0) " ($failedFolders inaccessible)" else ""
+                showMessage("Refreshed connected folders ($totalAdded items checked)$suffix.")
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -523,7 +589,14 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         val resolvedName = matchedAlbum?.albumName ?: cleanName
         val bucketId = matchedAlbum?.bucketId
             ?: targetBucketId?.takeIf { it.isNotBlank() }
-            ?: "custom_${cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_")}"
+            ?: run {
+                val slug = cleanName.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').take(24)
+                val hash8 = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(cleanName.lowercase().toByteArray(Charsets.UTF_8))
+                    .take(4)
+                    .joinToString("") { "%02x".format(it) }
+                if (slug.isNotEmpty()) "custom_${slug}_$hash8" else "custom_$hash8"
+            }
         viewModelScope.launch {
             runCatching { repository.moveCopiesToAlbum(uris, resolvedName, bucketId) }
                 .onSuccess {
@@ -668,7 +741,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             delay(1_200L)
             if (_isSyncing.value) return@launch
             val pcs = runCatching { repository.dao.getAllPairedPcs() }.getOrDefault(emptyList())
-                .filter { !it.certMismatchBlocked && !it.sessionToken.startsWith("pin_") }
+                .filter {
+                    !it.certMismatchBlocked &&
+                        com.example.security.SecureTokenCipher.hasUsableSessionToken(it.sessionToken)
+                }
             if (pcs.isEmpty()) return@launch
             val deviceId = runCatching { preferencesRepository.ensureDeviceId() }.getOrNull() ?: return@launch
             _isIdentitySyncing.value = true
@@ -703,7 +779,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             val eligiblePcs = allPcs.filter {
                 (pcId == null || it.pcId == pcId) &&
                     !it.certMismatchBlocked &&
-                    !it.sessionToken.startsWith("pin_")
+                    com.example.security.SecureTokenCipher.hasUsableSessionToken(it.sessionToken)
             }
             if (eligiblePcs.isEmpty()) {
                 val msg = if (allPcs.any { it.certMismatchBlocked }) {
@@ -757,7 +833,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             runCatching {
                 repository.namePcPersonGroup(pcId, pcPersonId, displayName, relationship, isSelf, customAliases)
             }.onSuccess { handleEditResult(it) }
-                .onFailure { showMessage(it.localizedMessage ?: "Could not save name") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not save name")
+                }
         }
     }
 
@@ -766,7 +845,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             runCatching {
                 repository.linkPcGroupToExistingPerson(pcId, pcPersonId, targetPersonId)
             }.onSuccess { handleEditResult(it) }
-                .onFailure { showMessage(it.localizedMessage ?: "Could not link person") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not link person")
+                }
         }
     }
 
@@ -774,7 +856,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             runCatching { repository.splitOrRejectPcPersonGroup(pcId, pcPersonId) }
                 .onSuccess { handleEditResult(it) }
-                .onFailure { showMessage(it.localizedMessage ?: "Action failed") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Action failed")
+                }
         }
     }
 
@@ -782,7 +867,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             runCatching { repository.hidePcPersonGroup(pcId, pcPersonId) }
                 .onSuccess { handleEditResult(it) }
-                .onFailure { showMessage(it.localizedMessage ?: "Action failed") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Action failed")
+                }
         }
     }
 
@@ -797,7 +885,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             runCatching {
                 repository.renameOrUpdatePerson(personId, displayName, relationship, isSelf, customAliases)
             }.onSuccess { handleEditResult(it) }
-                .onFailure { showMessage(it.localizedMessage ?: "Could not update person") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not update person")
+                }
         }
     }
 
@@ -805,7 +896,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             runCatching { repository.mergePeople(targetPersonId, sourcePersonIds) }
                 .onSuccess { handleEditResult(it) }
-                .onFailure { showMessage(it.localizedMessage ?: "Merge failed") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Merge failed")
+                }
         }
     }
 
@@ -813,7 +907,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             runCatching { repository.markDifferentPeople(personAId, personBId) }
                 .onSuccess { handleEditResult(it) }
-                .onFailure { showMessage(it.localizedMessage ?: "Could not mark different") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not mark different")
+                }
         }
     }
 
@@ -884,6 +981,103 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // --- Face Cluster Management & Family Aliases ---
+    fun quickTagClusterWithFamilyAlias(
+        pcId: String,
+        pcPersonId: String,
+        displayName: String,
+        relationshipKey: String? = null,
+        extraAliases: List<String> = emptyList(),
+        isSelf: Boolean = false,
+        mergeIntoExistingPersonId: Long? = null
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.quickTagClusterWithFamilyAlias(
+                    pcId = pcId,
+                    pcPersonId = pcPersonId,
+                    displayName = displayName,
+                    relationshipKey = relationshipKey,
+                    extraAliases = extraAliases,
+                    isSelf = isSelf,
+                    mergeIntoExistingPersonId = mergeIntoExistingPersonId
+                )
+            }.onSuccess {
+                handleEditResult(it)
+            }.onFailure {
+                if (it is CancellationException) throw it
+                showMessage(it.localizedMessage ?: "Could not tag face group")
+            }
+        }
+    }
+
+    fun addFamilyAliasToPerson(
+        personId: Long,
+        alias: String,
+        relationshipKey: String? = null,
+        extraAliases: List<String> = emptyList()
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.addFamilyAliasToPerson(personId, alias, relationshipKey, extraAliases)
+            }.onSuccess { handleEditResult(it) }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not add family alias")
+                }
+        }
+    }
+
+    fun mergeUnnamedClusters(
+        targetPcId: String,
+        targetPcPersonId: String,
+        sourcePcId: String,
+        sourcePcPersonId: String
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.mergeUnnamedClusters(targetPcId, targetPcPersonId, sourcePcId, sourcePcPersonId)
+            }.onSuccess {
+                handleEditResult(it)
+            }.onFailure {
+                if (it is CancellationException) throw it
+                showMessage(it.localizedMessage ?: "Could not merge face groups")
+            }
+        }
+    }
+
+    fun splitFacesFromCluster(pcId: String, pcPersonId: String, faceIds: List<Long>) {
+        viewModelScope.launch {
+            runCatching {
+                repository.splitFacesFromCluster(pcId, pcPersonId, faceIds)
+            }.onSuccess {
+                handleEditResult(it)
+            }.onFailure {
+                if (it is CancellationException) throw it
+                showMessage(it.localizedMessage ?: "Could not split faces")
+            }
+        }
+    }
+
+    fun splitFacesFromPerson(
+        personId: Long,
+        faceIds: List<Long>,
+        newPersonName: String? = null,
+        newRelationship: String? = null,
+        newAliases: List<String> = emptyList()
+    ) {
+        viewModelScope.launch {
+            runCatching {
+                repository.splitFacesFromPerson(personId, faceIds, newPersonName, newRelationship, newAliases)
+            }.onSuccess {
+                handleEditResult(it)
+            }.onFailure {
+                if (it is CancellationException) throw it
+                showMessage(it.localizedMessage ?: "Could not split faces")
+            }
+        }
+    }
+
     // --- Viewer Actions ---
     fun saveMemoryNote(fileHash: String, body: String) {
         viewModelScope.launch {
@@ -923,7 +1117,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             val startMs = (startSec * 1000.0).toLong().coerceAtLeast(0L)
             val endMs = (endSec * 1000.0).toLong().coerceAtLeast(startMs + 500L)
             when (val result = clipExporter.exportMomentClip(sourceUri, startMs, endMs)) {
-                is ClipExportResult.Success -> showMessage("Exported clip: ${result.exportedFile.name}")
+                is ClipExportResult.Success -> {
+                    showMessage("Exported clip: ${result.exportedFile.name}")
+                    _exportedClipShareUri.tryEmit(result.contentUri)
+                }
                 is ClipExportResult.Failure -> showMessage("Clip export failed: ${result.message}")
             }
         }
@@ -1018,7 +1215,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun probePinPairing(host: String, port: Int, pin: String, pcName: String = "Home PC") {
-        viewModelScope.launch {
+        pinProbeJob?.cancel()
+        pinProbeJob = viewModelScope.launch {
             _activePinPcName.value = pcName.ifBlank { "Home PC" }
             val result = pcSyncClient.probeCertificateForPinPairing(host, port, pin)
             result.onSuccess { probe ->
@@ -1031,6 +1229,8 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun cancelPinProbe() {
+        pinProbeJob?.cancel()
+        pinProbeJob = null
         _activePinProbe.value = null
     }
 
@@ -1068,6 +1268,7 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         lateinit var currentJob: Job
         currentJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
+                prevJob?.cancelAndJoin()
                 pendingPairJob?.join()
                 val targetPc = repository.dao.getAllPairedPcs().firstOrNull { pcId == null || it.pcId == pcId }
                     ?: pairedPcs.value.firstOrNull { pcId == null || it.pcId == pcId }
@@ -1086,7 +1287,11 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     deviceId = deviceId,
                     pc = targetPc,
                     resolvedHostOverride = matchedHost,
-                    onProgress = { upd -> _liveSyncProgress.value = upd }
+                    onProgress = { upd ->
+                        if (syncJob === currentJob) {
+                            _liveSyncProgress.value = upd
+                        }
+                    }
                 )
                 when (outcome) {
                     is SyncRunOutcome.Success -> {
@@ -1136,7 +1341,6 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         syncJob = currentJob
-        prevJob?.cancel()
         currentJob.start()
     }
 
@@ -1221,7 +1425,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             backupRestoreManager.previewRestore(rawJson)
                 .onSuccess { _restorePreview.value = it }
-                .onFailure { showMessage(it.localizedMessage ?: "Invalid backup file") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Invalid backup file")
+                }
         }
     }
 
@@ -1233,7 +1440,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
                     _restorePreview.value = null
                     showMessage("Restored ${out.peopleApplied} people and ${out.notesApplied} notes")
                 }
-                .onFailure { showMessage(it.localizedMessage ?: "Restore failed") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Restore failed")
+                }
         }
     }
 
@@ -1246,7 +1456,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             embeddingEngine.downloadModelOnce()
                 .onSuccess { showMessage("Offline semantic search model ready") }
-                .onFailure { showMessage(it.localizedMessage ?: "Download interrupted") }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Download interrupted")
+                }
         }
     }
 
@@ -1298,7 +1511,10 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
         mediaReconcileJob?.cancel()
         searchJob?.cancel()
         syncJob?.cancel()
+        pendingPairJob?.cancel()
+        pinProbeJob?.cancel()
         identitySyncJob?.cancel()
         discoveryJob?.cancel()
+        embeddingEngine.closeEngineAsync()
     }
 }

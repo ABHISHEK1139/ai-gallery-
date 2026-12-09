@@ -28,11 +28,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.CallSplit
+import androidx.compose.material.icons.automirrored.filled.Label
 import androidx.compose.material.icons.automirrored.filled.MergeType
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FaceRetouchingNatural
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PersonOff
@@ -40,12 +44,15 @@ import androidx.compose.material.icons.filled.QuestionMark
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -64,20 +71,25 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.R
 import com.example.data.GalleryRepository
+import com.example.data.db.ClusterAlbumCoverageRow
 import com.example.data.db.PcPersonLinkEntity
 import com.example.data.db.PersonEntity
 import com.example.data.db.PersonWithCount
 import com.example.data.db.TimelineMediaItem
 import com.example.data.db.UncertainFaceReviewItem
+import com.example.domain.QuickFamilyAlias
 import com.example.domain.RelationshipRules
 import com.example.ui.GalleryViewModel
+import com.example.ui.components.FaceCropImage
 import com.example.ui.theme.LocalGallerySemanticColors
 
 @Composable
@@ -85,7 +97,8 @@ fun PeopleScreen(
     viewModel: GalleryViewModel,
     onOpenPerson: (Long) -> Unit,
     onOpenPcSync: () -> Unit,
-    onOpenFaceReview: () -> Unit = {}
+    onOpenFaceReview: () -> Unit = {},
+    onOpenClusterManager: () -> Unit = {}
 ) {
     val confirmedPeople by viewModel.confirmedPeople.collectAsStateWithLifecycle()
     val hiddenPeople by viewModel.hiddenPeople.collectAsStateWithLifecycle()
@@ -93,8 +106,10 @@ fun PeopleScreen(
     val uncertainFaces by viewModel.uncertainFaces.collectAsStateWithLifecycle()
     val peoplePendingSync by viewModel.peoplePendingSync.collectAsStateWithLifecycle()
     val pairedPcs by viewModel.pairedPcs.collectAsStateWithLifecycle()
+    val clusterCoverageMap by viewModel.clusterAlbumCoverageMap.collectAsStateWithLifecycle()
 
     var namingGroup by remember { mutableStateOf<PcPersonLinkEntity?>(null) }
+    var namingPresetAlias by remember { mutableStateOf<QuickFamilyAlias?>(null) }
     var linkingGroup by remember { mutableStateOf<PcPersonLinkEntity?>(null) }
     var showHiddenSection by remember { mutableStateOf(false) }
 
@@ -114,7 +129,7 @@ fun PeopleScreen(
                     .background(MaterialTheme.colorScheme.primaryContainer)
             ) {
                 Icon(
-                    Icons.Outlined.People,
+                    Icons.Filled.Groups,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.size(38.dp)
@@ -122,13 +137,13 @@ fun PeopleScreen(
             }
             Spacer(Modifier.height(20.dp))
             Text(
-                text = "People appear after PC analysis",
+                text = "Discover family faces via Home PC",
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Your Home PC groups faces across photos and videos. Once synced, you can name people, link groups, or correct matches right here.",
+                text = "Pair your Home PC over local Wi-Fi to detect and group faces across all photo albums, then tag Didi, Bhaiya, Mummy, or Papa in one tap.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -155,6 +170,65 @@ fun PeopleScreen(
             .fillMaxSize()
             .testTag("people_list")
     ) {
+        // Face Groups & Family Aliases Manager entry banner
+        item(key = "face_groups_manager_banner") {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("people_cluster_manager_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.Groups,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.face_grouping_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = stringResource(R.string.face_grouping_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = onOpenClusterManager,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("people_open_cluster_manager_button"),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Filled.Groups, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            stringResource(R.string.face_grouping_manage_clusters),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+
         // Face Review Queue & PC-phone name sync entry banner
         if (uncertainFaces.isNotEmpty() || peoplePendingSync.isNotEmpty() || pairedPcs.isNotEmpty()) {
             item {
@@ -236,10 +310,19 @@ fun PeopleScreen(
                 )
             }
             items(unnamedGroups, key = { "${it.pcId}::${it.pcPersonId}" }) { group ->
+                val cov = clusterCoverageMap[GalleryRepository.clusterKey(group.pcId, group.pcPersonId)]
                 UnnamedPcGroupCard(
                     group = group,
+                    coverage = cov,
                     hasExistingPeople = confirmedPeople.isNotEmpty(),
-                    onName = { namingGroup = group },
+                    onQuickAliasTap = { preset ->
+                        namingPresetAlias = preset
+                        namingGroup = group
+                    },
+                    onName = {
+                        namingPresetAlias = null
+                        namingGroup = group
+                    },
                     onLinkExisting = { linkingGroup = group },
                     onDifferentPeople = { viewModel.splitPcPersonGroup(group.pcId, group.pcPersonId) },
                     onHide = { viewModel.hidePcPersonGroup(group.pcId, group.pcPersonId) }
@@ -326,16 +409,28 @@ fun PeopleScreen(
     }
 
     namingGroup?.let { group ->
+        val preset = namingPresetAlias
         NameOrEditPersonDialog(
-            title = "Name this person",
-            initialName = "",
-            initialRelationship = null,
-            initialIsSelf = false,
-            initialAliases = emptyList(),
-            onDismiss = { namingGroup = null },
-            onConfirm = { name, rel, isSelf, aliases ->
-                viewModel.namePcPersonGroup(group.pcId, group.pcPersonId, name, rel, isSelf, aliases)
+            title = if (preset != null) "Tag as ${preset.label}" else "Name this person",
+            initialName = preset?.alias ?: "",
+            initialRelationship = preset?.relationshipKey,
+            initialIsSelf = preset?.isSelf ?: false,
+            initialAliases = preset?.extraAliases?.take(3) ?: emptyList(),
+            onDismiss = {
                 namingGroup = null
+                namingPresetAlias = null
+            },
+            onConfirm = { name, rel, isSelf, aliases ->
+                viewModel.quickTagClusterWithFamilyAlias(
+                    pcId = group.pcId,
+                    pcPersonId = group.pcPersonId,
+                    displayName = name,
+                    relationshipKey = rel,
+                    extraAliases = aliases,
+                    isSelf = isSelf
+                )
+                namingGroup = null
+                namingPresetAlias = null
             }
         )
     }
@@ -355,16 +450,22 @@ fun PeopleScreen(
 @Composable
 private fun UnnamedPcGroupCard(
     group: PcPersonLinkEntity,
+    coverage: ClusterAlbumCoverageRow? = null,
     hasExistingPeople: Boolean,
+    onQuickAliasTap: (QuickFamilyAlias) -> Unit = {},
     onName: () -> Unit,
     onLinkExisting: () -> Unit,
     onDifferentPeople: () -> Unit,
     onHide: () -> Unit
 ) {
-    val context = LocalContext.current
     val samples = remember(group.sampleObservationsJson) {
         GalleryRepository.parseSampleObservations(group.sampleObservationsJson)
     }
+    val isLocalSplit = group.pcId == GalleryRepository.LOCAL_CLUSTER_SOURCE_ID
+    val albumNames = remember(coverage?.albumNamesCsv) {
+        GalleryRepository.splitAlbumCoverage(coverage?.albumNamesCsv)
+    }
+    val itemCount = coverage?.photoCount ?: group.observationCount
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -380,14 +481,20 @@ private fun UnnamedPcGroupCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Found in ${group.observationCount} ${if (group.observationCount == 1) "item" else "items"}",
+                        text = "Found in $itemCount ${if (itemCount == 1) "item" else "items"}",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Discovered by your Home PC",
+                        text = buildString {
+                            append(if (isLocalSplit) "Split face group" else "Discovered by your Home PC")
+                            if (albumNames.isNotEmpty()) {
+                                append(" · ")
+                                append("${albumNames.size} ${if (albumNames.size == 1) "album" else "albums"}")
+                            }
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -409,29 +516,29 @@ private fun UnnamedPcGroupCard(
             if (samples.isNotEmpty()) {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(samples.take(5)) { sample ->
-                        Box(
+                        FaceCropImage(
+                            mobileUri = sample.mobileUri,
+                            bboxNorm = sample.bboxNorm,
+                            contentDescription = "Person sample photo",
                             modifier = Modifier
                                 .size(68.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (sample.mobileUri != null) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(Uri.parse(sample.mobileUri))
-                                        .crossfade(true)
-                                        .size(220)
-                                        .build(),
-                                    contentDescription = "Person sample photo",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                Icon(Icons.Filled.Person, contentDescription = null)
-                            }
-                        }
+                        )
                     }
+                }
+            }
+
+            // 1-tap quick family aliases (Didi, Bhaiya, Mummy, Papa, Dadi, Nani)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(RelationshipRules.QUICK_FAMILY_ALIASES.take(6), key = { it.alias }) { quick ->
+                    AssistChip(
+                        onClick = { onQuickAliasTap(quick) },
+                        label = { Text(quick.label) },
+                        leadingIcon = {
+                            Icon(Icons.AutoMirrored.Filled.Label, contentDescription = null, modifier = Modifier.size(14.dp))
+                        },
+                        modifier = Modifier.testTag("people_quick_alias_${group.pcPersonId}_${quick.alias.lowercase()}")
+                    )
                 }
             }
 
@@ -503,14 +610,13 @@ private fun PersonGridCard(
                 contentAlignment = Alignment.Center
             ) {
                 if (personWithCount.coverUri != null) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(Uri.parse(personWithCount.coverUri))
-                            .crossfade(true)
-                            .size(260)
-                            .build(),
+                    val coverBbox = remember(personWithCount.coverBboxJson) {
+                        GalleryRepository.parseBbox(personWithCount.coverBboxJson)
+                    }
+                    FaceCropImage(
+                        mobileUri = personWithCount.coverUri,
+                        bboxNorm = coverBbox,
                         contentDescription = person.displayName ?: "Person",
-                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -539,6 +645,20 @@ private fun PersonGridCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            val displayAliases = remember(person.aliasesJson, person.displayName) {
+                GalleryRepository.parseAliases(person.aliasesJson)
+                    .filterNot { it.equals(person.displayName, ignoreCase = true) }
+                    .take(2)
+            }
+            if (displayAliases.isNotEmpty()) {
+                Text(
+                    text = displayAliases.joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             if (person.syncPending) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -564,7 +684,8 @@ fun PersonDetailScreen(
     viewModel: GalleryViewModel,
     onBack: () -> Unit,
     onOpenViewer: (List<TimelineMediaItem>, Int, Double?) -> Unit,
-    onOpenFaceReview: (Long) -> Unit = {}
+    onOpenFaceReview: (Long) -> Unit = {},
+    onOpenClusterManager: (Long) -> Unit = {}
 ) {
     val allPeople by viewModel.confirmedPeople.collectAsStateWithLifecycle()
     val personWithCount = allPeople.firstOrNull { it.person.id == personId }
@@ -663,7 +784,19 @@ fun PersonDetailScreen(
                         ) {
                             Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Edit name", maxLines = 1, softWrap = false)
+                            Text("Edit name & aliases", maxLines = 1, softWrap = false)
+                        }
+                    }
+                    item {
+                        OutlinedButton(
+                            onClick = { onOpenClusterManager(person.id) },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("person_action_manage_faces")
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.CallSplit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Split faces", maxLines = 1, softWrap = false)
                         }
                     }
                     if (otherPeople.isNotEmpty()) {
@@ -809,12 +942,36 @@ private fun NameOrEditPersonDialog(
                         .testTag("person_name_input")
                 )
                 Text(
+                    text = "Quick family aliases (Didi, Bhaiya, Mummy…)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(RelationshipRules.QUICK_FAMILY_ALIASES, key = { it.alias }) { quick ->
+                        val active = aliasInput.split(",").any { it.trim().equals(quick.alias, ignoreCase = true) } ||
+                            name.trim().equals(quick.alias, ignoreCase = true)
+                        FilterChip(
+                            selected = active,
+                            onClick = {
+                                if (name.isBlank()) name = quick.alias
+                                selectedRel = quick.relationshipKey
+                                val existing = aliasInput.split(",").map { it.trim() }.filter { it.isNotBlank() }
+                                val merged = (existing + quick.alias + quick.extraAliases.take(2))
+                                    .distinctBy { it.lowercase() }
+                                aliasInput = merged.joinToString(", ")
+                            },
+                            label = { Text(quick.label) },
+                            modifier = Modifier.testTag("dialog_quick_alias_${quick.alias.lowercase()}")
+                        )
+                    }
+                }
+                Text(
                     text = "Relationship (optional)",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(RelationshipRules.PRESETS.take(10)) { preset ->
+                    items(RelationshipRules.PRESETS) { preset ->
                         FilterChip(
                             selected = selectedRel.equals(preset.key, ignoreCase = true),
                             onClick = {
@@ -827,9 +984,12 @@ private fun NameOrEditPersonDialog(
                 OutlinedTextField(
                     value = aliasInput,
                     onValueChange = { aliasInput = it },
-                    label = { Text("Nicknames (comma-separated)") },
+                    label = { Text("Nicknames / family aliases (comma-separated)") },
+                    placeholder = { Text("didi, bhaiya, mummy, papa") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("person_aliases_input")
                 )
             }
         },

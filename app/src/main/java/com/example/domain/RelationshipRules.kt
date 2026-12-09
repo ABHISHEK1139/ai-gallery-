@@ -7,6 +7,14 @@ data class RelationshipPreset(
     val defaultAliases: List<String>
 )
 
+data class QuickFamilyAlias(
+    val alias: String,
+    val label: String,
+    val relationshipKey: String,
+    val isSelf: Boolean = false,
+    val extraAliases: List<String> = emptyList()
+)
+
 object RelationshipRules {
 
     val PRESETS: List<RelationshipPreset> = listOf(
@@ -28,11 +36,56 @@ object RelationshipRules {
         RelationshipPreset("custom", "Custom", defaultAliases = emptyList())
     )
 
+    /**
+     * One-tap family alias chips prioritized for Indian & multilingual family albums
+     * (e.g. tagging a face cluster directly as 'Didi', 'Bhaiya', 'Mummy', 'Papa', etc.).
+     */
+    val QUICK_FAMILY_ALIASES: List<QuickFamilyAlias> = listOf(
+        QuickFamilyAlias("Didi", "Didi", "sister", extraAliases = listOf("didi", "di", "sister", "behen", "दीदी")),
+        QuickFamilyAlias("Bhaiya", "Bhaiya", "brother", extraAliases = listOf("bhaiya", "bhai", "bhayia", "brother", "भैया")),
+        QuickFamilyAlias("Mummy", "Mummy", "mom", extraAliases = listOf("mummy", "maa", "mom", "mother", "मम्मी")),
+        QuickFamilyAlias("Papa", "Papa", "dad", extraAliases = listOf("papa", "dad", "father", "पापा")),
+        QuickFamilyAlias("Dadi", "Dadi", "grandmother", extraAliases = listOf("dadi", "daadi", "grandma", "दादी")),
+        QuickFamilyAlias("Nani", "Nani", "grandmother", extraAliases = listOf("nani", "naani", "grandma", "नानी")),
+        QuickFamilyAlias("Dada", "Dada", "grandfather", extraAliases = listOf("dada", "daada", "grandpa", "दादा")),
+        QuickFamilyAlias("Nana", "Nana", "grandfather", extraAliases = listOf("nana", "naana", "grandpa", "नाना")),
+        QuickFamilyAlias("Bhabhi", "Bhabhi", "in_law", extraAliases = listOf("bhabhi", "bhabi", "भाभी")),
+        QuickFamilyAlias("Jiju", "Jiju", "in_law", extraAliases = listOf("jiju", "jija", "जीजा")),
+        QuickFamilyAlias("Chacha", "Chacha", "uncle_aunt", extraAliases = listOf("chacha", "chachu", "चाचा")),
+        QuickFamilyAlias("Mama", "Mama", "uncle_aunt", extraAliases = listOf("mama", "maama", "मामा")),
+        QuickFamilyAlias("Mausi", "Mausi", "uncle_aunt", extraAliases = listOf("mausi", "maasi", "masi", "मौसी")),
+        QuickFamilyAlias("Bua", "Bua", "uncle_aunt", extraAliases = listOf("bua", "बुआ")),
+        QuickFamilyAlias("Wife", "Wife", "spouse", extraAliases = listOf("wife", "patni", "biwi", "पत्नी")),
+        QuickFamilyAlias("Husband", "Husband", "spouse", extraAliases = listOf("husband", "pati", "पति")),
+        QuickFamilyAlias("Beta", "Beta", "son", extraAliases = listOf("beta", "son", "बेटा")),
+        QuickFamilyAlias("Beti", "Beti", "daughter", extraAliases = listOf("beti", "daughter", "बेटी")),
+        QuickFamilyAlias("Me", "Me", "me", isSelf = true, extraAliases = listOf("me", "myself", "main", "मैं"))
+    )
+
     fun defaultAliasesFor(relationshipKey: String?): List<String> {
         if (relationshipKey.isNullOrBlank()) return emptyList()
         return PRESETS.firstOrNull { it.key.equals(relationshipKey, ignoreCase = true) }
             ?.defaultAliases
             ?: emptyList()
+    }
+
+    /**
+     * Infers a matching RelationshipPreset when a user types or taps a common family alias
+     * such as "Didi", "Bhaiya", "Mummy", "Papa", "Dadi", "Nani", "Chacha", etc.
+     */
+    fun inferPresetForAlias(rawAlias: String?): RelationshipPreset? {
+        val clean = rawAlias?.trim()?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        val quick = QUICK_FAMILY_ALIASES.firstOrNull { q ->
+            q.alias.equals(clean, ignoreCase = true) ||
+                q.extraAliases.any { it.equals(clean, ignoreCase = true) }
+        }
+        if (quick != null) {
+            return PRESETS.firstOrNull { it.key == quick.relationshipKey }
+        }
+        return PRESETS.firstOrNull { preset ->
+            preset.key.equals(clean, ignoreCase = true) ||
+                preset.defaultAliases.any { it.equals(clean, ignoreCase = true) }
+        }
     }
 
     val SOLAR_KEYWORDS: Map<String, List<String>> = mapOf(

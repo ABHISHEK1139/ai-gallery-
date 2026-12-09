@@ -356,7 +356,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
                     }
                 }
                 if (!swapped) {
-                    if (hadExisting && backupFile.exists() && !modelFile.exists()) {
+                    if (modelFile.exists()) modelFile.delete()
+                    if (hadExisting && backupFile.exists()) {
                         backupFile.renameTo(modelFile)
                     }
                     throw IllegalStateException("Could not save downloaded model file to storage.")
@@ -433,7 +434,7 @@ class EmbeddingGemmaEngine(private val context: Context) {
      * Hugging Face's Hub API for the default text-only EmbeddingGemma 2 repo, falling back cleanly
      * to [requestedUrl] if the metadata endpoint is temporarily unreachable.
      */
-    private fun resolveOfficialDownloadSpec(
+    private suspend fun resolveOfficialDownloadSpec(
         requestedUrl: String,
         callerExpectedSha256: String?
     ): ResolvedDownloadSpec {
@@ -451,30 +452,40 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 .header("User-Agent", "AI-Gallery-Android/2.0")
                 .header("Accept", "application/json")
                 .build()
-            apiClient.newCall(req).execute().use { resp ->
-                if (resp.code == 401 || resp.code == 403) {
-                    throw IllegalStateException("Official model repository requires authorization (HTTP ${resp.code}).")
-                }
-                if (!resp.isSuccessful) {
-                    return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
-                }
-                val bodyStr = resp.body?.string().orEmpty()
-                val artifact = selectBestLiteRtLmArtifact(bodyStr)
-                    ?: return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
-                val encodedPath = artifact.path.split("/")
-                    .joinToString("/") { segment ->
-                        URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
-                    }
-                val resolvedUrl = "$DEFAULT_OFFICIAL_REPO_RESOLVE_PREFIX$encodedPath"
-                if (!isOfficialGoogleModelUrl(resolvedUrl)) {
-                    return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
-                }
-                ResolvedDownloadSpec(
-                    downloadUrl = resolvedUrl,
-                    expectedSha256 = cleanCallerSha ?: artifact.lfsSha256,
-                    expectedSizeBytes = artifact.sizeBytes.takeIf { it > 0L }
-                )
+            val call = apiClient.newCall(req)
+            val handle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+                runCatching { call.cancel() }
             }
+            try {
+                call.execute().use { resp ->
+                    if (resp.code == 401 || resp.code == 403) {
+                        throw IllegalStateException("Official model repository requires authorization (HTTP ${resp.code}).")
+                    }
+                    if (!resp.isSuccessful) {
+                        return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
+                    }
+                    val bodyStr = resp.body?.string().orEmpty()
+                    val artifact = selectBestLiteRtLmArtifact(bodyStr)
+                        ?: return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
+                    val encodedPath = artifact.path.split("/")
+                        .joinToString("/") { segment ->
+                            URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+                        }
+                    val resolvedUrl = "$DEFAULT_OFFICIAL_REPO_RESOLVE_PREFIX$encodedPath"
+                    if (!isOfficialGoogleModelUrl(resolvedUrl)) {
+                        return ResolvedDownloadSpec(cleanRequested, cleanCallerSha, null)
+                    }
+                    ResolvedDownloadSpec(
+                        downloadUrl = resolvedUrl,
+                        expectedSha256 = cleanCallerSha ?: artifact.lfsSha256,
+                        expectedSizeBytes = artifact.sizeBytes.takeIf { it > 0L }
+                    )
+                }
+            } finally {
+                handle?.dispose()
+            }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: IllegalStateException) {
             throw e
         } catch (e: Exception) {
@@ -634,6 +645,9 @@ class EmbeddingGemmaEngine(private val context: Context) {
             file.inputStream().buffered().use { input ->
                 val buf = ByteArray(256 * 1024)
                 while (true) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw CancellationException("Model verification interrupted")
+                    }
                     val n = input.read(buf)
                     if (n <= 0) break
                     digest.update(buf, 0, n)
@@ -655,6 +669,8 @@ class EmbeddingGemmaEngine(private val context: Context) {
                 verifiedDigestCacheKey = key
                 true
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             verifiedDigestCacheKey = null
             closeActiveEngineLocked()
@@ -729,6 +745,26 @@ class EmbeddingGemmaEngine(private val context: Context) {
         closeActiveEngineLocked()
     }
 
+    /** Non-suspending teardown safe to invoke from ViewModel.onCleared(). */
+    fun closeEngineAsync() {
+        if (engineMutex.tryLock()) {
+            try {
+                closeActiveEngineLocked()
+            } finally {
+                engineMutex.unlock()
+            }
+            return
+        }
+        Thread {
+            try {
+                kotlinx.coroutines.runBlocking {
+                    closeEngine()
+                }
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+
     /** Warms up LiteRT-LM JNI runtime in background when model pack is verified & ready. */
     suspend fun prewarmIfReady() = withContext(Dispatchers.IO) {
         if (!isModelReady()) return@withContext
@@ -739,13 +775,14 @@ class EmbeddingGemmaEngine(private val context: Context) {
 
     /**
      * Embeds a user search query using EmbeddingGemma 2's asymmetric query task prefix.
-     * Protected by engineMutex + an 8s timeout so cold JNI init rarely drops the first query.
+     * Avoids blocking interactive search for 8 full seconds when cold prewarm is still verifying/loading.
      */
     suspend fun embedSearchQuery(rawQuery: String, mrlDims: Int = DEFAULT_MRL_DIMS): FloatArray? =
         withContext(Dispatchers.IO) {
             val cleaned = rawQuery.trim()
             if (cleaned.isEmpty()) return@withContext null
-            withTimeoutOrNull(8_000L) {
+            val effectiveTimeoutMs = if (activeEngine == null && engineMutex.isLocked) 1_500L else 8_000L
+            withTimeoutOrNull(effectiveTimeoutMs) {
                 engineMutex.withLock {
                     val engine = getOrInitEngineLocked() ?: return@withLock null
                     try {

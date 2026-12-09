@@ -47,6 +47,7 @@ class MediaMetadataIngestor(
         var imported = 0
         var skipped = 0
         val total = uris.size
+        var sinceLastBump = 0
         uris.forEachIndexed { idx, uri ->
             coroutineContext.ensureActive()
             tryPersistReadGrant(uri)
@@ -59,10 +60,23 @@ class MediaMetadataIngestor(
                 albumName = inferAlbumFromName(meta.displayName),
                 bucketId = inferBucketFromName(meta.displayName),
                 sizeBytes = meta.sizeBytes,
-                lastModifiedMs = meta.lastModifiedMs
+                lastModifiedMs = meta.lastModifiedMs,
+                bumpRevision = false
             )
-            if (ok) imported++ else skipped++
+            if (ok) {
+                imported++
+                sinceLastBump++
+                if (sinceLastBump >= 50) {
+                    repository.bumpLibraryRevision()
+                    sinceLastBump = 0
+                }
+            } else {
+                skipped++
+            }
             onProgress(idx + 1, total)
+        }
+        if (sinceLastBump > 0) {
+            repository.bumpLibraryRevision()
         }
         MediaIngestionSummary(importedCount = imported, skippedCount = skipped)
     }
@@ -73,6 +87,7 @@ class MediaMetadataIngestor(
     ): MediaIngestionSummary = withContext(Dispatchers.IO) {
         var imported = 0
         var skipped = 0
+        var sinceLastBump = 0
         val total = entries.size
         entries.forEachIndexed { idx, entry ->
             coroutineContext.ensureActive()
@@ -84,10 +99,23 @@ class MediaMetadataIngestor(
                 albumName = entry.albumName,
                 bucketId = entry.bucketId,
                 sizeBytes = entry.sizeBytes,
-                lastModifiedMs = entry.lastModifiedMs
+                lastModifiedMs = entry.lastModifiedMs,
+                bumpRevision = false
             )
-            if (ok) imported++ else skipped++
+            if (ok) {
+                imported++
+                sinceLastBump++
+                if (sinceLastBump >= 50) {
+                    repository.bumpLibraryRevision()
+                    sinceLastBump = 0
+                }
+            } else {
+                skipped++
+            }
             onProgress(idx + 1, total)
+        }
+        if (sinceLastBump > 0) {
+            repository.bumpLibraryRevision()
         }
         MediaIngestionSummary(importedCount = imported, skippedCount = skipped)
     }
@@ -104,7 +132,8 @@ class MediaMetadataIngestor(
         dateTakenMs: Long = 0L,
         knownWidth: Int = 0,
         knownHeight: Int = 0,
-        knownDurationMs: Long = 0L
+        knownDurationMs: Long = 0L,
+        bumpRevision: Boolean = true
     ): Boolean = withContext(Dispatchers.IO) {
         ingestSingleFile(
             uri = uri,
@@ -119,7 +148,8 @@ class MediaMetadataIngestor(
             dateTakenMs = dateTakenMs,
             knownWidth = knownWidth,
             knownHeight = knownHeight,
-            knownDurationMs = knownDurationMs
+            knownDurationMs = knownDurationMs,
+            bumpRevision = bumpRevision
         )
     }
 
@@ -136,7 +166,8 @@ class MediaMetadataIngestor(
         dateTakenMs: Long = 0L,
         knownWidth: Int = 0,
         knownHeight: Int = 0,
-        knownDurationMs: Long = 0L
+        knownDurationMs: Long = 0L,
+        bumpRevision: Boolean = true
     ): Boolean {
         val fileHash = computeSha256(uri) ?: return false
         val isVideo = mimeType.startsWith("video/", ignoreCase = true) ||
@@ -154,9 +185,14 @@ class MediaMetadataIngestor(
         var lon: Double? = null
 
         if (!isVideo) {
+            var exifOrientation = ExifInterface.ORIENTATION_NORMAL
             try {
                 context.contentResolver.openInputStream(uri)?.use { stream ->
                     val exif = ExifInterface(stream)
+                    exifOrientation = exif.getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
                     val exifW = exif.getAttributeInt(ExifInterface.TAG_IMAGE_WIDTH, 0)
                     val exifH = exif.getAttributeInt(ExifInterface.TAG_IMAGE_LENGTH, 0)
                     if (exifW > 0) width = exifW
@@ -198,6 +234,9 @@ class MediaMetadataIngestor(
                 } catch (_: Throwable) {
                 }
             }
+            val (normW, normH) = normalizeDimensionsForExifOrientation(width, height, exifOrientation)
+            width = normW
+            height = normH
         } else if (lat == null || lon == null || durationSec <= 0.0 || width <= 0 || height <= 0 || dateTakenMs <= 946684800000L) {
             val retriever = MediaMetadataRetriever()
             try {
@@ -211,6 +250,10 @@ class MediaMetadataIngestor(
                 if (height <= 0) {
                     height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
                 }
+                val videoRotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                val (normW, normH) = normalizeDimensionsForVideoRotation(width, height, videoRotation)
+                width = normW
+                height = normH
                 val videoDate = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DATE)
                 if (!videoDate.isNullOrBlank()) {
                     captureTimeRaw = videoDate
@@ -296,21 +339,29 @@ class MediaMetadataIngestor(
                 else repository.dao.getMediaItemByHash(fileHash)?.id
                     ?: throw IllegalStateException("Failed to insert or reload media_item for hash $fileHash")
             } else {
+                val hasExistingPcResults = existing.sceneDescription.isNotBlank() ||
+                    existing.visualLabels.isNotBlank() ||
+                    existing.ocrText.isNotBlank()
                 val mergedState = when {
-                    existing.pcAnalysisState == "excluded" && !excluded -> "pending_pc"
+                    existing.pcAnalysisState == "excluded" && !excluded ->
+                        if (hasExistingPcResults) "ready" else "pending_pc"
                     else -> existing.pcAnalysisState
                 }
+                val applySolar = existing.solarPhase == "unknown" && solar != null
                 repository.dao.updateMediaItem(
                     existing.copy(
                         width = if (existing.width > 0) existing.width else width,
                         height = if (existing.height > 0) existing.height else height,
                         durationSec = if (existing.durationSec > 0.0) existing.durationSec else durationSec,
+                        captureTimeRaw = existing.captureTimeRaw ?: captureTimeRaw,
                         capturedAtUtc = existing.capturedAtUtc ?: capturedAtUtc,
                         captureDateOnly = existing.captureDateOnly ?: captureDateOnly,
                         captureTimeSource = if (existing.captureTimeSource == "unknown") captureTimeSource else existing.captureTimeSource,
                         lat = existing.lat ?: lat,
                         lon = existing.lon ?: lon,
-                        solarPhase = if (existing.solarPhase == "unknown" && solar != null) solar.phase else existing.solarPhase,
+                        solarPhase = if (applySolar) solar!!.phase else existing.solarPhase,
+                        solarElevation = if (applySolar) solar!!.elevationDeg else existing.solarElevation,
+                        solarSource = if (applySolar) "exif_gps_noaa" else existing.solarSource,
                         isScreenshot = existing.isScreenshot || isScreenshot,
                         pcAnalysisState = mergedState,
                         updatedAt = now
@@ -341,6 +392,7 @@ class MediaMetadataIngestor(
 
             // Reconcile any restored pending manual captions or face corrections waiting on this file_hash
             repository.reconcilePendingManualCaptionsForMediaInTx(mediaId, fileHash)
+            repository.reconcileFaceCorrectionsInTx(fileHash, now)
             repository.rebuildFtsForMediaInTx(mediaId)
             existingCopy?.mediaId?.let { oldMediaId ->
                 if (oldMediaId != mediaId) {
@@ -348,7 +400,9 @@ class MediaMetadataIngestor(
                 }
             }
         }
-        repository.bumpLibraryRevision()
+        if (bumpRevision) {
+            repository.bumpLibraryRevision()
+        }
         return true
     }
 
@@ -395,18 +449,21 @@ class MediaMetadataIngestor(
         return UriBasics(name, mime, size, 0L)
     }
 
-    private fun computeSha256(uri: Uri): String? {
+    private suspend fun computeSha256(uri: Uri): String? {
         return try {
             val md = MessageDigest.getInstance("SHA-256")
             context.contentResolver.openInputStream(uri)?.use { stream ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
+                    coroutineContext.ensureActive()
                     val read = stream.read(buf)
                     if (read <= 0) break
                     md.update(buf, 0, read)
                 }
             } ?: return null
             md.digest().joinToString("") { "%02x".format(it) }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             null
         }
@@ -454,13 +511,22 @@ class MediaMetadataIngestor(
         private fun parseExifDateToUtcIso(raw: String, offset: String?): String? {
             return try {
                 val cleaned = raw.trim()
+                if (cleaned.startsWith("0000")) return null
                 val tz = if (!offset.isNullOrBlank() && Regex("""[+-]\d{2}:\d{2}""").matches(offset.trim())) {
                     TimeZone.getTimeZone("GMT${offset.trim()}")
                 } else {
                     TimeZone.getDefault()
                 }
-                val parser = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply { timeZone = tz }
+                val parser = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).apply {
+                    isLenient = false
+                    timeZone = tz
+                }
                 val date = parser.parse(cleaned) ?: return null
+                val cal = java.util.Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                    time = date
+                }
+                val year = cal.get(java.util.Calendar.YEAR)
+                if (year !in 1970..2100) return null
                 epochMillisToUtcIso(date.time)
             } catch (_: Exception) {
                 null
@@ -506,6 +572,31 @@ class MediaMetadataIngestor(
             } catch (_: Exception) {
                 null
             }
+        }
+
+        internal fun normalizeDimensionsForExifOrientation(
+            width: Int,
+            height: Int,
+            orientation: Int
+        ): Pair<Int, Int> {
+            if (width <= 0 || height <= 0) return width to height
+            return when (orientation) {
+                ExifInterface.ORIENTATION_ROTATE_90,
+                ExifInterface.ORIENTATION_ROTATE_270,
+                ExifInterface.ORIENTATION_TRANSPOSE,
+                ExifInterface.ORIENTATION_TRANSVERSE -> height to width
+                else -> width to height
+            }
+        }
+
+        internal fun normalizeDimensionsForVideoRotation(
+            width: Int,
+            height: Int,
+            rotationDegrees: Int
+        ): Pair<Int, Int> {
+            if (width <= 0 || height <= 0) return width to height
+            val normalized = ((rotationDegrees % 360) + 360) % 360
+            return if (normalized == 90 || normalized == 270) height to width else width to height
         }
     }
 }

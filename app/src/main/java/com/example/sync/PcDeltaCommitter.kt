@@ -65,9 +65,12 @@ internal class PcDeltaCommitter(
             val linkCache = repository.dao.getAllPcPersonLinksForPc(pcId)
                 .associateBy { it.pcPersonId }
                 .toMutableMap()
-            val personByUuidCache = repository.dao.getAllPeople()
+            val allPeople = repository.dao.getAllPeople()
+            val personByUuidCache = allPeople
                 .associateBy { it.personUuid }
                 .toMutableMap()
+            val personByIdCache = allPeople
+                .associateBy { it.id }
 
             fun resolveCanonicalPerson(uuid: String?): PersonEntity? {
                 if (uuid.isNullOrBlank()) return null
@@ -109,7 +112,7 @@ internal class PcDeltaCommitter(
             val obsCountByPcPerson = LinkedHashMap<String, Int>()
 
             // 1. Commit per-item stage results, embeddings, moments, and full face observations
-            for (i in 0 until items.length().coerceAtMost(5000)) {
+            for (i in 0 until items.length()) {
                 val obj = items.optJSONObject(i) ?: continue
                 if (obj.optBoolean("revoked", false)) continue
                 val fileHash = obj.optString("file_hash", "").trim()
@@ -475,7 +478,7 @@ internal class PcDeltaCommitter(
                         }
 
                         val rejectedConflict = resolvedPerson != null && existingFaces.any { ef ->
-                            val otherUuid = ef.personId?.let { repository.dao.getPersonById(it)?.personUuid }
+                            val otherUuid = ef.personId?.let { personByIdCache[it]?.personUuid }
                             otherUuid != null && otherUuid != resolvedPerson.personUuid &&
                                 isPairRejected(otherUuid, resolvedPerson.personUuid) &&
                                 ef.pcPersonId == pcPersonId
@@ -507,7 +510,8 @@ internal class PcDeltaCommitter(
                             qualityScore = quality,
                             manualLock = false,
                             reviewState = reviewState,
-                            suggestedPersonUuid = if (isUncertain) resolvedPerson?.personUuid ?: hintedUuid else null
+                            suggestedPersonUuid = if (isUncertain) resolvedPerson?.personUuid ?: hintedUuid else null,
+                            descriptorB64 = matchingFace?.descriptorB64
                         )
                         val insertedId = repository.dao.insertFace(faceEntity)
                         val savedFace = faceEntity.copy(id = insertedId)
@@ -573,6 +577,19 @@ internal class PcDeltaCommitter(
                     "failed" -> failedCount++
                 }
 
+                val hasProtectedManualCaption = if (transcriptStatus != null && transcriptStatus != "ready") {
+                    repository.dao.getMomentsForMedia(existing.id).any { m ->
+                        m.source in setOf("manual", "legacy_unknown") && !m.transcript.isNullOrBlank()
+                    }
+                } else {
+                    false
+                }
+                val effectiveTranscriptStatus = if (hasProtectedManualCaption) {
+                    "ready"
+                } else {
+                    transcriptStatus ?: existing.transcriptStatus
+                }
+
                 repository.dao.updateMediaItem(
                     existing.copy(
                         sceneDescription = sceneDesc.ifBlank { existing.sceneDescription },
@@ -580,7 +597,7 @@ internal class PcDeltaCommitter(
                         ocrText = ocrText.ifBlank { existing.ocrText },
                         placeName = placeName ?: existing.placeName,
                         moodTags = moodTags.ifBlank { existing.moodTags },
-                        transcriptStatus = transcriptStatus ?: existing.transcriptStatus,
+                        transcriptStatus = effectiveTranscriptStatus,
                         pcAnalysisState = nextState,
                         reportedIncorrect = false,
                         updatedAt = now
@@ -689,7 +706,7 @@ internal class PcDeltaCommitter(
                     if (matchingFace != null && matchingFace.reviewState == "rejected") continue
 
                     val rejectedConflict = obsResolvedPerson != null && existingFaces.any { ef ->
-                        val otherUuid = ef.personId?.let { repository.dao.getPersonById(it)?.personUuid }
+                        val otherUuid = ef.personId?.let { personByIdCache[it]?.personUuid }
                         otherUuid != null && otherUuid != obsResolvedPerson.personUuid &&
                             isPairRejected(otherUuid, obsResolvedPerson.personUuid) &&
                             ef.pcPersonId == pcPersonId
@@ -722,7 +739,8 @@ internal class PcDeltaCommitter(
                             qualityScore = quality,
                             manualLock = false,
                             reviewState = reviewState,
-                            suggestedPersonUuid = if (isUncertain) obsResolvedPerson?.personUuid ?: obsHintedUuid else null
+                            suggestedPersonUuid = if (isUncertain) obsResolvedPerson?.personUuid ?: obsHintedUuid else null,
+                            descriptorB64 = matchingFace?.descriptorB64
                         )
                     )
                     if (media.mediaType == "video" && obsResolvedPerson != null && !isUncertain) {

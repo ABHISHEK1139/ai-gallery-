@@ -3,6 +3,8 @@ package com.example.data
 import androidx.room.withTransaction
 import com.example.data.db.AlbumSummary
 import com.example.data.db.AuthorizedPersonReferenceRow
+import com.example.data.db.ClusterAlbumCoverageRow
+import com.example.data.db.ClusterFaceTileRow
 import com.example.data.db.ExcludedAlbumEntity
 import com.example.data.db.FaceCorrectionEntity
 import com.example.data.db.FaceEntity
@@ -14,6 +16,7 @@ import com.example.data.db.MediaItemEntity
 import com.example.data.db.MemoryNoteEntity
 import com.example.data.db.PairedPcEntity
 import com.example.data.db.PcPersonLinkEntity
+import com.example.data.db.PersonAlbumCoverageRow
 import com.example.data.db.PersonEditLogEntity
 import com.example.data.db.PersonEntity
 import com.example.data.db.PersonMergeEventEntity
@@ -116,6 +119,14 @@ class GalleryRepository(val database: GalleryDatabase) {
     fun observeUncertainFaces(): Flow<List<UncertainFaceReviewItem>> = dao.observeUncertainFaces()
     fun observePeoplePendingSync(): Flow<List<PersonEntity>> = dao.observePeoplePendingSync()
     fun observeMediaForPerson(personId: Long): Flow<List<TimelineMediaItem>> = dao.observeMediaForPerson(personId)
+    fun observeClusterFaceTiles(pcId: String, pcPersonId: String): Flow<List<ClusterFaceTileRow>> =
+        dao.observeClusterFaceTiles(pcId, pcPersonId)
+    fun observePersonFaceTiles(personId: Long): Flow<List<ClusterFaceTileRow>> =
+        dao.observePersonFaceTiles(personId)
+    fun observeClusterAlbumCoverage(): Flow<List<ClusterAlbumCoverageRow>> =
+        dao.observeClusterAlbumCoverage()
+    fun observePersonAlbumCoverage(): Flow<List<PersonAlbumCoverageRow>> =
+        dao.observePersonAlbumCoverage()
     fun observePairedPcs(): Flow<List<PairedPcEntity>> = dao.observePairedPcs()
     fun observeLibrarySyncCounts(): Flow<LibrarySyncCounts> = dao.observeLibrarySyncCounts()
     fun observeMomentsForMedia(mediaId: Long): Flow<List<VideoMomentEntity>> = dao.observeMomentsForMedia(mediaId)
@@ -167,35 +178,39 @@ class GalleryRepository(val database: GalleryDatabase) {
         val item = dao.getMediaItemByHash(fileHash) ?: return
         val corrections = dao.getFaceCorrectionsForHash(fileHash)
         if (corrections.isEmpty()) return
-        val faces = dao.getFacesForMedia(item.id)
+        val faces = dao.getFacesForMedia(item.id).toMutableList()
         if (faces.isEmpty()) return
 
         for (corr in corrections) {
-            val matchedFace = corr.observationId?.takeIf { it.isNotBlank() }?.let { obsId ->
-                faces.firstOrNull { it.observationId == obsId }
+            val matchedIndex = corr.observationId?.takeIf { it.isNotBlank() }?.let { obsId ->
+                faces.indexOfFirst { it.observationId == obsId }.takeIf { it >= 0 }
             } ?: run {
                 val corrBox = parseBbox(corr.bboxNormJson) ?: return@run null
-                val candidate = faces
-                    .filter { face ->
-                        item.mediaType != "video" || kotlin.math.abs(face.startSec - corr.segmentTimeSec) <= 1.5
+                var bestIdx = -1
+                var bestIou = 0f
+                for (i in faces.indices) {
+                    val face = faces[i]
+                    if (item.mediaType == "video" && kotlin.math.abs(face.startSec - corr.segmentTimeSec) > 1.5) continue
+                    val fBox = parseBbox(face.bboxNormJson) ?: continue
+                    val iou = computeBboxIou(corrBox, fBox)
+                    if (iou > bestIou) {
+                        bestIou = iou
+                        bestIdx = i
                     }
-                    .maxByOrNull { face ->
-                        val fBox = parseBbox(face.bboxNormJson)
-                        if (fBox != null) computeBboxIou(corrBox, fBox) else 0f
-                    } ?: return@run null
-                val bestIou = parseBbox(candidate.bboxNormJson)?.let { computeBboxIou(corrBox, it) } ?: 0f
-                if (bestIou >= 0.25f) candidate else null
+                }
+                if (bestIdx >= 0 && bestIou >= 0.25f) bestIdx else null
             } ?: continue
+            val matchedFace = faces[matchedIndex]
 
             when (corr.status) {
                 "reverted" -> {
                     if (matchedFace.manualLock) {
-                        dao.updateFace(
-                            matchedFace.copy(
-                                manualLock = false,
-                                reviewState = if (matchedFace.personId != null) "pc_auto" else "uncertain"
-                            )
+                        val updated = matchedFace.copy(
+                            manualLock = false,
+                            reviewState = if (matchedFace.personId != null) "pc_auto" else "uncertain"
                         )
+                        dao.updateFace(updated)
+                        faces[matchedIndex] = updated
                     }
                 }
                 "applied", "needs_review" -> {
@@ -203,32 +218,32 @@ class GalleryRepository(val database: GalleryDatabase) {
                         "assign", "reassign", "link" -> {
                             val person = corr.personUuid?.let { dao.getPersonByUuid(it) }
                             if (person != null) {
-                                dao.updateFace(
-                                    matchedFace.copy(
-                                        personId = person.id,
-                                        manualLock = true,
-                                        reviewState = "confirmed",
-                                        suggestedPersonUuid = null,
-                                        decisionId = corr.correctionUuid,
-                                        decisionRevision = max(matchedFace.decisionRevision, corr.editRevision)
-                                    )
+                                val updated = matchedFace.copy(
+                                    personId = person.id,
+                                    manualLock = true,
+                                    reviewState = "confirmed",
+                                    suggestedPersonUuid = null,
+                                    decisionId = corr.correctionUuid,
+                                    decisionRevision = max(matchedFace.decisionRevision, corr.editRevision)
                                 )
+                                dao.updateFace(updated)
+                                faces[matchedIndex] = updated
                                 if (corr.status == "needs_review") {
                                     dao.upsertFaceCorrection(corr.copy(status = "applied", updatedAt = now))
                                 }
                             }
                         }
                         "unassign", "reject", "ignore" -> {
-                            dao.updateFace(
-                                matchedFace.copy(
-                                    personId = null,
-                                    manualLock = true,
-                                    reviewState = "rejected",
-                                    suggestedPersonUuid = null,
-                                    decisionId = corr.correctionUuid,
-                                    decisionRevision = max(matchedFace.decisionRevision, corr.editRevision)
-                                )
+                            val updated = matchedFace.copy(
+                                personId = null,
+                                manualLock = true,
+                                reviewState = "rejected",
+                                suggestedPersonUuid = null,
+                                decisionId = corr.correctionUuid,
+                                decisionRevision = max(matchedFace.decisionRevision, corr.editRevision)
                             )
+                            dao.updateFace(updated)
+                            faces[matchedIndex] = updated
                             if (corr.status == "needs_review") {
                                 dao.upsertFaceCorrection(corr.copy(status = "applied", updatedAt = now))
                             }
@@ -1071,6 +1086,674 @@ class GalleryRepository(val database: GalleryDatabase) {
         return EditActionResult(editUuid, "Updated $label", personId)
     }
 
+    /**
+     * One-tap family alias tagging for any face cluster across all photo albums.
+     * Supports creating a new family member (e.g., displayName="Ananya" or "Didi" with
+     * relationship="sister" & aliases=["didi", "sister", "behen", "दीदी"]) OR atomically linking
+     * the cluster into an existing person while merging the new family alias into their search index
+     * under a single undoable edit action.
+     */
+    suspend fun quickTagClusterWithFamilyAlias(
+        pcId: String,
+        pcPersonId: String,
+        displayName: String,
+        relationshipKey: String? = null,
+        extraAliases: List<String> = emptyList(),
+        isSelf: Boolean = false,
+        mergeIntoExistingPersonId: Long? = null
+    ): EditActionResult {
+        val cleanName = displayName.trim().takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Please enter a name or family alias.")
+        val inferredPreset = relationshipKey?.takeIf { it.isNotBlank() }
+            ?.let { key -> RelationshipRules.PRESETS.firstOrNull { it.key.equals(key, ignoreCase = true) } }
+            ?: RelationshipRules.inferPresetForAlias(cleanName)
+            ?: extraAliases.firstNotNullOfOrNull { RelationshipRules.inferPresetForAlias(it) }
+        val resolvedRelationship = relationshipKey?.takeIf { it.isNotBlank() } ?: inferredPreset?.key
+        val resolvedIsSelf = isSelf || inferredPreset?.isSelf == true
+
+        if (mergeIntoExistingPersonId != null) {
+            val now = nowUtcIso()
+            val editUuid = UUID.randomUUID().toString()
+            var targetLabel = cleanName
+            database.withTransaction {
+                val target = dao.getPersonById(mergeIntoExistingPersonId)
+                    ?: throw IllegalArgumentException("Target person not found.")
+                targetLabel = target.displayName ?: cleanName
+                val link = dao.getPcPersonLink(pcId, pcPersonId)
+                val prevLinkState = link?.linkState ?: "unnamed"
+                val prevLinkUuid = link?.personUuid
+                val prevLinkRev = link?.linkRevision ?: 1
+                val groupFaces = dao.getFacesForPcGroup(pcId, pcPersonId)
+
+                val combinedAliases = buildList {
+                    addAll(parseAliases(target.aliasesJson))
+                    if (!cleanName.equals(target.displayName, ignoreCase = true)) {
+                        add(cleanName)
+                    }
+                    addAll(extraAliases)
+                }
+                val finalRel = target.relationship ?: resolvedRelationship
+                val finalDisplayName = target.displayName ?: cleanName
+                val mergedAliases = buildMergedAliases(finalDisplayName, finalRel, combinedAliases)
+
+                dao.updatePerson(
+                    target.copy(
+                        displayName = finalDisplayName,
+                        relationship = finalRel,
+                        isSelf = target.isSelf || resolvedIsSelf,
+                        aliasesJson = encodeAliases(mergedAliases),
+                        editRevision = target.editRevision + 1,
+                        syncPending = true,
+                        updatedAt = now
+                    )
+                )
+                if (link != null) {
+                    dao.upsertPcPersonLink(
+                        link.copy(
+                            personUuid = target.personUuid,
+                            linkState = "confirmed",
+                            linkRevision = prevLinkRev + 1,
+                            updatedAt = now
+                        )
+                    )
+                } else {
+                    dao.upsertPcPersonLink(
+                        PcPersonLinkEntity(
+                            pcId = pcId,
+                            pcPersonId = pcPersonId,
+                            personUuid = target.personUuid,
+                            linkState = "confirmed",
+                            linkRevision = 2,
+                            observationCount = groupFaces.size,
+                            updatedAt = now
+                        )
+                    )
+                }
+
+                val prevFaces = JSONArray()
+                val touchedMedia = mutableSetOf<Long>()
+                for (f in groupFaces) {
+                    if (!f.manualLock && f.reviewState != "rejected") {
+                        prevFaces.put(
+                            JSONObject().apply {
+                                put("face_id", f.id)
+                                put("person_id", f.personId ?: JSONObject.NULL)
+                                put("review_state", f.reviewState)
+                            }
+                        )
+                        touchedMedia.add(f.mediaId)
+                    }
+                }
+                dao.assignUnlockedFacesForPcGroup(pcId, pcPersonId, target.id)
+                ensureVideoAppearanceMomentsInTx(groupFaces, target.personUuid)
+                touchedMedia.addAll(dao.getMediaIdsForPerson(target.id))
+                touchedMedia.forEach { rebuildFtsForMediaInTx(it) }
+
+                val mergeEventUuid = UUID.randomUUID().toString()
+                val mergeSeq = nextEditSequenceInTx()
+                dao.upsertPersonMergeEvent(
+                    PersonMergeEventEntity(
+                        mergeEventUuid = mergeEventUuid,
+                        targetPersonUuid = target.personUuid,
+                        absorbedPersonUuidsJson = "[]",
+                        absorbedPcPersonIdsJson = JSONArray(listOf(pcPersonId)).toString(),
+                        editSequence = mergeSeq,
+                        reverted = false,
+                        createdAt = now
+                    )
+                )
+
+                val payload = JSONObject().apply {
+                    put("pc_id", pcId)
+                    put("pc_person_id", pcPersonId)
+                    put("target_person_uuid", target.personUuid)
+                    put("prev_link_state", prevLinkState)
+                    put("prev_link_uuid", prevLinkUuid ?: JSONObject.NULL)
+                    put("prev_link_rev", prevLinkRev)
+                    put("merge_event_uuid", mergeEventUuid)
+                    put("faces", prevFaces)
+                    put("person_metadata_updated", true)
+                    put("prev_person_display_name", target.displayName ?: JSONObject.NULL)
+                    put("prev_person_relationship", target.relationship ?: JSONObject.NULL)
+                    put("prev_person_is_self", target.isSelf)
+                    put("prev_person_aliases_json", target.aliasesJson)
+                }
+                dao.insertEditLog(
+                    PersonEditLogEntity(
+                        editUuid = editUuid,
+                        action = "link",
+                        payloadJson = payload.toString(),
+                        createdAt = now
+                    )
+                )
+            }
+            bumpLibraryRevision()
+            return EditActionResult(editUuid, "Linked to $targetLabel", mergeIntoExistingPersonId)
+        }
+
+        return namePcPersonGroup(
+            pcId = pcId,
+            pcPersonId = pcPersonId,
+            displayName = cleanName,
+            relationship = resolvedRelationship,
+            isSelf = resolvedIsSelf,
+            customAliases = extraAliases
+        )
+    }
+
+    /**
+     * Appends one or more family aliases (e.g., "Didi", "Bhaiya", "Mummy") and inferred
+     * multilingual synonyms to an existing person and immediately rebuilds FTS across all albums.
+     */
+    suspend fun addFamilyAliasToPerson(
+        personId: Long,
+        alias: String,
+        relationshipKey: String? = null,
+        extraAliases: List<String> = emptyList()
+    ): EditActionResult {
+        val cleanAlias = alias.trim().takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Please enter an alias.")
+        val existing = dao.getPersonById(personId)
+            ?: throw IllegalArgumentException("Person not found.")
+        val inferred = relationshipKey?.takeIf { it.isNotBlank() }
+            ?: RelationshipRules.inferPresetForAlias(cleanAlias)?.key
+            ?: existing.relationship
+        val mergedCustom = buildList {
+            addAll(parseAliases(existing.aliasesJson))
+            add(cleanAlias)
+            addAll(extraAliases)
+        }.distinctBy { it.lowercase(Locale.US) }
+
+        val result = renameOrUpdatePerson(
+            personId = personId,
+            displayName = existing.displayName ?: cleanAlias,
+            relationship = inferred,
+            isSelf = existing.isSelf || inferred.equals("me", ignoreCase = true),
+            customAliases = mergedCustom
+        )
+        return result.copy(message = "Tagged ${existing.displayName ?: cleanAlias} as $cleanAlias")
+    }
+
+    private suspend fun getFacesByIdsChunked(faceIds: List<Long>): List<FaceEntity> {
+        if (faceIds.isEmpty()) return emptyList()
+        if (faceIds.size <= SQLITE_IN_CHUNK_SIZE) return dao.getFacesByIds(faceIds)
+        val out = ArrayList<FaceEntity>(faceIds.size)
+        for (chunk in faceIds.chunked(SQLITE_IN_CHUNK_SIZE)) {
+            out.addAll(dao.getFacesByIds(chunk))
+        }
+        return out
+    }
+
+    private suspend fun moveSpecificFacesChunked(
+        faceIds: List<Long>,
+        targetPcId: String?,
+        targetPcPersonId: String?,
+        targetPersonId: Long?,
+        reviewState: String,
+        manualLock: Boolean
+    ) {
+        if (faceIds.isEmpty()) return
+        for (chunk in faceIds.chunked(SQLITE_IN_CHUNK_SIZE)) {
+            dao.moveSpecificFaces(
+                faceIds = chunk,
+                targetPcId = targetPcId,
+                targetPcPersonId = targetPcPersonId,
+                targetPersonId = targetPersonId,
+                reviewState = reviewState,
+                manualLock = manualLock
+            )
+        }
+    }
+
+    /**
+     * Merges an unnamed cluster (`source`) into another unnamed cluster (`target`), consolidating
+     * all face crops across albums and updating cover samples. Fully undoable.
+     */
+    suspend fun mergeUnnamedClusters(
+        targetPcId: String,
+        targetPcPersonId: String,
+        sourcePcId: String,
+        sourcePcPersonId: String
+    ): EditActionResult {
+        if (targetPcId == sourcePcId && targetPcPersonId == sourcePcPersonId) {
+            return EditActionResult("", "Same group selected")
+        }
+        val now = nowUtcIso()
+        val editUuid = UUID.randomUUID().toString()
+        var mergedCount = 0
+
+        database.withTransaction {
+            val sourceFaces = dao.getFacesForPcGroup(sourcePcId, sourcePcPersonId)
+                .filter { it.reviewState != "rejected" }
+            val sourceLink = dao.getPcPersonLink(sourcePcId, sourcePcPersonId)
+            val targetLink = dao.getPcPersonLink(targetPcId, targetPcPersonId)
+
+            val movedFaceIds = JSONArray()
+            val prevFacesArr = JSONArray()
+            sourceFaces.forEach { f ->
+                movedFaceIds.put(f.id)
+                prevFacesArr.put(
+                    JSONObject().apply {
+                        put("face_id", f.id)
+                        put("person_id", f.personId ?: JSONObject.NULL)
+                        put("review_state", f.reviewState)
+                        put("manual_lock", f.manualLock)
+                        put("suggested_person_uuid", f.suggestedPersonUuid ?: JSONObject.NULL)
+                    }
+                )
+            }
+            mergedCount = sourceFaces.size
+
+            dao.reassignClusterFaces(
+                sourcePcId = sourcePcId,
+                sourcePcPersonId = sourcePcPersonId,
+                targetPcId = targetPcId,
+                targetPcPersonId = targetPcPersonId
+            )
+
+            val allTargetFaces = dao.getFacesForPcGroup(targetPcId, targetPcPersonId)
+                .filter { it.reviewState != "rejected" }
+            val refreshedSamples = buildClusterSamplesJsonInTx(allTargetFaces)
+
+            if (targetLink != null) {
+                dao.upsertPcPersonLink(
+                    targetLink.copy(
+                        observationCount = allTargetFaces.size,
+                        sampleObservationsJson = refreshedSamples,
+                        linkRevision = targetLink.linkRevision + 1,
+                        updatedAt = now
+                    )
+                )
+            } else {
+                dao.upsertPcPersonLink(
+                    PcPersonLinkEntity(
+                        pcId = targetPcId,
+                        pcPersonId = targetPcPersonId,
+                        personUuid = null,
+                        linkState = "unnamed",
+                        linkRevision = 1,
+                        observationCount = allTargetFaces.size,
+                        sampleObservationsJson = refreshedSamples,
+                        updatedAt = now
+                    )
+                )
+            }
+
+            if (sourceLink != null) {
+                dao.upsertPcPersonLink(
+                    sourceLink.copy(
+                        linkState = "merged",
+                        linkRevision = sourceLink.linkRevision + 1,
+                        updatedAt = now
+                    )
+                )
+            }
+
+            val payload = JSONObject().apply {
+                put("target_pc_id", targetPcId)
+                put("target_pc_person_id", targetPcPersonId)
+                put("source_pc_id", sourcePcId)
+                put("source_pc_person_id", sourcePcPersonId)
+                put("source_prev_state", sourceLink?.linkState ?: "unnamed")
+                put("source_prev_count", sourceLink?.observationCount ?: mergedCount)
+                put("source_prev_samples", sourceLink?.sampleObservationsJson ?: "[]")
+                put("target_prev_count", targetLink?.observationCount ?: 0)
+                put("target_prev_samples", targetLink?.sampleObservationsJson ?: "[]")
+                put("moved_face_ids", movedFaceIds)
+                put("prev_faces", prevFacesArr)
+            }
+            dao.insertEditLog(
+                PersonEditLogEntity(
+                    editUuid = editUuid,
+                    action = "merge_clusters",
+                    payloadJson = payload.toString(),
+                    createdAt = now
+                )
+            )
+        }
+        bumpLibraryRevision()
+        return EditActionResult(editUuid, "Merged $mergedCount ${if (mergedCount == 1) "face" else "faces"} into group")
+    }
+
+    /**
+     * Splits selected outlier faces out of an unnamed cluster into a fresh local cluster so users
+     * can separate mixed detections before naming. Fully undoable.
+     */
+    suspend fun splitFacesFromCluster(
+        pcId: String,
+        pcPersonId: String,
+        faceIdsToSplit: List<Long>
+    ): EditActionResult {
+        val uniqueIds = faceIdsToSplit.distinct()
+        if (uniqueIds.isEmpty()) return EditActionResult("", "Select at least one face to split")
+        val now = nowUtcIso()
+        val editUuid = UUID.randomUUID().toString()
+        val newClusterId = "local_split_${UUID.randomUUID().toString().take(8)}"
+        var actualSplitCount = 0
+
+        database.withTransaction {
+            val origLink = dao.getPcPersonLink(pcId, pcPersonId)
+            val targetFaces = getFacesByIdsChunked(uniqueIds)
+                .filter { it.pcId == pcId && it.pcPersonId == pcPersonId }
+            if (targetFaces.isEmpty()) return@withTransaction
+
+            val ids = targetFaces.map { it.id }
+            actualSplitCount = ids.size
+            val prevFacesArr = JSONArray()
+            targetFaces.forEach { f ->
+                prevFacesArr.put(
+                    JSONObject().apply {
+                        put("face_id", f.id)
+                        put("person_id", f.personId ?: JSONObject.NULL)
+                        put("review_state", f.reviewState)
+                        put("manual_lock", f.manualLock)
+                        put("suggested_person_uuid", f.suggestedPersonUuid ?: JSONObject.NULL)
+                    }
+                )
+            }
+            moveSpecificFacesChunked(
+                faceIds = ids,
+                targetPcId = LOCAL_CLUSTER_SOURCE_ID,
+                targetPcPersonId = newClusterId,
+                targetPersonId = null,
+                reviewState = "pc_auto",
+                manualLock = false
+            )
+
+            // Create new unnamed cluster link
+            val newClusterFaces = dao.getFacesForPcGroup(LOCAL_CLUSTER_SOURCE_ID, newClusterId)
+                .filter { it.reviewState != "rejected" }
+            dao.upsertPcPersonLink(
+                PcPersonLinkEntity(
+                    pcId = LOCAL_CLUSTER_SOURCE_ID,
+                    pcPersonId = newClusterId,
+                    personUuid = null,
+                    linkState = "unnamed",
+                    linkRevision = 1,
+                    observationCount = newClusterFaces.size,
+                    sampleObservationsJson = buildClusterSamplesJsonInTx(newClusterFaces),
+                    updatedAt = now
+                )
+            )
+
+            // Refresh original cluster link (or hide if emptied)
+            val remaining = dao.getFacesForPcGroup(pcId, pcPersonId)
+                .filter { it.reviewState != "rejected" }
+            if (origLink != null) {
+                if (remaining.isEmpty()) {
+                    dao.upsertPcPersonLink(
+                        origLink.copy(
+                            linkState = "hidden",
+                            observationCount = 0,
+                            sampleObservationsJson = "[]",
+                            linkRevision = origLink.linkRevision + 1,
+                            updatedAt = now
+                        )
+                    )
+                } else {
+                    dao.upsertPcPersonLink(
+                        origLink.copy(
+                            observationCount = remaining.size,
+                            sampleObservationsJson = buildClusterSamplesJsonInTx(remaining),
+                            linkRevision = origLink.linkRevision + 1,
+                            updatedAt = now
+                        )
+                    )
+                }
+            }
+
+            val rejection = PersonRejectionEntity.canonical(
+                clusterRejectionId(pcId, pcPersonId),
+                clusterRejectionId(LOCAL_CLUSTER_SOURCE_ID, newClusterId),
+                now
+            )
+            dao.insertPersonRejection(rejection)
+
+            val payload = JSONObject().apply {
+                put("orig_pc_id", pcId)
+                put("orig_pc_person_id", pcPersonId)
+                put("new_pc_id", LOCAL_CLUSTER_SOURCE_ID)
+                put("new_pc_person_id", newClusterId)
+                put("orig_prev_state", origLink?.linkState ?: "unnamed")
+                put("orig_prev_count", origLink?.observationCount ?: 0)
+                put("orig_prev_samples", origLink?.sampleObservationsJson ?: "[]")
+                put("rejection_a", rejection.personAUuid)
+                put("rejection_b", rejection.personBUuid)
+                put("moved_face_ids", JSONArray(ids))
+                put("prev_faces", prevFacesArr)
+            }
+            dao.insertEditLog(
+                PersonEditLogEntity(
+                    editUuid = editUuid,
+                    action = "split_cluster_faces",
+                    payloadJson = payload.toString(),
+                    createdAt = now
+                )
+            )
+        }
+        if (actualSplitCount == 0) return EditActionResult("", "No matching faces found to split")
+        bumpLibraryRevision()
+        return EditActionResult(
+            editUuid,
+            "Split $actualSplitCount ${if (actualSplitCount == 1) "face" else "faces"} into a new group"
+        )
+    }
+
+    /**
+     * Splits selected wrongly grouped faces off a named person into either a new named family member
+     * or an unnamed cluster for later tagging. Rebuilds FTS across affected albums immediately.
+     */
+    suspend fun splitFacesFromPerson(
+        personId: Long,
+        faceIdsToSplit: List<Long>,
+        newPersonName: String? = null,
+        newRelationship: String? = null,
+        newAliases: List<String> = emptyList()
+    ): EditActionResult {
+        val uniqueIds = faceIdsToSplit.distinct()
+        if (uniqueIds.isEmpty()) return EditActionResult("", "Select at least one face to split")
+        val now = nowUtcIso()
+        val editUuid = UUID.randomUUID().toString()
+        val newClusterId = "local_split_${UUID.randomUUID().toString().take(8)}"
+        var createdPersonId: Long? = null
+        var actualSplitCount = 0
+        var resultMessage = "Split ${uniqueIds.size} ${if (uniqueIds.size == 1) "face" else "faces"} into a new group"
+
+        database.withTransaction {
+            val sourcePerson = dao.getPersonById(personId)
+                ?: throw IllegalArgumentException("Person not found.")
+            val selectedFaces = getFacesByIdsChunked(uniqueIds).filter { it.personId == personId }
+            if (selectedFaces.isEmpty()) return@withTransaction
+            actualSplitCount = selectedFaces.size
+
+            val prevFacesArr = JSONArray()
+            val touchedMedia = mutableSetOf<Long>()
+            for (f in selectedFaces) {
+                prevFacesArr.put(
+                    JSONObject().apply {
+                        put("face_id", f.id)
+                        put("pc_id", f.pcId ?: JSONObject.NULL)
+                        put("pc_person_id", f.pcPersonId ?: JSONObject.NULL)
+                        put("person_id", f.personId ?: JSONObject.NULL)
+                        put("review_state", f.reviewState)
+                        put("manual_lock", f.manualLock)
+                    }
+                )
+                touchedMedia.add(f.mediaId)
+            }
+
+            val cleanNewName = newPersonName?.trim()?.takeIf { it.isNotBlank() }
+            var createdPersonUuid: String? = null
+            if (cleanNewName != null) {
+                val inferredRel = newRelationship?.takeIf { it.isNotBlank() }
+                    ?: RelationshipRules.inferPresetForAlias(cleanNewName)?.key
+                val mergedAliases = buildMergedAliases(cleanNewName, inferredRel, newAliases)
+                val newUuid = UUID.randomUUID().toString()
+                val coverFace = selectedFaces.maxByOrNull { it.qualityScore }?.id
+                createdPersonId = dao.insertPerson(
+                    PersonEntity(
+                        personUuid = newUuid,
+                        editRevision = 1,
+                        displayName = cleanNewName,
+                        relationship = inferredRel,
+                        isSelf = inferredRel.equals("me", ignoreCase = true),
+                        aliasesJson = encodeAliases(mergedAliases),
+                        coverFaceId = coverFace,
+                        isIgnored = false,
+                        syncPending = true,
+                        updatedAt = now
+                    )
+                )
+                createdPersonUuid = newUuid
+                moveSpecificFacesChunked(
+                    faceIds = selectedFaces.map { it.id },
+                    targetPcId = LOCAL_CLUSTER_SOURCE_ID,
+                    targetPcPersonId = newClusterId,
+                    targetPersonId = createdPersonId,
+                    reviewState = "confirmed",
+                    manualLock = true
+                )
+                resultMessage = "Moved ${selectedFaces.size} ${if (selectedFaces.size == 1) "face" else "faces"} to $cleanNewName"
+            } else {
+                moveSpecificFacesChunked(
+                    faceIds = selectedFaces.map { it.id },
+                    targetPcId = LOCAL_CLUSTER_SOURCE_ID,
+                    targetPcPersonId = newClusterId,
+                    targetPersonId = null,
+                    reviewState = "pc_auto",
+                    manualLock = true
+                )
+                val movedFaces = dao.getFacesForPcGroup(LOCAL_CLUSTER_SOURCE_ID, newClusterId)
+                dao.upsertPcPersonLink(
+                    PcPersonLinkEntity(
+                        pcId = LOCAL_CLUSTER_SOURCE_ID,
+                        pcPersonId = newClusterId,
+                        personUuid = null,
+                        linkState = "unnamed",
+                        linkRevision = 1,
+                        observationCount = movedFaces.size,
+                        sampleObservationsJson = buildClusterSamplesJsonInTx(movedFaces),
+                        updatedAt = now
+                    )
+                )
+                resultMessage = "Split $actualSplitCount ${if (actualSplitCount == 1) "face" else "faces"} into a new group"
+            }
+
+            val otherRejectionId = createdPersonUuid
+                ?: clusterRejectionId(LOCAL_CLUSTER_SOURCE_ID, newClusterId)
+            val rejection = PersonRejectionEntity.canonical(sourcePerson.personUuid, otherRejectionId, now)
+            dao.insertPersonRejection(rejection)
+
+            // Update source person cover face if it was split out
+            if (sourcePerson.coverFaceId in uniqueIds) {
+                val nextCover = dao.getFacesForPerson(personId).maxByOrNull { it.qualityScore }?.id
+                dao.updatePerson(
+                    sourcePerson.copy(
+                        coverFaceId = nextCover,
+                        editRevision = sourcePerson.editRevision + 1,
+                        syncPending = true,
+                        updatedAt = now
+                    )
+                )
+            } else {
+                dao.updatePerson(
+                    sourcePerson.copy(
+                        editRevision = sourcePerson.editRevision + 1,
+                        syncPending = true,
+                        updatedAt = now
+                    )
+                )
+            }
+
+            touchedMedia.forEach { rebuildFtsForMediaInTx(it) }
+
+            val payload = JSONObject().apply {
+                put("source_person_id", personId)
+                put("source_prev_cover_face_id", sourcePerson.coverFaceId ?: JSONObject.NULL)
+                put("created_person_id", createdPersonId ?: JSONObject.NULL)
+                put("new_pc_id", LOCAL_CLUSTER_SOURCE_ID)
+                put("new_pc_person_id", newClusterId)
+                put("rejection_a", rejection.personAUuid)
+                put("rejection_b", rejection.personBUuid)
+                put("faces", prevFacesArr)
+            }
+            dao.insertEditLog(
+                PersonEditLogEntity(
+                    editUuid = editUuid,
+                    action = "split_person_faces",
+                    payloadJson = payload.toString(),
+                    createdAt = now
+                )
+            )
+        }
+        if (actualSplitCount == 0) return EditActionResult("", "No matching faces found to split")
+        bumpLibraryRevision()
+        return EditActionResult(editUuid, resultMessage, createdPersonId ?: personId)
+    }
+
+    /**
+     * Dismisses a suggested merge between two clusters or between an unnamed cluster and a named
+     * person so it won't be suggested again.
+     */
+    suspend fun rejectClusterMergeSuggestion(
+        sourcePcId: String,
+        sourcePcPersonId: String,
+        targetPcId: String?,
+        targetPcPersonId: String?,
+        targetPersonId: Long?
+    ): EditActionResult {
+        val now = nowUtcIso()
+        val editUuid = UUID.randomUUID().toString()
+        database.withTransaction {
+            val leftId = clusterRejectionId(sourcePcId, sourcePcPersonId)
+            val rightId = if (targetPersonId != null) {
+                dao.getPersonById(targetPersonId)?.personUuid ?: return@withTransaction
+            } else if (targetPcId != null && targetPcPersonId != null) {
+                clusterRejectionId(targetPcId, targetPcPersonId)
+            } else {
+                return@withTransaction
+            }
+            if (leftId == rightId) return@withTransaction
+            val rejection = PersonRejectionEntity.canonical(leftId, rightId, now)
+            dao.insertPersonRejection(rejection)
+            dao.insertEditLog(
+                PersonEditLogEntity(
+                    editUuid = editUuid,
+                    action = "reject_pair",
+                    payloadJson = JSONObject().apply {
+                        put("person_a_uuid", rejection.personAUuid)
+                        put("person_b_uuid", rejection.personBUuid)
+                    }.toString(),
+                    createdAt = now
+                )
+            )
+        }
+        bumpLibraryRevision()
+        return EditActionResult(editUuid, "Marked as different people")
+    }
+
+    private suspend fun buildClusterSamplesJsonInTx(faces: List<FaceEntity>): String {
+        if (faces.isEmpty()) return "[]"
+        val topFaces = faces.sortedByDescending { it.qualityScore }.take(4)
+        val mediaById = dao.getMediaItemsByIds(topFaces.map { it.mediaId }.distinct()).associateBy { it.id }
+        val copiesByMedia = dao.getActiveCopiesForMediaIds(topFaces.map { it.mediaId }.distinct()).groupBy { it.mediaId }
+        val arr = JSONArray()
+        for (f in topFaces) {
+            val hash = mediaById[f.mediaId]?.fileHash.orEmpty()
+            val uri = copiesByMedia[f.mediaId]?.firstOrNull()?.mobileUri ?: continue
+            val bboxArr = runCatching { JSONArray(f.bboxNormJson) }.getOrNull() ?: continue
+            arr.put(
+                JSONObject().apply {
+                    put("file_hash", hash)
+                    put("mobile_uri", uri)
+                    put("bbox", bboxArr)
+                    put("start_sec", f.startSec)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
     suspend fun mergePeople(targetPersonId: Long, sourcePersonIds: List<Long>): EditActionResult {
         val distinctSources = sourcePersonIds.distinct().filter { it != targetPersonId }
         if (distinctSources.isEmpty()) {
@@ -1428,7 +2111,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                             updatedMomentsArr.put(
                                 JSONObject().apply {
                                     put("moment_id", m.id)
-                                    put("prev_actor_uuid", m.actorPersonUuid ?: JSONObject.NULL)
+                                    put("prev_actor_uuid", m.actorPersonUuid)
                                 }
                             )
                             dao.updateVideoMomentActor(m.id, targetPerson?.personUuid)
@@ -1561,6 +2244,44 @@ class GalleryRepository(val database: GalleryDatabase) {
                 message = "Rejected match"
             }
 
+            // Keep parent unnamed cluster in sync if this uncertain face belonged to one
+            val parentPcId = face.pcId
+            val parentPcPersonId = face.pcPersonId
+            if (!parentPcId.isNullOrBlank() && !parentPcPersonId.isNullOrBlank()) {
+                val parentLink = dao.getPcPersonLink(parentPcId, parentPcPersonId)
+                if (parentLink != null && parentLink.linkState == "unnamed") {
+                    prevPayload.put("prev_link_pc_id", parentPcId)
+                    prevPayload.put("prev_link_pc_person_id", parentPcPersonId)
+                    prevPayload.put("prev_link_state", parentLink.linkState)
+                    prevPayload.put("prev_link_count", parentLink.observationCount)
+                    prevPayload.put("prev_link_samples", parentLink.sampleObservationsJson)
+                    prevPayload.put("prev_link_rev", parentLink.linkRevision)
+
+                    val remainingUnassigned = dao.getFacesForPcGroup(parentPcId, parentPcPersonId)
+                        .filter { it.reviewState != "rejected" && it.personId == null }
+                    if (remainingUnassigned.isEmpty()) {
+                        dao.upsertPcPersonLink(
+                            parentLink.copy(
+                                linkState = "hidden",
+                                observationCount = 0,
+                                sampleObservationsJson = "[]",
+                                linkRevision = parentLink.linkRevision + 1,
+                                updatedAt = now
+                            )
+                        )
+                    } else {
+                        dao.upsertPcPersonLink(
+                            parentLink.copy(
+                                observationCount = remainingUnassigned.size,
+                                sampleObservationsJson = buildClusterSamplesJsonInTx(remainingUnassigned),
+                                linkRevision = parentLink.linkRevision + 1,
+                                updatedAt = now
+                            )
+                        )
+                    }
+                }
+            }
+
             rebuildFtsForMediaInTx(face.mediaId)
             dao.insertEditLog(
                 PersonEditLogEntity(
@@ -1678,7 +2399,22 @@ class GalleryRepository(val database: GalleryDatabase) {
                     }
                     if (targetPersonUuid != null) {
                         dao.getPersonByUuid(targetPersonUuid)?.let { targetPerson ->
-                            dao.updatePerson(targetPerson.copy(syncPending = true, updatedAt = now))
+                            if (p.optBoolean("person_metadata_updated", false)) {
+                                dao.updatePerson(
+                                    targetPerson.copy(
+                                        displayName = if (p.isNull("prev_person_display_name")) null else p.optString("prev_person_display_name"),
+                                        relationship = if (p.isNull("prev_person_relationship")) null else p.optString("prev_person_relationship"),
+                                        isSelf = p.optBoolean("prev_person_is_self", targetPerson.isSelf),
+                                        aliasesJson = p.optString("prev_person_aliases_json", targetPerson.aliasesJson),
+                                        editRevision = targetPerson.editRevision + 1,
+                                        syncPending = true,
+                                        updatedAt = now
+                                    )
+                                )
+                                touchedMedia.addAll(dao.getMediaIdsForPerson(targetPerson.id))
+                            } else {
+                                dao.updatePerson(targetPerson.copy(syncPending = true, updatedAt = now))
+                            }
                         }
                     }
                     val mergeEventUuid = p.optString("merge_event_uuid", "")
@@ -1940,6 +2676,23 @@ class GalleryRepository(val database: GalleryDatabase) {
                     if (p.has("inserted_moment_id") && !p.isNull("inserted_moment_id")) {
                         dao.deleteVideoMomentById(p.getLong("inserted_moment_id"))
                     }
+                    if (p.has("prev_link_pc_id") && p.has("prev_link_pc_person_id")) {
+                        val lPcId = p.optString("prev_link_pc_id", "")
+                        val lPcPersonId = p.optString("prev_link_pc_person_id", "")
+                        if (lPcId.isNotBlank() && lPcPersonId.isNotBlank()) {
+                            dao.getPcPersonLink(lPcId, lPcPersonId)?.let { link ->
+                                dao.upsertPcPersonLink(
+                                    link.copy(
+                                        linkState = p.optString("prev_link_state", "unnamed"),
+                                        observationCount = p.optInt("prev_link_count", link.observationCount),
+                                        sampleObservationsJson = p.optString("prev_link_samples", link.sampleObservationsJson),
+                                        linkRevision = link.linkRevision + 1,
+                                        updatedAt = now
+                                    )
+                                )
+                            }
+                        }
+                    }
                     reverted = true
                 }
 
@@ -1956,6 +2709,172 @@ class GalleryRepository(val database: GalleryDatabase) {
                         touchedMedia.add(mediaId)
                         reverted = true
                     }
+                }
+
+                "merge_clusters" -> {
+                    val targetPcId = p.getString("target_pc_id")
+                    val targetPcPersonId = p.getString("target_pc_person_id")
+                    val sourcePcId = p.getString("source_pc_id")
+                    val sourcePcPersonId = p.getString("source_pc_person_id")
+                    val prevFacesArr = p.optJSONArray("prev_faces")
+                    val movedIdsArr = p.optJSONArray("moved_face_ids") ?: JSONArray()
+                    val movedIds = buildList {
+                        for (i in 0 until movedIdsArr.length()) add(movedIdsArr.getLong(i))
+                    }
+                    if (prevFacesArr != null && prevFacesArr.length() > 0) {
+                        for (i in 0 until prevFacesArr.length()) {
+                            val fo = prevFacesArr.getJSONObject(i)
+                            val f = dao.getFaceById(fo.getLong("face_id")) ?: continue
+                            dao.updateFace(
+                                f.copy(
+                                    pcId = sourcePcId,
+                                    pcPersonId = sourcePcPersonId,
+                                    personId = if (fo.isNull("person_id")) null else fo.getLong("person_id"),
+                                    reviewState = fo.optString("review_state", "pc_auto"),
+                                    manualLock = fo.optBoolean("manual_lock", false),
+                                    suggestedPersonUuid = if (fo.isNull("suggested_person_uuid")) null else fo.optString("suggested_person_uuid")
+                                )
+                            )
+                        }
+                    } else if (movedIds.isNotEmpty()) {
+                        moveSpecificFacesChunked(
+                            faceIds = movedIds,
+                            targetPcId = sourcePcId,
+                            targetPcPersonId = sourcePcPersonId,
+                            targetPersonId = null,
+                            reviewState = "pc_auto",
+                            manualLock = false
+                        )
+                    }
+                    dao.getPcPersonLink(sourcePcId, sourcePcPersonId)?.let { srcLink ->
+                        dao.upsertPcPersonLink(
+                            srcLink.copy(
+                                linkState = p.optString("source_prev_state", "unnamed"),
+                                observationCount = p.optInt("source_prev_count", movedIds.size),
+                                sampleObservationsJson = p.optString("source_prev_samples", "[]"),
+                                linkRevision = srcLink.linkRevision + 1,
+                                updatedAt = now
+                            )
+                        )
+                    }
+                    dao.getPcPersonLink(targetPcId, targetPcPersonId)?.let { tgtLink ->
+                        dao.upsertPcPersonLink(
+                            tgtLink.copy(
+                                observationCount = p.optInt("target_prev_count", tgtLink.observationCount),
+                                sampleObservationsJson = p.optString("target_prev_samples", tgtLink.sampleObservationsJson),
+                                linkRevision = tgtLink.linkRevision + 1,
+                                updatedAt = now
+                            )
+                        )
+                    }
+                    reverted = true
+                }
+
+                "split_cluster_faces" -> {
+                    val origPcId = p.getString("orig_pc_id")
+                    val origPcPersonId = p.getString("orig_pc_person_id")
+                    val newPcId = p.getString("new_pc_id")
+                    val newPcPersonId = p.getString("new_pc_person_id")
+                    val prevFacesArr = p.optJSONArray("prev_faces")
+                    val movedIdsArr = p.optJSONArray("moved_face_ids") ?: JSONArray()
+                    val movedIds = buildList {
+                        for (i in 0 until movedIdsArr.length()) add(movedIdsArr.getLong(i))
+                    }
+                    if (prevFacesArr != null && prevFacesArr.length() > 0) {
+                        for (i in 0 until prevFacesArr.length()) {
+                            val fo = prevFacesArr.getJSONObject(i)
+                            val f = dao.getFaceById(fo.getLong("face_id")) ?: continue
+                            dao.updateFace(
+                                f.copy(
+                                    pcId = origPcId,
+                                    pcPersonId = origPcPersonId,
+                                    personId = if (fo.isNull("person_id")) null else fo.getLong("person_id"),
+                                    reviewState = fo.optString("review_state", "pc_auto"),
+                                    manualLock = fo.optBoolean("manual_lock", false),
+                                    suggestedPersonUuid = if (fo.isNull("suggested_person_uuid")) null else fo.optString("suggested_person_uuid")
+                                )
+                            )
+                        }
+                    } else if (movedIds.isNotEmpty()) {
+                        moveSpecificFacesChunked(
+                            faceIds = movedIds,
+                            targetPcId = origPcId,
+                            targetPcPersonId = origPcPersonId,
+                            targetPersonId = null,
+                            reviewState = "pc_auto",
+                            manualLock = false
+                        )
+                    }
+                    dao.deletePcPersonLink(newPcId, newPcPersonId)
+                    dao.getPcPersonLink(origPcId, origPcPersonId)?.let { origLink ->
+                        dao.upsertPcPersonLink(
+                            origLink.copy(
+                                linkState = p.optString("orig_prev_state", "unnamed"),
+                                observationCount = p.optInt("orig_prev_count", origLink.observationCount),
+                                sampleObservationsJson = p.optString("orig_prev_samples", origLink.sampleObservationsJson),
+                                linkRevision = origLink.linkRevision + 1,
+                                updatedAt = now
+                            )
+                        )
+                    }
+                    val rejA = p.optString("rejection_a", "")
+                    val rejB = p.optString("rejection_b", "")
+                    if (rejA.isNotBlank() && rejB.isNotBlank()) {
+                        dao.deletePersonRejection(rejA, rejB)
+                    }
+                    reverted = true
+                }
+
+                "split_person_faces" -> {
+                    val sourcePersonId = p.optLong("source_person_id", -1L).takeIf { it > 0L }
+                    val createdPersonId = if (p.isNull("created_person_id")) null else p.optLong("created_person_id", -1L).takeIf { it > 0L }
+                    val newPcId = p.optString("new_pc_id", "")
+                    val newPcPersonId = p.optString("new_pc_person_id", "")
+                    val facesArr = p.optJSONArray("faces") ?: JSONArray()
+                    for (i in 0 until facesArr.length()) {
+                        val fo = facesArr.getJSONObject(i)
+                        val f = dao.getFaceById(fo.getLong("face_id")) ?: continue
+                        dao.updateFace(
+                            f.copy(
+                                pcId = if (fo.isNull("pc_id")) null else fo.optString("pc_id"),
+                                pcPersonId = if (fo.isNull("pc_person_id")) null else fo.optString("pc_person_id"),
+                                personId = if (fo.isNull("person_id")) null else fo.getLong("person_id"),
+                                reviewState = fo.optString("review_state", "confirmed"),
+                                manualLock = fo.optBoolean("manual_lock", false)
+                            )
+                        )
+                        touchedMedia.add(f.mediaId)
+                    }
+                    if (sourcePersonId != null) {
+                        dao.getPersonById(sourcePersonId)?.let { sp ->
+                            val restoredCover = if (p.has("source_prev_cover_face_id")) {
+                                if (p.isNull("source_prev_cover_face_id")) null else p.optLong("source_prev_cover_face_id", -1L).takeIf { it > 0L }
+                            } else {
+                                sp.coverFaceId
+                            }
+                            dao.updatePerson(
+                                sp.copy(
+                                    coverFaceId = restoredCover,
+                                    editRevision = sp.editRevision + 1,
+                                    syncPending = true,
+                                    updatedAt = now
+                                )
+                            )
+                        }
+                    }
+                    if (createdPersonId != null) {
+                        dao.getPersonById(createdPersonId)?.let { cp ->
+                            dao.updatePerson(cp.copy(deleted = true, editRevision = cp.editRevision + 1, syncPending = true, updatedAt = now))
+                        }
+                    } else if (newPcId.isNotBlank() && newPcPersonId.isNotBlank()) {
+                        dao.deletePcPersonLink(newPcId, newPcPersonId)
+                    }
+                    val rejA = p.optString("rejection_a", "")
+                    val rejB = p.optString("rejection_b", "")
+                    if (rejA.isNotBlank() && rejB.isNotBlank()) {
+                        dao.deletePersonRejection(rejA, rejB)
+                    }
+                    reverted = true
                 }
             }
 
@@ -2052,15 +2971,22 @@ class GalleryRepository(val database: GalleryDatabase) {
     // --- Paired PCs & Task History ---
 
     suspend fun savePairedPc(pc: PairedPcEntity) {
+        val storedToken = if (pc.sessionToken.startsWith("pin_") || com.example.security.SecureTokenCipher.isEncrypted(pc.sessionToken)) {
+            pc.sessionToken
+        } else {
+            com.example.security.SecureTokenCipher.encrypt(pc.sessionToken)
+        }
+        val incomingPlain = com.example.security.SecureTokenCipher.decryptOrNull(pc.sessionToken)
         database.withTransaction {
             val existing = dao.getPairedPc(pc.pcId)
-            if (existing != null && existing.sessionToken != pc.sessionToken) {
+            val existingPlain = existing?.let { com.example.security.SecureTokenCipher.decryptOrNull(it.sessionToken) }
+            if (existing != null && existingPlain != incomingPlain) {
                 dao.cancelOpenBatchesForPc(pc.pcId)
                 if (dao.countActiveProcessingBatches() == 0) {
                     dao.resetOrphanedProcessingMediaToState("pending_pc")
                 }
             }
-            dao.upsertPairedPc(pc)
+            dao.upsertPairedPc(pc.copy(sessionToken = storedToken))
         }
         bumpLibraryRevision()
     }
@@ -2104,6 +3030,7 @@ class GalleryRepository(val database: GalleryDatabase) {
                 dao.resetOrphanedProcessingMediaToState("pending_pc")
             }
         }
+        com.example.sync.PcSyncClient.clearMutexForPc(pcId)
         bumpLibraryRevision()
     }
 
@@ -2238,9 +3165,20 @@ class GalleryRepository(val database: GalleryDatabase) {
             customAliases: List<String>
         ): List<String> {
             val out = mutableListOf<String>()
-            displayName?.trim()?.takeIf { it.isNotBlank() }?.let { out.add(it) }
-            out.addAll(RelationshipRules.defaultAliasesFor(relationship))
-            customAliases.map { it.trim() }.filter { it.isNotBlank() }.forEach { out.add(it) }
+            val cleanDisplay = displayName?.trim()?.takeIf { it.isNotBlank() }
+            cleanDisplay?.let { out.add(it) }
+            val resolvedRel = relationship?.takeIf { it.isNotBlank() }
+                ?: RelationshipRules.inferPresetForAlias(cleanDisplay)?.key
+            out.addAll(RelationshipRules.defaultAliasesFor(resolvedRel))
+            customAliases.map { it.trim() }.filter { it.isNotBlank() }.forEach { alias ->
+                out.add(alias)
+                // Also expand if user entered a known family alias like "didi" or "bhaiya"
+                RelationshipRules.inferPresetForAlias(alias)?.let { preset ->
+                    if (resolvedRel == null || preset.key == resolvedRel) {
+                        out.addAll(preset.defaultAliases)
+                    }
+                }
+            }
             return out.distinctBy { it.lowercase(Locale.US) }
         }
 
@@ -2313,6 +3251,22 @@ class GalleryRepository(val database: GalleryDatabase) {
             } catch (_: Exception) {
                 emptyList()
             }
+        }
+
+        const val LOCAL_CLUSTER_SOURCE_ID = "on_device"
+        const val ALBUM_COVERAGE_DELIMITER = '\u001F'
+        private const val SQLITE_IN_CHUNK_SIZE = 400
+
+        fun clusterKey(pcId: String, pcPersonId: String): String = "$pcId::$pcPersonId"
+
+        fun clusterRejectionId(pcId: String, pcPersonId: String): String = "cluster:$pcId:$pcPersonId"
+
+        fun splitAlbumCoverage(raw: String?): List<String> {
+            if (raw.isNullOrBlank()) return emptyList()
+            return raw.split(ALBUM_COVERAGE_DELIMITER)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
         }
     }
 }

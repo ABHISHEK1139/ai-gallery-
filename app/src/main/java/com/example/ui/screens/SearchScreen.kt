@@ -73,6 +73,7 @@ import com.example.data.db.TimelineMediaItem
 import com.example.search.ParsedQuery
 import com.example.search.SearchMatchCard
 import com.example.ui.GalleryViewModel
+import com.example.ui.components.VoiceAlternateTranscriptStrip
 import com.example.ui.theme.LocalGallerySemanticColors
 import java.util.Locale
 
@@ -89,7 +90,10 @@ private val EXAMPLE_QUERIES = listOf(
 fun SearchScreen(
     viewModel: GalleryViewModel,
     onOpenViewer: (List<TimelineMediaItem>, Int, Double?) -> Unit,
-    onOpenPcSync: () -> Unit
+    onOpenPcSync: () -> Unit,
+    voiceAlternates: List<String> = emptyList(),
+    onDismissVoiceAlternates: () -> Unit = {},
+    onOpenVoiceSearch: (() -> Unit)? = null
 ) {
     val query by viewModel.searchQuery.collectAsStateWithLifecycle()
     val response by viewModel.searchResponse.collectAsStateWithLifecycle()
@@ -163,24 +167,33 @@ fun SearchScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (query.isNotEmpty()) {
                         IconButton(
-                            onClick = { viewModel.updateSearchQuery("") },
+                            onClick = {
+                                onDismissVoiceAlternates()
+                                viewModel.updateSearchQuery("")
+                            },
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("search_clear_button")
                         ) {
                             Icon(Icons.Filled.Close, contentDescription = "Clear search")
                         }
-                    } else if (speechAvailable) {
+                    }
+                    if (onOpenVoiceSearch != null || (query.isEmpty() && speechAvailable)) {
                         IconButton(
                             onClick = {
-                                val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                    putExtra(
-                                        RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                                        RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-                                    )
-                                    putExtra(RecognizerIntent.EXTRA_PROMPT, "Search your memories")
+                                keyboard?.hide()
+                                if (onOpenVoiceSearch != null) {
+                                    onOpenVoiceSearch()
+                                } else {
+                                    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                        putExtra(
+                                            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                                        )
+                                        putExtra(RecognizerIntent.EXTRA_PROMPT, "Search your memories")
+                                    }
+                                    voiceLauncher.launch(intent)
                                 }
-                                voiceLauncher.launch(intent)
                             },
                             modifier = Modifier
                                 .size(48.dp)
@@ -189,7 +202,7 @@ fun SearchScreen(
                             Icon(
                                 Icons.Filled.Mic,
                                 contentDescription = "Voice search",
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                tint = MaterialTheme.colorScheme.primary
                             )
                         }
                     }
@@ -216,10 +229,21 @@ fun SearchScreen(
                 .testTag("search_input_field")
         )
 
+        if (voiceAlternates.isNotEmpty() && query.isNotBlank()) {
+            VoiceAlternateTranscriptStrip(
+                alternates = voiceAlternates,
+                onSelectAlternate = { alt ->
+                    onDismissVoiceAlternates()
+                    viewModel.submitSearchQuery(alt)
+                },
+                onDismiss = onDismissVoiceAlternates
+            )
+        }
+
         if (query.isBlank()) {
             // Zero-state: recent searches + helpful examples + pending PC note
             LazyColumn(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 92.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
@@ -353,7 +377,7 @@ fun SearchScreen(
                 val allFlatItems = remember(resp) { resp.allResults.map { it.timelineItem } }
 
                 LazyColumn(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 92.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     modifier = Modifier
                         .fillMaxSize()
@@ -378,7 +402,7 @@ fun SearchScreen(
                                         selected = false,
                                         onClick = {
                                             val tokenRegex = Regex(
-                                                "\\b${Regex.escape(s.originalToken)}\\b",
+                                                "(?<![\\p{L}\\p{N}_])${Regex.escape(s.originalToken)}(?![\\p{L}\\p{N}_])",
                                                 RegexOption.IGNORE_CASE
                                             )
                                             val replaced = if (tokenRegex.containsMatchIn(query)) {

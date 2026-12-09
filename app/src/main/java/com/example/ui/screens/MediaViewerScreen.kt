@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -138,8 +139,11 @@ fun MediaViewerScreen(
     var showDetailsSheet by remember { mutableStateOf(false) }
     var showMomentsSheet by remember { mutableStateOf(false) }
     var captionsEnabled by remember(prefs.captionsEnabledDefault) { mutableStateOf(prefs.captionsEnabledDefault) }
+    var initialSeekConsumed by remember(safeInitial, initialTimestampSec) { mutableStateOf(false) }
     var seekRequestSec by remember(currentPageSafe) {
-        mutableStateOf(if (currentPageSafe == safeInitial) initialTimestampSec else null)
+        mutableStateOf(
+            if (currentPageSafe == safeInitial && !initialSeekConsumed) initialTimestampSec else null
+        )
     }
     var currentVideoPosMs by remember(currentPageSafe) { mutableLongStateOf(0L) }
     var reassigningFace by remember { mutableStateOf<FaceEntity?>(null) }
@@ -161,7 +165,10 @@ fun MediaViewerScreen(
                     mobileUri = pageItem.copy.mobileUri,
                     isActivePage = page == currentPageSafe,
                     seekRequestSec = if (page == currentPageSafe) seekRequestSec else null,
-                    onSeekConsumed = { seekRequestSec = null },
+                    onSeekConsumed = {
+                        seekRequestSec = null
+                        if (page == safeInitial) initialSeekConsumed = true
+                    },
                     onPositionChanged = { pos -> if (page == currentPageSafe) currentVideoPosMs = pos },
                     moments = if (page == currentPageSafe) moments else emptyList(),
                     showCaptions = captionsEnabled,
@@ -170,6 +177,7 @@ fun MediaViewerScreen(
             } else {
                 ZoomablePhotoPage(
                     mobileUri = pageItem.copy.mobileUri,
+                    isActivePage = page == currentPageSafe,
                     contentDescription = pageItem.copy.displayName,
                     onTap = { chromeVisible = !chromeVisible }
                 )
@@ -276,7 +284,13 @@ fun MediaViewerScreen(
 
     // Details bottom sheet
     if (showDetailsSheet && mediaItem != null) {
-        var noteDraft by remember(mediaItem.fileHash, note?.body) { mutableStateOf(note?.body.orEmpty()) }
+        var noteDraft by remember(mediaItem.fileHash) { mutableStateOf(note?.body.orEmpty()) }
+        var hasUserEditedNote by remember(mediaItem.fileHash) { mutableStateOf(false) }
+        LaunchedEffect(mediaItem.fileHash, note?.body) {
+            if (!hasUserEditedNote) {
+                noteDraft = note?.body.orEmpty()
+            }
+        }
         val peopleById = remember(people) { people.associateBy { it.person.id } }
 
         ModalBottomSheet(
@@ -319,32 +333,35 @@ fun MediaViewerScreen(
                     ) {
                         visibleFaces.forEach { face ->
                             val personName = face.personId?.let { peopleById[it]?.person?.displayName } ?: "Unknown person"
-                            AssistChip(
-                                onClick = {
-                                    if (face.personId != null) {
-                                        showDetailsSheet = false
-                                        onOpenPerson(face.personId)
-                                    } else {
-                                        reassigningFace = face
-                                    }
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Filled.Person, contentDescription = null, modifier = Modifier.size(16.dp))
-                                },
-                                trailingIcon = {
-                                    IconButton(
-                                        onClick = { reassigningFace = face },
-                                        modifier = Modifier.size(28.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Filled.Edit,
-                                            contentDescription = "Reassign face",
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                },
-                                label = { Text(personName) }
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                AssistChip(
+                                    onClick = {
+                                        if (face.personId != null) {
+                                            showDetailsSheet = false
+                                            onOpenPerson(face.personId)
+                                        } else {
+                                            reassigningFace = face
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Filled.Person, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    },
+                                    label = { Text(personName) }
+                                )
+                                IconButton(
+                                    onClick = { reassigningFace = face },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Filled.Edit,
+                                        contentDescription = "Reassign $personName",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -373,7 +390,10 @@ fun MediaViewerScreen(
                 Text("Memory note", style = MaterialTheme.typography.titleMedium)
                 OutlinedTextField(
                     value = noteDraft,
-                    onValueChange = { noteDraft = it },
+                    onValueChange = {
+                        noteDraft = it
+                        hasUserEditedNote = true
+                    },
                     placeholder = { Text("Add a personal note to find this memory later...") },
                     minLines = 2,
                     modifier = Modifier
@@ -381,7 +401,10 @@ fun MediaViewerScreen(
                         .testTag("viewer_memory_note_input")
                 )
                 Button(
-                    onClick = { viewModel.saveMemoryNote(mediaItem.fileHash, noteDraft) },
+                    onClick = {
+                        viewModel.saveMemoryNote(mediaItem.fileHash, noteDraft)
+                        hasUserEditedNote = false
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
@@ -460,7 +483,7 @@ fun MediaViewerScreen(
                         onClick = { showAddCaptionDialog = true },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                         modifier = Modifier
-                            .heightIn(min = 44.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("viewer_add_manual_caption_button")
                     ) {
                         Icon(Icons.Filled.AddComment, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -602,6 +625,7 @@ fun MediaViewerScreen(
 @Composable
 private fun ZoomablePhotoPage(
     mobileUri: String,
+    isActivePage: Boolean,
     contentDescription: String,
     onTap: () -> Unit
 ) {
@@ -609,10 +633,30 @@ private fun ZoomablePhotoPage(
     var scale by remember(mobileUri) { mutableFloatStateOf(1f) }
     var offset by remember(mobileUri) { mutableStateOf(Offset.Zero) }
 
+    LaunchedEffect(isActivePage) {
+        if (!isActivePage && scale != 1f) {
+            scale = 1f
+            offset = Offset.Zero
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .clickable(onClick = onTap)
+            .pointerInput(mobileUri) {
+                detectTapGestures(
+                    onTap = { onTap() },
+                    onDoubleTap = {
+                        if (scale > 1.05f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.5f
+                            offset = Offset.Zero
+                        }
+                    }
+                )
+            }
             .pointerInput(mobileUri) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -627,8 +671,8 @@ private fun ZoomablePhotoPage(
                                 val nextScale = (scale * zoomChange).coerceIn(1f, 4f)
                                 val maxX = ((nextScale - 1f) * size.width) / 2f
                                 val maxY = ((nextScale - 1f) * size.height) / 2f
-                                scale = nextScale
-                                offset = if (nextScale > 1.01f) {
+                                val prevX = offset.x
+                                val nextOffset = if (nextScale > 1.01f) {
                                     Offset(
                                         x = (offset.x + panChange.x).coerceIn(-maxX, maxX),
                                         y = (offset.y + panChange.y).coerceIn(-maxY, maxY)
@@ -636,8 +680,15 @@ private fun ZoomablePhotoPage(
                                 } else {
                                     Offset.Zero
                                 }
-                                event.changes.forEach { change ->
-                                    if (change.positionChanged()) change.consume()
+                                val atHorizontalEdge = pointerCount == 1 &&
+                                    kotlin.math.abs(panChange.x) > kotlin.math.abs(panChange.y) &&
+                                    ((prevX >= maxX - 1f && panChange.x > 0f) || (prevX <= -maxX + 1f && panChange.x < 0f))
+                                scale = nextScale
+                                offset = nextOffset
+                                if (!atHorizontalEdge) {
+                                    event.changes.forEach { change ->
+                                        if (change.positionChanged()) change.consume()
+                                    }
                                 }
                             }
                         }
@@ -677,6 +728,42 @@ private fun VideoViewerPage(
     onToggleChrome: () -> Unit
 ) {
     val context = LocalContext.current
+    // Only allocate hardware MediaCodec ExoPlayer on the currently active page so rapid swiping
+    // across adjacent videos never exhausts device decoder slots.
+    if (!isActivePage) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(onClick = onToggleChrome),
+            contentAlignment = Alignment.Center
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(Uri.parse(mobileUri))
+                    .crossfade(true)
+                    .build(),
+                contentDescription = "Video preview",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .size(64.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.5f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.PlayArrow,
+                    contentDescription = "Video",
+                    tint = Color.White,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
+        }
+        return
+    }
+
     val player = remember(mobileUri) {
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(Uri.parse(mobileUri)))
@@ -701,13 +788,6 @@ private fun VideoViewerPage(
         }
     }
 
-    LaunchedEffect(isActivePage) {
-        if (!isActivePage) {
-            player.pause()
-            isPlaying = false
-        }
-    }
-
     LaunchedEffect(seekRequestSec) {
         if (seekRequestSec != null) {
             player.seekTo((seekRequestSec * 1000.0).toLong().coerceAtLeast(0L))
@@ -717,8 +797,8 @@ private fun VideoViewerPage(
         }
     }
 
-    LaunchedEffect(player, isActivePage, moments) {
-        while (isActivePage) {
+    LaunchedEffect(player, moments) {
+        while (true) {
             val posMs = player.currentPosition
             isPlaying = player.isPlaying
             onPositionChanged(posMs)
@@ -749,7 +829,14 @@ private fun VideoViewerPage(
 
         IconButton(
             onClick = {
-                if (player.isPlaying) player.pause() else player.play()
+                if (player.isPlaying) {
+                    player.pause()
+                } else {
+                    if (player.playbackState == androidx.media3.common.Player.STATE_ENDED) {
+                        player.seekTo(0L)
+                    }
+                    player.play()
+                }
                 isPlaying = player.isPlaying
             },
             modifier = Modifier
