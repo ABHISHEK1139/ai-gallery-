@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -10,6 +11,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -21,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -35,21 +38,29 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Face
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Timeline
+import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,6 +69,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -83,9 +96,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -94,12 +109,40 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.GalleryRepository
 import com.example.data.db.FaceEntity
 import com.example.data.db.PersonWithCount
 import com.example.data.db.TimelineMediaItem
 import com.example.data.db.VideoMomentEntity
 import com.example.ui.GalleryViewModel
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
+
+internal data class FittedImageRect(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float
+)
+
+internal fun computeFittedImageRect(
+    containerW: Float,
+    containerH: Float,
+    imageW: Int,
+    imageH: Int
+): FittedImageRect {
+    if (containerW <= 0f || containerH <= 0f) return FittedImageRect(0f, 0f, 0f, 0f)
+    if (imageW <= 0 || imageH <= 0) return FittedImageRect(0f, 0f, containerW, containerH)
+    val imageAspect = imageW.toFloat() / imageH.toFloat()
+    val containerAspect = containerW / containerH
+    return if (imageAspect > containerAspect) {
+        val fittedH = containerW / imageAspect
+        FittedImageRect(0f, (containerH - fittedH) / 2f, containerW, fittedH)
+    } else {
+        val fittedW = containerH * imageAspect
+        FittedImageRect((containerW - fittedW) / 2f, 0f, fittedW, containerH)
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -111,7 +154,8 @@ fun MediaViewerScreen(
     onBack: () -> Unit,
     onShare: (String) -> Unit,
     onOpenPerson: (Long) -> Unit,
-    onOpenPcSync: () -> Unit
+    onOpenPcSync: () -> Unit,
+    onDeleteFromDevice: ((String) -> Unit)? = null
 ) {
     if (items.isEmpty()) {
         LaunchedEffect(Unit) { onBack() }
@@ -127,17 +171,25 @@ fun MediaViewerScreen(
 
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val people by viewModel.confirmedPeople.collectAsStateWithLifecycle()
+    val peopleById = remember(people) { people.associateBy { it.person.id } }
     val faces by remember(mediaId) { viewModel.observeFacesForMedia(mediaId) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
+    val visibleFaces = remember(faces) { faces.filter { it.reviewState != "rejected" } }
     val moments by remember(mediaId) { viewModel.observeMomentsForMedia(mediaId) }
         .collectAsStateWithLifecycle(initialValue = emptyList())
     val note by remember(mediaItem?.fileHash) {
         viewModel.observeMemoryNote(mediaItem?.fileHash.orEmpty())
     }.collectAsStateWithLifecycle(initialValue = null)
+    val isFavoriteLive by remember(mediaId) {
+        viewModel.observeIsFavorite(mediaId)
+    }.collectAsStateWithLifecycle(initialValue = mediaItem?.isFavorite ?: false)
+    val isFavorite = isFavoriteLive ?: (mediaItem?.isFavorite ?: false)
 
     var chromeVisible by remember { mutableStateOf(true) }
+    var showFaceBoxes by remember { mutableStateOf(false) }
     var showDetailsSheet by remember { mutableStateOf(false) }
     var showMomentsSheet by remember { mutableStateOf(false) }
+    var showRemoveChoiceDialog by remember { mutableStateOf(false) }
     var captionsEnabled by remember(prefs.captionsEnabledDefault) { mutableStateOf(prefs.captionsEnabledDefault) }
     var initialSeekConsumed by remember(safeInitial, initialTimestampSec) { mutableStateOf(false) }
     var seekRequestSec by remember(currentPageSafe) {
@@ -164,6 +216,7 @@ fun MediaViewerScreen(
                 VideoViewerPage(
                     mobileUri = pageItem.copy.mobileUri,
                     isActivePage = page == currentPageSafe,
+                    chromeVisible = chromeVisible,
                     seekRequestSec = if (page == currentPageSafe) seekRequestSec else null,
                     onSeekConsumed = {
                         seekRequestSec = null
@@ -179,6 +232,12 @@ fun MediaViewerScreen(
                     mobileUri = pageItem.copy.mobileUri,
                     isActivePage = page == currentPageSafe,
                     contentDescription = pageItem.copy.displayName,
+                    faces = if (page == currentPageSafe) visibleFaces else emptyList(),
+                    peopleById = peopleById,
+                    showFaceBoxes = page == currentPageSafe && showFaceBoxes,
+                    mediaWidth = pageItem.item?.width ?: 0,
+                    mediaHeight = pageItem.item?.height ?: 0,
+                    onFaceBoxTap = { face -> reassigningFace = face },
                     onTap = { chromeVisible = !chromeVisible }
                 )
             }
@@ -190,7 +249,7 @@ fun MediaViewerScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
-                    .background(Color.Black.copy(alpha = 0.52f))
+                    .background(Color.Black.copy(alpha = 0.56f))
                     .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -222,6 +281,34 @@ fun MediaViewerScreen(
                         )
                     }
                 }
+                if (mediaId > 0L) {
+                    IconButton(
+                        onClick = { viewModel.toggleFavorite(mediaId) },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("viewer_favorite_button")
+                    ) {
+                        Icon(
+                            imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                            contentDescription = if (isFavorite) "Remove from Favorites" else "Add to Favorites",
+                            tint = if (isFavorite) MaterialTheme.colorScheme.error else Color.White
+                        )
+                    }
+                }
+                if (!isVideo && visibleFaces.isNotEmpty()) {
+                    IconButton(
+                        onClick = { showFaceBoxes = !showFaceBoxes },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("viewer_face_boxes_toggle")
+                    ) {
+                        Icon(
+                            Icons.Filled.Face,
+                            contentDescription = if (showFaceBoxes) "Hide face boxes" else "Show face boxes",
+                            tint = if (showFaceBoxes) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.8f)
+                        )
+                    }
+                }
                 if (isVideo) {
                     IconButton(
                         onClick = { captionsEnabled = !captionsEnabled },
@@ -243,7 +330,7 @@ fun MediaViewerScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .align(Alignment.BottomCenter)
-                    .background(Color.Black.copy(alpha = 0.56f))
+                    .background(Color.Black.copy(alpha = 0.58f))
                     .navigationBarsPadding()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
@@ -273,13 +360,72 @@ fun MediaViewerScreen(
                     icon = Icons.Filled.DeleteOutline,
                     label = "Remove",
                     testTag = "viewer_remove_button",
-                    onClick = {
-                        viewModel.removeSingleItemFromApp(current.copy.mobileUri)
-                        onBack()
-                    }
+                    onClick = { showRemoveChoiceDialog = true }
                 )
             }
         }
+    }
+
+    if (showRemoveChoiceDialog) {
+        val canDeleteFromDevice = onDeleteFromDevice != null &&
+            current.copy.mobileUri.startsWith("content://media/")
+        AlertDialog(
+            onDismissRequest = { showRemoveChoiceDialog = false },
+            title = { Text("Remove this item?") },
+            text = {
+                Text(
+                    text = if (canDeleteFromDevice) {
+                        "Hide it from AI Gallery (original file stays untouched and can be restored anytime), or permanently delete it from your device."
+                    } else {
+                        "Hide this item from AI Gallery? The original file on your phone stays untouched and can be restored anytime from Recently Removed."
+                    },
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Button(
+                        onClick = {
+                            showRemoveChoiceDialog = false
+                            viewModel.removeSingleItemFromApp(current.copy.mobileUri)
+                            onBack()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("viewer_hide_from_app_confirm")
+                    ) {
+                        Text("Hide from AI Gallery")
+                    }
+                    if (canDeleteFromDevice) {
+                        OutlinedButton(
+                            onClick = {
+                                showRemoveChoiceDialog = false
+                                onDeleteFromDevice?.invoke(current.copy.mobileUri)
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("viewer_delete_from_device_button")
+                        ) {
+                            Text("Delete from device")
+                        }
+                    }
+                    TextButton(
+                        onClick = { showRemoveChoiceDialog = false },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
     }
 
     // Details bottom sheet
@@ -627,9 +773,16 @@ private fun ZoomablePhotoPage(
     mobileUri: String,
     isActivePage: Boolean,
     contentDescription: String,
+    faces: List<FaceEntity>,
+    peopleById: Map<Long, PersonWithCount>,
+    showFaceBoxes: Boolean,
+    mediaWidth: Int,
+    mediaHeight: Int,
+    onFaceBoxTap: (FaceEntity) -> Unit,
     onTap: () -> Unit
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     var scale by remember(mobileUri) { mutableFloatStateOf(1f) }
     var offset by remember(mobileUri) { mutableStateOf(Offset.Zero) }
 
@@ -640,7 +793,7 @@ private fun ZoomablePhotoPage(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(mobileUri) {
@@ -697,13 +850,13 @@ private fun ZoomablePhotoPage(
             },
         contentAlignment = Alignment.Center
     ) {
-        AsyncImage(
-            model = ImageRequest.Builder(context)
-                .data(Uri.parse(mobileUri))
-                .crossfade(true)
-                .build(),
-            contentDescription = contentDescription,
-            contentScale = ContentScale.Fit,
+        val containerW = constraints.maxWidth.toFloat()
+        val containerH = constraints.maxHeight.toFloat()
+        val fittedRect = remember(containerW, containerH, mediaWidth, mediaHeight) {
+            computeFittedImageRect(containerW, containerH, mediaWidth, mediaHeight)
+        }
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer(
@@ -712,7 +865,68 @@ private fun ZoomablePhotoPage(
                     translationX = offset.x,
                     translationY = offset.y
                 )
-        )
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(Uri.parse(mobileUri))
+                    .crossfade(true)
+                    .build(),
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // Interactive face bounding boxes mapped onto the fitted photo bounds
+            if (showFaceBoxes && faces.isNotEmpty() && fittedRect.width > 0f && fittedRect.height > 0f) {
+                val primaryColor = MaterialTheme.colorScheme.primary
+                faces.forEach { face ->
+                    val bbox = remember(face.bboxNormJson) { GalleryRepository.parseBbox(face.bboxNormJson) }
+                        ?: return@forEach
+                    val x1 = bbox[0].coerceIn(0f, 1f)
+                    val y1 = bbox[1].coerceIn(0f, 1f)
+                    val x2 = bbox[2].coerceIn(x1 + 0.02f, 1f)
+                    val y2 = bbox[3].coerceIn(y1 + 0.02f, 1f)
+
+                    val boxLeftPx = fittedRect.left + x1 * fittedRect.width
+                    val boxTopPx = fittedRect.top + y1 * fittedRect.height
+                    val boxWidthDp = with(density) { ((x2 - x1) * fittedRect.width).toDp().coerceAtLeast(48.dp) }
+                    val boxHeightDp = with(density) { ((y2 - y1) * fittedRect.height).toDp().coerceAtLeast(48.dp) }
+                    val personName = face.personId?.let { peopleById[it]?.person?.displayName } ?: "Tag"
+                    val isNamed = face.personId != null
+
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(boxLeftPx.roundToInt(), boxTopPx.roundToInt()) }
+                            .size(width = boxWidthDp, height = boxHeightDp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(
+                                width = 2.dp,
+                                color = if (isNamed) Color.White.copy(alpha = 0.92f) else primaryColor,
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                            .clickable { onFaceBoxTap(face) }
+                            .testTag("viewer_face_box_${face.id}")
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.Black.copy(alpha = 0.72f),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 2.dp, start = 2.dp, end = 2.dp)
+                        ) {
+                            Text(
+                                text = personName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -720,6 +934,7 @@ private fun ZoomablePhotoPage(
 private fun VideoViewerPage(
     mobileUri: String,
     isActivePage: Boolean,
+    chromeVisible: Boolean,
     seekRequestSec: Double?,
     onSeekConsumed: () -> Unit,
     onPositionChanged: (Long) -> Unit,
@@ -771,6 +986,11 @@ private fun VideoViewerPage(
         }
     }
     var isPlaying by remember { mutableStateOf(false) }
+    var isMuted by remember(mobileUri) { mutableStateOf(false) }
+    var currentPosMs by remember(mobileUri) { mutableLongStateOf(0L) }
+    var durationMs by remember(mobileUri) { mutableLongStateOf(0L) }
+    var isScrubbing by remember(mobileUri) { mutableStateOf(false) }
+    var scrubFraction by remember(mobileUri) { mutableFloatStateOf(0f) }
     var activeCaption by remember { mutableStateOf<String?>(null) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -799,8 +1019,16 @@ private fun VideoViewerPage(
 
     LaunchedEffect(player, moments) {
         while (true) {
-            val posMs = player.currentPosition
+            val posMs = player.currentPosition.coerceAtLeast(0L)
+            val durMs = player.duration.takeIf { it > 0L } ?: 0L
             isPlaying = player.isPlaying
+            if (!isScrubbing) {
+                currentPosMs = posMs
+                if (durMs > 0L) {
+                    durationMs = durMs
+                    scrubFraction = (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+                }
+            }
             onPositionChanged(posMs)
             val sec = posMs / 1000.0
             activeCaption = moments.firstOrNull {
@@ -827,39 +1055,90 @@ private fun VideoViewerPage(
             modifier = Modifier.fillMaxSize()
         )
 
-        IconButton(
-            onClick = {
-                if (player.isPlaying) {
-                    player.pause()
-                } else {
-                    if (player.playbackState == androidx.media3.common.Player.STATE_ENDED) {
-                        player.seekTo(0L)
-                    }
-                    player.play()
+        // Center transport cluster (-10s, Play/Pause, +10s)
+        if (chromeVisible || !isPlaying) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(24.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = {
+                        val target = (player.currentPosition - 10_000L).coerceAtLeast(0L)
+                        player.seekTo(target)
+                        currentPosMs = target
+                    },
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.5f))
+                        .testTag("viewer_video_replay_10")
+                ) {
+                    Icon(
+                        Icons.Filled.Replay10,
+                        contentDescription = "Back 10 seconds",
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp)
+                    )
                 }
-                isPlaying = player.isPlaying
-            },
-            modifier = Modifier
-                .size(64.dp)
-                .clip(CircleShape)
-                .background(Color.Black.copy(alpha = 0.5f))
-                .testTag("viewer_video_play_pause")
-        ) {
-            Icon(
-                if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                contentDescription = if (isPlaying) "Pause video" else "Play video",
-                tint = Color.White,
-                modifier = Modifier.size(34.dp)
-            )
+
+                IconButton(
+                    onClick = {
+                        if (player.isPlaying) {
+                            player.pause()
+                        } else {
+                            if (player.playbackState == androidx.media3.common.Player.STATE_ENDED) {
+                                player.seekTo(0L)
+                            }
+                            player.play()
+                        }
+                        isPlaying = player.isPlaying
+                    },
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .testTag("viewer_video_play_pause")
+                ) {
+                    Icon(
+                        if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause video" else "Play video",
+                        tint = Color.White,
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        val maxDur = player.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
+                        val target = (player.currentPosition + 10_000L).coerceAtMost(maxDur)
+                        player.seekTo(target)
+                        currentPosMs = target
+                    },
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.5f))
+                        .testTag("viewer_video_forward_10")
+                ) {
+                    Icon(
+                        Icons.Filled.Forward10,
+                        contentDescription = "Forward 10 seconds",
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
         }
 
+        // Live captions pill
         if (showCaptions && !activeCaption.isNullOrBlank()) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = Color.Black.copy(alpha = 0.75f),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = 96.dp, start = 20.dp, end = 20.dp)
+                    .navigationBarsPadding()
+                    .padding(bottom = if (chromeVisible) 144.dp else 44.dp, start = 20.dp, end = 20.dp)
             ) {
                 Text(
                     text = activeCaption.orEmpty(),
@@ -867,6 +1146,80 @@ private fun VideoViewerPage(
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                 )
+            }
+        }
+
+        // Video scrubber bar + elapsed/total duration + mute toggle
+        if (chromeVisible) {
+            val displayedPosMs = if (isScrubbing && durationMs > 0L) {
+                (scrubFraction * durationMs).toLong()
+            } else {
+                currentPosMs
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 72.dp, start = 12.dp, end = 12.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black.copy(alpha = 0.62f))
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = formatTimestampSec(displayedPosMs / 1000.0),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = Color.White,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Slider(
+                    value = scrubFraction.coerceIn(0f, 1f),
+                    onValueChange = { frac ->
+                        isScrubbing = true
+                        scrubFraction = frac
+                    },
+                    onValueChangeFinished = {
+                        val targetMs = if (durationMs > 0L) (scrubFraction * durationMs).toLong() else 0L
+                        player.seekTo(targetMs)
+                        currentPosMs = targetMs
+                        isScrubbing = false
+                    },
+                    enabled = durationMs > 0L,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = MaterialTheme.colorScheme.primary,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("viewer_video_seekbar")
+                )
+                Text(
+                    text = formatTimestampSec(durationMs / 1000.0),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = Color.White.copy(alpha = 0.8f),
+                    maxLines = 1,
+                    softWrap = false
+                )
+                IconButton(
+                    onClick = {
+                        isMuted = !isMuted
+                        player.volume = if (isMuted) 0f else 1f
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("viewer_video_mute_toggle")
+                ) {
+                    Icon(
+                        imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = if (isMuted) "Unmute video" else "Mute video",
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
             }
         }
     }

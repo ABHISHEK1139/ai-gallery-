@@ -38,14 +38,17 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Collections
+import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -64,6 +67,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,9 +105,11 @@ fun PhotosScreen(
     onOpenAppSettings: () -> Unit,
     onOpenViewer: (List<TimelineMediaItem>, Int) -> Unit,
     onOpenPcSync: () -> Unit,
-    onShareSelected: (List<String>) -> Unit
+    onShareSelected: (List<String>) -> Unit,
+    onDeleteFromDevice: ((List<String>) -> Unit)? = null
 ) {
     val timeline by viewModel.timeline.collectAsStateWithLifecycle()
+    val favoriteCount by viewModel.favoriteCount.collectAsStateWithLifecycle()
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val syncCounts by viewModel.syncCounts.collectAsStateWithLifecycle()
     val selectedUris by viewModel.selectedUris.collectAsStateWithLifecycle()
@@ -114,9 +120,15 @@ fun PhotosScreen(
 
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
+    var favoritesOnly by rememberSaveable { mutableStateOf(false) }
     var showMoveAlbumDialog by remember { mutableStateOf(false) }
+    var showRemoveChoiceDialog by remember { mutableStateOf(false) }
     var customAlbumName by remember { mutableStateOf("") }
     var selectedTargetBucketId by remember { mutableStateOf<String?>(null) }
+
+    val visibleTimeline = remember(timeline, favoritesOnly) {
+        if (favoritesOnly) timeline.filter { it.item?.isFavorite == true } else timeline
+    }
 
     val effectiveColumns = if (prefs.largeThumbnailsEnabled) 2 else prefs.gridColumns.coerceIn(2, 4)
     val inSelectionMode = selectedUris.isNotEmpty()
@@ -127,14 +139,14 @@ fun PhotosScreen(
     val showPendingBanner = pendingCount > 0 && pendingCount != prefs.dismissedPendingBannerCount
 
     val grouped by produceState(
-        initialValue = if (timeline.size <= 300) buildDateGroupedGrid(timeline) else GroupedGridResult(emptyList()),
-        key1 = timeline
+        initialValue = if (visibleTimeline.size <= 300) buildDateGroupedGrid(visibleTimeline) else GroupedGridResult(emptyList()),
+        key1 = visibleTimeline
     ) {
-        value = if (timeline.size <= 300) {
-            buildDateGroupedGrid(timeline)
+        value = if (visibleTimeline.size <= 300) {
+            buildDateGroupedGrid(visibleTimeline)
         } else {
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                buildDateGroupedGrid(timeline)
+                buildDateGroupedGrid(visibleTimeline)
             }
         }
     }
@@ -234,14 +246,21 @@ fun PhotosScreen(
                             )
                         }
                         IconButton(
-                            onClick = { viewModel.removeSelectedFromApp() },
+                            onClick = {
+                                val hasDeviceMedia = selectedUris.any { it.startsWith("content://media/") }
+                                if (onDeleteFromDevice != null && hasDeviceMedia) {
+                                    showRemoveChoiceDialog = true
+                                } else {
+                                    viewModel.removeSelectedFromApp()
+                                }
+                            },
                             modifier = Modifier
                                 .size(48.dp)
                                 .testTag("photos_remove_selected_button")
                         ) {
                             Icon(
                                 Icons.Filled.DeleteOutline,
-                                contentDescription = "Remove from app",
+                                contentDescription = "Remove or delete selected",
                                 tint = MaterialTheme.colorScheme.onPrimaryContainer
                             )
                         }
@@ -384,12 +403,36 @@ fun PhotosScreen(
                 )
             }
 
-            // Quick date-jump strip for large libraries
-            if (dateJumpAnchors.size > 1) {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+            // Favorites filter chip + quick date-jump strip
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                item(key = "favorites_filter_chip") {
+                    FilterChip(
+                        selected = favoritesOnly,
+                        onClick = { favoritesOnly = !favoritesOnly },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (favoritesOnly) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                                contentDescription = null,
+                                tint = if (favoritesOnly) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = if (favoriteCount > 0) "Favorites ($favoriteCount)" else "Favorites",
+                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        },
+                        modifier = Modifier.testTag("photos_favorites_filter_chip")
+                    )
+                }
+                if (dateJumpAnchors.size > 1) {
                     items(dateJumpAnchors) { (label, targetIndex) ->
                         Surface(
                             shape = RoundedCornerShape(20.dp),
@@ -411,77 +454,125 @@ fun PhotosScreen(
                 }
             }
 
-            // Main photo/video grid — photography is the hero, clean 3.dp gutters
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(effectiveColumns),
-                state = gridState,
-                contentPadding = PaddingValues(start = 4.dp, top = 8.dp, end = 4.dp, bottom = 88.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("photos_grid")
-            ) {
-                items(
-                    items = grouped.entries,
-                    span = { entry ->
-                        when (entry) {
-                            is PhotoGridEntry.DateHeader -> GridItemSpan(effectiveColumns)
-                            is PhotoGridEntry.MediaCell -> GridItemSpan(1)
-                        }
-                    },
-                    key = { entry ->
-                        when (entry) {
-                            is PhotoGridEntry.DateHeader -> "hdr_${entry.uniqueKey}"
-                            is PhotoGridEntry.MediaCell -> entry.timelineItem.copy.mobileUri
-                        }
+            if (favoritesOnly && visibleTimeline.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 28.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(72.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.errorContainer)
+                    ) {
+                        Icon(
+                            Icons.Filled.Favorite,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(34.dp)
+                        )
                     }
-                ) { entry ->
-                    when (entry) {
-                        is PhotoGridEntry.DateHeader -> {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(
-                                    text = entry.label,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onBackground,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    text = "${entry.count}",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    softWrap = false
-                                )
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        text = "No favorite photos yet",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Open any photo or video and tap the heart icon to save it to Favorites.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(Modifier.height(20.dp))
+                    OutlinedButton(
+                        onClick = { favoritesOnly = false },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("photos_show_all_from_favorites_button")
+                    ) {
+                        Text("Show all photos", maxLines = 1, softWrap = false)
+                    }
+                }
+            } else {
+                // Main photo/video grid — photography is the hero, clean 3.dp gutters
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(effectiveColumns),
+                    state = gridState,
+                    contentPadding = PaddingValues(start = 4.dp, top = 8.dp, end = 4.dp, bottom = 88.dp),
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("photos_grid")
+                ) {
+                    items(
+                        items = grouped.entries,
+                        span = { entry ->
+                            when (entry) {
+                                is PhotoGridEntry.DateHeader -> GridItemSpan(effectiveColumns)
+                                is PhotoGridEntry.MediaCell -> GridItemSpan(1)
+                            }
+                        },
+                        key = { entry ->
+                            when (entry) {
+                                is PhotoGridEntry.DateHeader -> "hdr_${entry.uniqueKey}"
+                                is PhotoGridEntry.MediaCell -> entry.timelineItem.copy.mobileUri
                             }
                         }
+                    ) { entry ->
+                        when (entry) {
+                            is PhotoGridEntry.DateHeader -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = entry.label,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "${entry.count}",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
 
-                        is PhotoGridEntry.MediaCell -> {
-                            val item = entry.timelineItem
-                            val uri = item.copy.mobileUri
-                            val isSelected = uri in selectedUris
-                            PhotoGridTile(
-                                item = item,
-                                isSelected = isSelected,
-                                inSelectionMode = inSelectionMode,
-                                onClick = {
-                                    if (inSelectionMode) {
-                                        viewModel.toggleSelection(uri)
-                                    } else {
-                                        onOpenViewer(timeline, entry.flatIndex)
-                                    }
-                                },
-                                onLongClick = { viewModel.toggleSelection(uri) }
-                            )
+                            is PhotoGridEntry.MediaCell -> {
+                                val item = entry.timelineItem
+                                val uri = item.copy.mobileUri
+                                val isSelected = uri in selectedUris
+                                PhotoGridTile(
+                                    item = item,
+                                    isSelected = isSelected,
+                                    inSelectionMode = inSelectionMode,
+                                    onClick = {
+                                        if (inSelectionMode) {
+                                            viewModel.toggleSelection(uri)
+                                        } else {
+                                            onOpenViewer(visibleTimeline, entry.flatIndex)
+                                        }
+                                    },
+                                    onLongClick = { viewModel.toggleSelection(uri) }
+                                )
+                            }
                         }
                     }
                 }
@@ -550,6 +641,58 @@ fun PhotosScreen(
                     selectedTargetBucketId = null
                     showMoveAlbumDialog = false
                 }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showRemoveChoiceDialog) {
+        val selectedList = selectedUris.toList()
+        val deviceMediaCount = selectedList.count { it.startsWith("content://media/") }
+        AlertDialog(
+            onDismissRequest = { showRemoveChoiceDialog = false },
+            title = { Text("Remove ${selectedList.size} selected ${if (selectedList.size == 1) "item" else "items"}?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Hide from AI Gallery keeps files safe on your phone (reversible in Recently Removed), or permanently delete $deviceMediaCount device ${if (deviceMediaCount == 1) "file" else "files"} with Android's confirmation.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showRemoveChoiceDialog = false
+                            viewModel.removeSelectedFromApp()
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("photos_hide_selected_confirm")
+                    ) {
+                        Text("Hide from AI Gallery")
+                    }
+                    Button(
+                        onClick = {
+                            showRemoveChoiceDialog = false
+                            onDeleteFromDevice?.invoke(selectedList)
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("photos_delete_selected_device_confirm")
+                    ) {
+                        Text("Delete from device")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showRemoveChoiceDialog = false }) {
                     Text("Cancel")
                 }
             }
@@ -645,6 +788,7 @@ fun PhotoGridTile(
     val semantic = LocalGallerySemanticColors.current
     val mediaItem = item.item
     val isVideo = mediaItem?.mediaType == "video"
+    val isFavorite = mediaItem?.isFavorite == true
     val isPendingPc = mediaItem != null &&
         mediaItem.pcAnalysisState in setOf("pending_pc", "processing", "partial", "failed")
 
@@ -667,6 +811,7 @@ fun PhotoGridTile(
                     append(if (isVideo) "Video" else "Photo")
                     append(": ")
                     append(item.copy.displayName)
+                    if (isFavorite) append(", favorite")
                     if (isPendingPc) append(", waiting for PC analysis")
                 }
             }
@@ -681,6 +826,25 @@ fun PhotoGridTile(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
         )
+
+        if (isFavorite) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.58f))
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Favorite,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
 
         // Video duration pill in bottom-right corner
         if (isVideo) {

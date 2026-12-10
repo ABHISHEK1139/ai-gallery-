@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -74,6 +75,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -91,11 +93,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ai.EmbeddingModelStatus
 import com.example.data.prefs.AppThemeMode
 import com.example.media.MediaAccessLevel
+import com.example.media.SafFolderScanner
 import com.example.sync.PcConnectionUiState
 import com.example.ui.GalleryViewModel
 import com.example.ui.theme.LocalGallerySemanticColors
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -999,10 +1004,81 @@ fun SettingsScreen(
                     SettingsRowItem(
                         icon = Icons.Filled.CreateNewFolder,
                         title = "Additional connected folders",
-                        subtitle = "${prefs.connectedFolderUris.size} extra folder(s) connected",
+                        subtitle = "${prefs.connectedFolderUris.size} extra folder(s) connected — tap to add",
                         onClick = onConnectFolder,
                         testTag = "settings_connect_folder_row"
                     )
+                    val sortedFolders = remember(prefs.connectedFolderUris) {
+                        prefs.connectedFolderUris.sorted()
+                    }
+                    if (sortedFolders.isNotEmpty()) {
+                        val settingsContext = LocalContext.current
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp)
+                        ) {
+                            sortedFolders.forEachIndexed { idx, uriStr ->
+                                val folderLabel by produceState(
+                                    initialValue = uriStr
+                                        .substringAfterLast('/')
+                                        .substringAfterLast(':')
+                                        .ifBlank { "Connected folder" },
+                                    key1 = uriStr
+                                ) {
+                                    value = withContext(Dispatchers.IO) {
+                                        SafFolderScanner.resolveFolderLabel(settingsContext, Uri.parse(uriStr))
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.Folder,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Text(
+                                                text = folderLabel,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { viewModel.disconnectConnectedFolder(uriStr) },
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .testTag("settings_disconnect_folder_$idx")
+                                        ) {
+                                            Icon(
+                                                Icons.Filled.LinkOff,
+                                                contentDescription = "Disconnect $folderLabel",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1139,7 +1215,7 @@ fun SettingsScreen(
                     SettingsRowItem(
                         icon = Icons.Filled.Backup,
                         title = "Export backup",
-                        subtitle = "Save people names, relationships, corrections, notes, and manual captions",
+                        subtitle = "Save people names, favorites, relationships, corrections, notes, and manual captions",
                         onClick = onExportBackup,
                         testTag = "settings_export_backup_row"
                     )

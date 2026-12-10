@@ -146,6 +146,30 @@ interface GalleryDao {
     @Query("SELECT * FROM media_items ORDER BY COALESCE(captured_at_utc, capture_date_only, updated_at) DESC")
     suspend fun getAllMediaItems(): List<MediaItemEntity>
 
+    @Query("UPDATE media_items SET is_favorite = :isFavorite, updated_at = :updatedAt WHERE id = :mediaId")
+    suspend fun setMediaFavorite(mediaId: Long, isFavorite: Boolean, updatedAt: String)
+
+    @Query("UPDATE media_items SET is_favorite = :isFavorite, updated_at = :updatedAt WHERE file_hash = :fileHash")
+    suspend fun setMediaFavoriteByHash(fileHash: String, isFavorite: Boolean, updatedAt: String)
+
+    @Query("SELECT is_favorite FROM media_items WHERE id = :mediaId LIMIT 1")
+    fun observeIsFavorite(mediaId: Long): Flow<Boolean?>
+
+    @Query(
+        """
+        SELECT COUNT(DISTINCT mc.media_id)
+        FROM media_copies mc
+        INNER JOIN media_items mi ON mi.id = mc.media_id
+        WHERE mc.copy_removal_state = 'active'
+          AND mc.accessible = 1
+          AND mi.is_favorite = 1
+        """
+    )
+    fun observeFavoriteCount(): Flow<Int>
+
+    @Query("SELECT file_hash FROM media_items WHERE is_favorite = 1")
+    suspend fun getFavoriteFileHashes(): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMediaCopy(copy: MediaCopyEntity)
 

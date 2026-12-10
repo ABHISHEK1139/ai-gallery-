@@ -186,6 +186,9 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
     val syncCounts: StateFlow<LibrarySyncCounts> = repository.observeLibrarySyncCounts()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LibrarySyncCounts())
 
+    val favoriteCount: StateFlow<Int> = repository.observeFavoriteCount()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
+
     val embeddingModelStatus: StateFlow<EmbeddingModelStatus> = embeddingEngine.status
 
     // --- Device Media Library Access & Ingestion State ---
@@ -369,6 +372,23 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
 
     fun observeMemoryNote(fileHash: String): Flow<MemoryNoteEntity?> =
         repository.observeMemoryNote(fileHash)
+
+    fun observeIsFavorite(mediaId: Long): Flow<Boolean?> =
+        repository.observeIsFavorite(mediaId)
+
+    fun toggleFavorite(mediaId: Long) {
+        if (mediaId <= 0L) return
+        viewModelScope.launch {
+            runCatching { repository.toggleFavorite(mediaId) }
+                .onSuccess { isNowFav ->
+                    showMessage(if (isNowFav) "Added to Favorites" else "Removed from Favorites")
+                }
+                .onFailure {
+                    if (it is CancellationException) throw it
+                    showMessage(it.localizedMessage ?: "Could not update favorite")
+                }
+        }
+    }
 
     fun observeClusterFaceTiles(pcId: String, pcPersonId: String): Flow<List<ClusterFaceTileRow>> =
         repository.observeClusterFaceTiles(pcId, pcPersonId)
@@ -566,6 +586,28 @@ class GalleryViewModel(application: Application) : AndroidViewModel(application)
             } finally {
                 _isIngesting.value = false
                 _ingestionLabel.value = ""
+            }
+        }
+    }
+
+    fun disconnectConnectedFolder(uriString: String) {
+        viewModelScope.launch {
+            runCatching {
+                val treeUri = Uri.parse(uriString)
+                val label = SafFolderScanner.resolveFolderLabel(appContext, treeUri)
+                preferencesRepository.removeConnectedFolderUri(uriString)
+                runCatching {
+                    appContext.contentResolver.releasePersistableUriPermission(
+                        treeUri,
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                }
+                label
+            }.onSuccess { label ->
+                showMessage("Disconnected folder: $label")
+            }.onFailure {
+                if (it is CancellationException) throw it
+                showMessage(it.localizedMessage ?: "Could not disconnect folder")
             }
         }
     }

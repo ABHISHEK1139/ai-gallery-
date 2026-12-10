@@ -1,14 +1,18 @@
 package com.example.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
 import androidx.core.content.ContextCompat
@@ -268,6 +272,46 @@ fun AiGalleryApp(
             if (treeUri != null) viewModel.connectAndScanFolder(treeUri)
         }
 
+        var pendingDeleteFromViewer by remember { mutableStateOf(false) }
+        val deviceDeleteLauncher = rememberLauncherForActivityResult(
+            ActivityResultContracts.StartIntentSenderForResult()
+        ) { result ->
+            val shouldPopViewer = pendingDeleteFromViewer
+            pendingDeleteFromViewer = false
+            if (result.resultCode == Activity.RESULT_OK) {
+                viewModel.clearSelection()
+                viewModel.syncDeviceMediaLibrary(silent = true)
+                viewModel.showMessage("Deleted from device")
+                if (shouldPopViewer) {
+                    navigateBack()
+                }
+            }
+        }
+
+        fun requestDeviceDelete(uris: List<String>, fromViewer: Boolean) {
+            val mediaUris = uris
+                .filter { it.startsWith("content://media/") }
+                .map { Uri.parse(it) }
+            if (mediaUris.isEmpty()) {
+                viewModel.showMessage("Only device gallery photos and videos can be permanently deleted here")
+                return
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    val pendingIntent = MediaStore.createDeleteRequest(context.contentResolver, mediaUris)
+                    pendingDeleteFromViewer = fromViewer
+                    deviceDeleteLauncher.launch(
+                        IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                    )
+                }.onFailure {
+                    pendingDeleteFromViewer = false
+                    viewModel.showMessage("Could not open system delete confirmation")
+                }
+            } else {
+                viewModel.showMessage("Permanent device deletion requires Android 11 or newer; use Hide from AI Gallery instead")
+            }
+        }
+
         // Automatically reconcile newly added or externally deleted photos/videos on resume
         val lifecycleOwner = LocalLifecycleOwner.current
         DisposableEffect(lifecycleOwner) {
@@ -520,7 +564,8 @@ fun AiGalleryApp(
                                             navigateTo(AppDestination.MediaViewer(list, idx))
                                         },
                                         onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
-                                        onShareSelected = ::shareUris
+                                        onShareSelected = ::shareUris,
+                                        onDeleteFromDevice = { uris -> requestDeviceDelete(uris, fromViewer = false) }
                                     )
 
                                     PrimaryTab.SEARCH -> SearchScreen(
@@ -598,7 +643,8 @@ fun AiGalleryApp(
                                 onBack = ::navigateBack,
                                 onShare = { uri -> shareUris(listOf(uri)) },
                                 onOpenPerson = { pid -> navigateTo(AppDestination.PersonDetail(pid)) },
-                                onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) }
+                                onOpenPcSync = { navigateTo(AppDestination.PcSyncCenter) },
+                                onDeleteFromDevice = { uri -> requestDeviceDelete(listOf(uri), fromViewer = true) }
                             )
                         }
 

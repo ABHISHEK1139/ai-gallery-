@@ -17,6 +17,7 @@ import androidx.room.PrimaryKey
         Index(value = ["place_name"]),
         Index(value = ["solar_phase"]),
         Index(value = ["pc_analysis_state"]),
+        Index(value = ["is_favorite"]),
         Index(value = ["media_type", "is_screenshot", "pc_analysis_state"])
     ]
 )
@@ -43,6 +44,7 @@ data class MediaItemEntity(
     @ColumnInfo(name = "solar_elevation") val solarElevation: Double? = null,
     @ColumnInfo(name = "solar_source") val solarSource: String? = null,
     @ColumnInfo(name = "is_screenshot") val isScreenshot: Boolean = false,
+    @ColumnInfo(name = "is_favorite") val isFavorite: Boolean = false,
     @ColumnInfo(name = "scene_description") val sceneDescription: String = "",
     @ColumnInfo(name = "visual_labels") val visualLabels: String = "",
     @ColumnInfo(name = "ocr_text") val ocrText: String = "",

@@ -29,7 +29,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SyncUploadEntity::class,
         MediaEmbeddingEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class GalleryDatabase : RoomDatabase() {
@@ -77,6 +77,17 @@ abstract class GalleryDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE `media_items` ADD COLUMN `is_favorite` INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_media_items_is_favorite` ON `media_items` (`is_favorite`)"
+                )
+            }
+        }
+
         fun create(context: Context, inMemory: Boolean = false): GalleryDatabase {
             if (!inMemory) {
                 sharedInstance?.let { return it }
@@ -105,7 +116,7 @@ abstract class GalleryDatabase : RoomDatabase() {
                         .allowMainThreadQueries()
                 } else {
                     Room.databaseBuilder(appCtx, GalleryDatabase::class.java, DB_NAME)
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                 }
 
                 val db = builder.addCallback(callback).build()

@@ -145,7 +145,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         val notes: List<ValidatedNote>,
         val corrections: List<ValidatedCorrection>,
         val rejections: List<ValidatedRejection>,
-        val manualCaptions: List<ValidatedManualCaption>
+        val manualCaptions: List<ValidatedManualCaption>,
+        val favoriteFileHashes: List<String> = emptyList()
     )
 
     private data class ExportedCaption(
@@ -160,7 +161,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
         val notes: List<MemoryNoteEntity>,
         val corrections: List<FaceCorrectionEntity>,
         val rejections: List<PersonRejectionEntity>,
-        val manualCaptions: List<ExportedCaption>
+        val manualCaptions: List<ExportedCaption>,
+        val favoriteFileHashes: List<String>
     )
 
     suspend fun exportBackupJson(deviceId: String): String = withContext(Dispatchers.IO) {
@@ -192,7 +194,8 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                     captions.putIfAbsent(key, ExportedCaption(pending.fileHash, pending.startSec, pending.endSec, text))
                 }
             }
-            BackupSnapshot(p, n, c, r, captions.values.toList())
+            val favHashes = repository.dao.getFavoriteFileHashes().distinct()
+            BackupSnapshot(p, n, c, r, captions.values.toList(), favHashes)
         }
 
         val root = JSONObject().apply {
@@ -269,6 +272,10 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         put("transcript", cap.transcript)
                     })
                 }
+            })
+
+            put("favorite_file_hashes", JSONArray().apply {
+                snapshot.favoriteFileHashes.forEach { put(it) }
             })
         }
         root.toString(2)
@@ -409,7 +416,17 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
             }
         }
 
-        return ParsedBackup(version, sourceDeviceId, people, notes, corrections, rejections, manualCaptions)
+        val favArr = root.optJSONArray("favorite_file_hashes")
+        val favoriteFileHashes = buildList {
+            if (favArr != null) {
+                for (i in 0 until favArr.length()) {
+                    val h = favArr.optString(i).trim()
+                    if (h.isNotEmpty()) add(h)
+                }
+            }
+        }.distinct()
+
+        return ParsedBackup(version, sourceDeviceId, people, notes, corrections, rejections, manualCaptions, favoriteFileHashes)
     }
 
     suspend fun previewRestore(rawJson: String): Result<RestorePreview> = withContext(Dispatchers.IO) {
@@ -644,6 +661,10 @@ class BackupRestoreManager(private val repository: GalleryRepository) {
                         )
                         waitingHashes.add(mc.fileHash)
                     }
+                }
+
+                for (favHash in parsed.favoriteFileHashes) {
+                    repository.dao.setMediaFavoriteByHash(favHash, true, now)
                 }
 
                 hashesToReconcile.forEach { fileHash ->

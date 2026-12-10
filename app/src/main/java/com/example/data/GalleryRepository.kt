@@ -132,6 +132,21 @@ class GalleryRepository(val database: GalleryDatabase) {
     fun observeMomentsForMedia(mediaId: Long): Flow<List<VideoMomentEntity>> = dao.observeMomentsForMedia(mediaId)
     fun observeFacesForMedia(mediaId: Long): Flow<List<FaceEntity>> = dao.observeFacesForMedia(mediaId)
     fun observeMemoryNote(fileHash: String): Flow<MemoryNoteEntity?> = dao.observeMemoryNote(fileHash)
+    fun observeFavoriteCount(): Flow<Int> = dao.observeFavoriteCount()
+    fun observeIsFavorite(mediaId: Long): Flow<Boolean?> = dao.observeIsFavorite(mediaId)
+
+    suspend fun toggleFavorite(mediaId: Long): Boolean {
+        val current = dao.getMediaItemById(mediaId) ?: return false
+        val next = !current.isFavorite
+        dao.setMediaFavorite(mediaId, next, nowUtcIso())
+        bumpLibraryRevision()
+        return next
+    }
+
+    suspend fun setFavorite(mediaId: Long, isFavorite: Boolean) {
+        dao.setMediaFavorite(mediaId, isFavorite, nowUtcIso())
+        bumpLibraryRevision()
+    }
 
     // --- Transactional Helpers used by Ingestor, Sync, and BackupRestore ---
     suspend fun isBucketExcludedInTx(volumeName: String, bucketId: String, albumName: String): Boolean {
